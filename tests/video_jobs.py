@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import select
 import subprocess
 import tempfile
 import threading
@@ -21,6 +22,7 @@ ACCOUNT_B = "video-account-private-b"
 PROVIDER_ID = "upstream-task-secret"
 ARTIFACT = "https://example.invalid/local-test-video.mp4"
 BASE = "/api/v3/contents/generations/tasks"
+VIDEO = bytes([0, 0, 0, 4, 97, 98, 99])
 
 
 class SeedanceMock(BaseHTTPRequestHandler):
@@ -60,12 +62,38 @@ class SeedanceMock(BaseHTTPRequestHandler):
 
     def do_GET(self):
         _, status = self.record()
+        if self.path == "/cdn/video":
+            mode = self.server.artifact_mode
+            if mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "/cdn/redirect-target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html" if mode == "html" else "video/mp4")
+            if mode == "hold":
+                self.send_header("Connection", "close")
+            else:
+                self.send_header("Content-Length", str(17 if mode == "oversize" else len(VIDEO)))
+            self.end_headers()
+            try:
+                self.wfile.write(VIDEO)
+                self.wfile.flush()
+                if mode == "hold":
+                    readable, _, _ = select.select([self.connection], [], [], 8)
+                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                        self.server.artifact_disconnected.set()
+            except (BrokenPipeError, ConnectionResetError):
+                self.server.artifact_disconnected.set()
+            self.close_connection = True
+            return
         if self.path != BASE + "/" + PROVIDER_ID:
             self.reply(404, {})
             return
         result = {"id": PROVIDER_ID, "model": "video-real", "status": status}
         if status == "succeeded":
-            result["content"] = {"video_url": ARTIFACT}
+            result["content"] = {"video_url": self.server.artifact_url}
         self.reply(200, result)
 
     def do_DELETE(self):
@@ -88,6 +116,9 @@ class VideoJobs(unittest.TestCase):
         self.server.calls = []
         self.server.mode = "ok"
         self.server.job_status = "queued"
+        self.server.artifact_url = ARTIFACT
+        self.server.artifact_mode = "normal"
+        self.server.artifact_disconnected = threading.Event()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.stop_server)
         self.port = free_port()
@@ -97,6 +128,12 @@ class VideoJobs(unittest.TestCase):
 [media_jobs]
 path = {json.dumps(str(Path(self.temp.name) / "jobs.sqlite"))}
 ttl_secs = 86400
+[media_jobs.artifact_download]
+max_bytes = 16
+[media_jobs.artifact_download.egress]
+allowed_hosts = ["127.0.0.1"]
+allow_private = true
+allow_http = true
 [models]
 video = [{{ upstream = "seedance", model = "video-real" }}]
 [upstreams.seedance]
@@ -116,6 +153,8 @@ models = ["video"]
 key_env = "VIDEO_CALLER_B"
 models = ["video"]
 ''')
+        if self._testMethodName == "test_cancel_content_stream_releases_upstream_and_alias_capacity":
+            self.path.write_text(self.path.read_text() + "\n[traffic.models.video]\nmax_concurrent = 1\n")
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         self.proc = None
@@ -184,6 +223,70 @@ models = ["video"]
         self.assertEqual(result["model"], "video")
         self.assertIn(result["status"], ("queued", "submitted"))
         return result["id"]
+
+    def artifact_endpoint(self):
+        job = self.create_job()
+        return "/v1/media/jobs/" + job + "/content"
+
+    def artifact_calls(self):
+        return [call for call in self.calls() if call[1].startswith("/cdn/")]
+
+    def test_content_requires_owner_and_completion_and_strips_credentials(self):
+        endpoint = self.artifact_endpoint()
+        before = len(self.calls())
+        self.assertEqual(self.request("GET", endpoint, key=CALLER_B)[0], 404)
+        self.assertEqual(len(self.calls()), before)
+        self.assertEqual(self.request("GET", endpoint)[0], 409)
+        self.assertEqual(self.artifact_calls(), [])
+        self.server.job_status = "succeeded"
+        self.server.artifact_url = f"http://127.0.0.1:{self.server.server_address[1]}/cdn/video"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            conn.request("GET", endpoint, headers={"Authorization": "Bearer " + CALLER_A})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), "video/mp4")
+            self.assertEqual(response.getheader("Content-Disposition"), "attachment")
+            self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(response.read(), VIDEO)
+        finally:
+            conn.close()
+        self.assertEqual(self.artifact_calls(), [("GET", "/cdn/video", None, None)])
+
+    def test_download_rejects_unapproved_host_redirect_and_size(self):
+        endpoint = self.artifact_endpoint()
+        self.server.job_status = "succeeded"
+        port = self.server.server_address[1]
+        self.server.artifact_url = f"http://localhost:{port}/cdn/video"
+        self.assertEqual(self.request("GET", endpoint)[0], 502)
+        self.assertEqual(self.artifact_calls(), [])
+        for mode in ("redirect", "oversize", "html"):
+            with self.subTest(mode=mode):
+                self.server.artifact_mode = mode
+                self.server.artifact_url = f"http://127.0.0.1:{port}/cdn/video"
+                self.assertEqual(self.request("GET", endpoint)[0], 502)
+        self.assertEqual(len(self.artifact_calls()), 3)
+        self.assertTrue(all(call[1] == "/cdn/video" and call[2] is None for call in self.artifact_calls()))
+
+    def test_cancel_content_stream_releases_upstream_and_alias_capacity(self):
+        endpoint = self.artifact_endpoint()
+        self.server.job_status = "succeeded"
+        self.server.artifact_mode = "hold"
+        self.server.artifact_url = f"http://127.0.0.1:{self.server.server_address[1]}/cdn/video"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        self.addCleanup(conn.close)
+        conn.request("GET", endpoint, headers={"Authorization": "Bearer " + CALLER_A})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(len(VIDEO)), VIDEO)
+        before = len(self.calls())
+        self.assertEqual(self.request("GET", endpoint)[0], 429)
+        self.assertEqual(len(self.calls()), before)
+        response.close()
+        conn.close()
+        self.assertTrue(self.server.artifact_disconnected.wait(5))
+        self.server.artifact_mode = "normal"
+        self.assertEqual(self.request("GET", endpoint), (200, VIDEO))
 
     def test_owner_isolation_restart_account_binding_and_artifact(self):
         job = self.create_job()

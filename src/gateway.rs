@@ -57,6 +57,7 @@ pub struct Gateway {
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
     media_jobs: Option<JobStore>,
+    artifact_downloader: Option<media_jobs::ArtifactDownloader>,
     gemini_cache: Option<ResponseStore>,
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
@@ -111,6 +112,12 @@ impl Gateway {
             .map(ResponseStore::open)
             .transpose()?;
         let media_jobs = config.media_jobs.as_ref().map(JobStore::open).transpose()?;
+        let artifact_downloader = config
+            .media_jobs
+            .as_ref()
+            .and_then(|jobs| jobs.artifact_download.as_ref())
+            .map(media_jobs::ArtifactDownloader::new)
+            .transpose()?;
         let gemini_cache = config
             .gemini_cache
             .as_ref()
@@ -167,6 +174,7 @@ impl Gateway {
             pricing,
             response_store,
             media_jobs,
+            artifact_downloader,
             gemini_cache,
             response_locks: ResponseLocks::default(),
             routing,
@@ -483,6 +491,14 @@ pub async fn job_delete(
     forward(&g, req, Operation::JobDelete, Some(&id)).await
 }
 
+pub async fn job_content(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::JobContent, Some(&id)).await
+}
+
 pub async fn job_artifact(
     State(g): State<Arc<Gateway>>,
     Path(id): Path<String>,
@@ -612,6 +628,13 @@ async fn forward(
         Err(()) => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_session_id"),
     };
     let header_cache_key = PromptCacheKey::from_grok_header(operation, req.headers());
+    if operation == Operation::JobContent && g.artifact_downloader.is_none() {
+        return reject(
+            &mut audit,
+            StatusCode::NOT_FOUND,
+            "job_artifact_download_disabled",
+        );
+    }
     let job_store = if operation.is_job() {
         match &g.media_jobs {
             Some(store) => Some(store),
@@ -1116,6 +1139,7 @@ async fn forward(
             Operation::ResponsesGet
             | Operation::JobGet
             | Operation::JobArtifact
+            | Operation::JobContent
             | Operation::GeminiCacheGet => g.client.get(endpoint),
             Operation::ResponsesDelete | Operation::JobDelete | Operation::GeminiCacheDelete => {
                 g.client.delete(endpoint)
@@ -1449,7 +1473,7 @@ async fn forward(
                         system_answers,
                         include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
                     },
-                    g.response_store.as_ref(),
+                    g,
                 )
                 .await;
             }
@@ -1774,6 +1798,54 @@ struct ReplyTiming<'a> {
     include_usage: bool,
 }
 
+async fn download_job_artifact(
+    downloader: &media_jobs::ArtifactDownloader,
+    binding: &StoredResponse,
+    value: &Value,
+    mut audit: Audit,
+    deadline: Instant,
+) -> Response {
+    let url = match media_jobs::artifact_url(binding, value) {
+        Ok(url) => url,
+        Err((status, reason)) => return reject(&mut audit, status, reason),
+    };
+    let first_deadline = deadline.min(Instant::now() + FIRST);
+    let (response, kind) = match downloader.fetch(url, first_deadline).await {
+        Ok(result) => result,
+        Err((status, reason)) => return reject(&mut audit, status, reason),
+    };
+    let id = audit.id.clone();
+    match stream::relay_binary(
+        response,
+        audit,
+        deadline,
+        first_deadline,
+        downloader.max_bytes,
+        stream::BinaryStreamKind::JobArtifact,
+    )
+    .await
+    {
+        Ok(body) => tagged(
+            (
+                [
+                    (header::CONTENT_TYPE, kind),
+                    (header::CONTENT_DISPOSITION, "attachment"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                body,
+            )
+                .into_response(),
+            &id,
+        ),
+        Err((mut audit, status)) => reject(
+            &mut audit,
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            "job_artifact_download_failed",
+        ),
+    }
+}
+
 async fn complete(
     mut response: reqwest::Response,
     mut audit: Audit,
@@ -1781,8 +1853,9 @@ async fn complete(
     operation: Operation,
     mut context: ResponseContext,
     timing: ReplyTiming<'_>,
-    store: Option<&ResponseStore>,
+    gateway: &Gateway,
 ) -> Response {
+    let store = gateway.response_store.as_ref();
     let ReplyTiming {
         streaming,
         deadline,
@@ -1913,12 +1986,13 @@ async fn complete(
             );
         };
         let id = audit.id.clone();
-        return match stream::relay_audio(
+        return match stream::relay_binary(
             response,
             audit,
             deadline,
             first_deadline,
             MAX_RESPONSE_BYTES,
+            stream::BinaryStreamKind::Audio,
         )
         .await
         {
@@ -1968,7 +2042,7 @@ async fn complete(
         };
         match timeout_at(until, response.chunk()).await {
             Ok(Ok(Some(chunk))) if data.len().saturating_add(chunk.len()) <= max_bytes => {
-                if !chunk.is_empty() {
+                if !chunk.is_empty() && operation != Operation::JobContent {
                     audit.first_byte();
                 }
                 data.extend_from_slice(&chunk);
@@ -2018,6 +2092,13 @@ async fn complete(
         );
     }
     if let Some((store, binding)) = job_reply {
+        if operation == Operation::JobContent {
+            let downloader = gateway
+                .artifact_downloader
+                .as_ref()
+                .expect("enabled artifact download");
+            return download_job_artifact(downloader, &binding, &value, audit, deadline).await;
+        }
         return match media_jobs::reply(operation, &binding, store, &value, deadline).await {
             Ok((status, body)) => resource_result(audit, status, body, "success"),
             Err((status, reason)) => reject(&mut audit, status, reason),

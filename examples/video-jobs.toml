@@ -4,6 +4,12 @@ listen = "127.0.0.1:8787"
 path = "./media-jobs.sqlite"
 ttl_secs = 604800
 
+# Use the artifact hostname from your provider's task result.
+[media_jobs.artifact_download]
+max_bytes = 134217728
+[media_jobs.artifact_download.egress]
+allowed_hosts = ["video-artifacts.example.com"]
+
 [upstreams.ark]
 base_url = "https://ark.cn-beijing.volces.com/api/v3"
 

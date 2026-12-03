@@ -18,6 +18,7 @@ pub struct JobConfig {
     pub path: PathBuf,
     #[serde(default = "default_ttl_secs")]
     pub ttl_secs: u64,
+    pub artifact_download: Option<crate::media_jobs::DownloadConfig>,
 }
 impl JobConfig {
     pub fn validate(&self) -> Result<(), String> {
@@ -31,6 +32,9 @@ impl JobConfig {
         }
         if !(1..=MAX_TTL).contains(&self.ttl_secs) {
             return Err("media jobs ttl_secs out of range".into());
+        }
+        if let Some(config) = &self.artifact_download {
+            config.validate()?;
         }
         Ok(())
     }

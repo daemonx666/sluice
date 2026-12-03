@@ -17,6 +17,7 @@ pub enum Operation {
     JobGet,
     JobDelete,
     JobArtifact,
+    JobContent,
     Realtime,
     Responses,
     ResponsesCount,
@@ -91,12 +92,15 @@ impl Operation {
     pub fn is_job(self) -> bool {
         matches!(
             self,
-            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact
+            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent
         )
     }
 
     pub fn is_job_resource(self) -> bool {
-        matches!(self, Self::JobGet | Self::JobDelete | Self::JobArtifact)
+        matches!(
+            self,
+            Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent
+        )
     }
 
     pub fn valid_job_id(value: &str) -> bool {
@@ -138,9 +142,11 @@ impl Operation {
             Self::Speech => Protocol::AudioSpeech,
             Self::Transcribe => Protocol::AudioTranscriptions,
             Self::TranslateAudio => Protocol::AudioTranslations,
-            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact => {
-                Protocol::VideoJobs
-            }
+            Self::JobCreate
+            | Self::JobGet
+            | Self::JobDelete
+            | Self::JobArtifact
+            | Self::JobContent => Protocol::VideoJobs,
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 Protocol::Responses
             }
@@ -225,7 +231,7 @@ impl Operation {
                 Self::JobCreate => {
                     segments.extend(["contents", "generations", "tasks"]);
                 }
-                Self::JobGet | Self::JobDelete | Self::JobArtifact => {
+                Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent => {
                     if !Self::valid_job_id(model) {
                         return None;
                     }
@@ -313,6 +319,7 @@ impl Operation {
             | Self::JobGet
             | Self::JobDelete
             | Self::JobArtifact
+            | Self::JobContent
             | Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -708,7 +715,7 @@ impl Operation {
         if object.contains_key("error")
             && !(self.is_job()
                 && (object.get("error") == Some(&Value::Null)
-                    || (matches!(self, Self::JobGet | Self::JobArtifact)
+                    || (matches!(self, Self::JobGet | Self::JobArtifact | Self::JobContent)
                         && object.get("status").and_then(Value::as_str) == Some("failed"))))
         {
             return false;
@@ -753,7 +760,7 @@ impl Operation {
                 .get("id")
                 .and_then(Value::as_str)
                 .is_some_and(Self::valid_job_id),
-            Self::JobGet | Self::JobArtifact => {
+            Self::JobGet | Self::JobArtifact | Self::JobContent => {
                 object
                     .get("id")
                     .and_then(Value::as_str)
@@ -1018,6 +1025,7 @@ impl Operation {
             | Self::JobGet
             | Self::JobDelete
             | Self::JobArtifact
+            | Self::JobContent
             | Self::Realtime => None,
             Self::Chat
             | Self::Embeddings
@@ -1058,6 +1066,7 @@ impl Operation {
             | Self::JobGet
             | Self::JobDelete
             | Self::JobArtifact
+            | Self::JobContent
             | Self::Realtime => return None,
             Self::Speech => return None,
             Self::ImageGenerate | Self::ImageEdit | Self::Transcribe | Self::TranslateAudio => (
@@ -1230,6 +1239,7 @@ impl Operation {
             | Self::JobGet
             | Self::JobDelete
             | Self::JobArtifact
+            | Self::JobContent
             | Self::Realtime
             | Self::Moderations
             | Self::BedrockConverse

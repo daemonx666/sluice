@@ -410,15 +410,17 @@ pub fn audio_content_type(headers: &HeaderMap) -> Option<HeaderValue> {
     .then(|| value.clone())
 }
 
-async fn audio_chunk(
+async fn binary_chunk(
     response: &mut reqwest::Response,
     deadline: Instant,
 ) -> io::Result<Option<Bytes>> {
     loop {
         let chunk = timeout_at(deadline, response.chunk())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream audio timed out"))?
-            .map_err(|_| io::Error::other("upstream audio failed"))?;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "upstream binary stream timed out")
+            })?
+            .map_err(|_| io::Error::other("upstream binary stream failed"))?;
         match chunk {
             Some(chunk) if chunk.is_empty() => continue,
             chunk => return Ok(chunk),
@@ -426,12 +428,18 @@ async fn audio_chunk(
     }
 }
 
-pub async fn relay_audio(
+pub enum BinaryStreamKind {
+    Audio,
+    JobArtifact,
+}
+
+pub async fn relay_binary(
     mut response: reqwest::Response,
     mut audit: crate::audit::Audit,
     deadline: Instant,
     first_deadline: Instant,
     max_bytes: usize,
+    kind: BinaryStreamKind,
 ) -> Result<Body, (Box<crate::audit::Audit>, u16)> {
     if response
         .content_length()
@@ -439,7 +447,7 @@ pub async fn relay_audio(
     {
         return Err((Box::new(audit), 502));
     }
-    let first = match audio_chunk(&mut response, first_deadline).await {
+    let first = match binary_chunk(&mut response, first_deadline).await {
         Ok(Some(bytes)) if bytes.len() <= max_bytes => bytes,
         Ok(_) => return Err((Box::new(audit), 502)),
         Err(error) => return Err((Box::new(audit), stream_error_status(&error))),
@@ -449,7 +457,7 @@ pub async fn relay_audio(
         let mut remaining = max_bytes - first.len();
         yield Ok::<Bytes, io::Error>(first);
         loop {
-            match audio_chunk(&mut response, deadline.min(Instant::now() + IDLE_TIMEOUT)).await {
+            match binary_chunk(&mut response, deadline.min(Instant::now() + IDLE_TIMEOUT)).await {
                 Ok(Some(bytes)) if bytes.len() <= remaining => {
                     remaining -= bytes.len();
                     yield Ok(bytes);
@@ -459,12 +467,18 @@ pub async fn relay_audio(
                     break;
                 }
                 Ok(Some(_)) => {
-                    audit.finish(502, "audio_too_large");
-                    yield Err(io::Error::new(io::ErrorKind::InvalidData, "upstream audio too large"));
+                    audit.finish(502, match kind {
+                        BinaryStreamKind::Audio => "audio_too_large",
+                        BinaryStreamKind::JobArtifact => "job_artifact_too_large",
+                    });
+                    yield Err(io::Error::new(io::ErrorKind::InvalidData, "upstream binary stream too large"));
                     break;
                 }
                 Err(error) => {
-                    audit.finish(stream_error_status(&error), "audio_stream_error");
+                    audit.finish(stream_error_status(&error), match kind {
+                        BinaryStreamKind::Audio => "audio_stream_error",
+                        BinaryStreamKind::JobArtifact => "job_artifact_stream_error",
+                    });
                     yield Err(error);
                     break;
                 }

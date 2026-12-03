@@ -227,6 +227,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "/v1/media/jobs/{job_id}/artifact",
             get(gateway::job_artifact),
         )
+        .route("/v1/media/jobs/{job_id}/content", get(gateway::job_content))
         .route(
             "/v1/responses",
             get(gateway::responses_socket::upgrade).post(gateway::responses),
