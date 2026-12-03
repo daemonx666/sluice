@@ -66,6 +66,12 @@ ttl_secs = 86400
 
 图片编辑 `POST /v1/images/edits` 使用 `image_edits`，允许图片与文本输入，接受 `image`、`image[]` 和可选 `mask` 文件字段。音频转写和翻译分别使用 `POST /v1/audio/transcriptions`（`audio_transcriptions`）及 `POST /v1/audio/translations`（`audio_translations`），允许音频及可选文本提示。发送 multipart 文件并显式指定模型别名。单文件上限 25 MiB，整个请求上限 32 MiB，最多 96 个字段。音频支持同步 JSON、纯文本及字幕，计量时长保持上游单位。合成、转写及翻译共用原有账号、权限、预算与用量。
 
+### 异步视频作业
+
+启用 `[media_jobs]` SQLite 存储并为 Seedance 目标声明 `video_jobs`。使用 `POST /v1/media/jobs` 提交原生 `content` 与模型别名，默认返回 202 和公有作业 ID。查询用 `GET /v1/media/jobs/{id}`，取消或删除用 `DELETE /v1/media/jobs/{id}`，获取完成产物地址用 `GET /v1/media/jobs/{id}/artifact`。调用方、模型和原上游账号绑定持久保存；产物地址与任务状态遵循上游有效期。运行中的任务由上游拒绝取消。[完整配置](examples/video-jobs.toml) · [火山方舟作业 API](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)
+
+客户端可用 `Idempotency-Key` 关联创建重试。与原请求体一致的重试返回同一作业 ID，同键不同请求返回 409。遇到出站后超时或供应商未确认时保留 `submission_unknown`，通过 `submission_request_id` 核查用量与账单。幂等键在配置保留期内有效。媒体预算预留由对账结算。
+
 ## 模型路由与账号恢复
 
 [双上游配置示例](examples/model-routing.toml)将一个公开别名映射到两个目标。两者健康时，普通文本请求按 3∶1 分流；工具调用、流式或图片请求只发往声明了对应能力的目标。所有别名继续共用上游账号池。
@@ -223,6 +229,7 @@ python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/vector_api.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/media_api.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/media_upload.py
+python3 -B tests/video_jobs.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

@@ -1,3 +1,6 @@
 /target/
 /sluice.toml
 /.env
+/media-jobs.sqlite
+/media-jobs.sqlite-wal
+/media-jobs.sqlite-shm

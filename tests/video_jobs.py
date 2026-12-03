@@ -1,0 +1,279 @@
+"""Local asynchronous video job acceptance; no real provider calls."""
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from gateway_e2e import BINARY, ROOT, free_port
+
+CALLER_A = "video-caller-private-a"
+CALLER_B = "video-caller-private-b"
+ACCOUNT_A = "video-account-private-a"
+ACCOUNT_B = "video-account-private-b"
+PROVIDER_ID = "upstream-task-secret"
+ARTIFACT = "https://example.invalid/local-test-video.mp4"
+BASE = "/api/v3/contents/generations/tasks"
+
+
+class SeedanceMock(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, data):
+        payload = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def record(self, body=None):
+        with self.server.lock:
+            self.server.calls.append((self.command, self.path, self.headers.get("Authorization"), body))
+            return self.server.mode, self.server.job_status
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        mode, _ = self.record(body)
+        if self.path != BASE:
+            self.reply(404, {})
+        elif mode == "error":
+            self.reply(500, {"error": "upstream unavailable"})
+        elif mode == "disconnect":
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        else:
+            self.reply(200, {"id": PROVIDER_ID})
+
+    def do_GET(self):
+        _, status = self.record()
+        if self.path != BASE + "/" + PROVIDER_ID:
+            self.reply(404, {})
+            return
+        result = {"id": PROVIDER_ID, "model": "video-real", "status": status}
+        if status == "succeeded":
+            result["content"] = {"video_url": ARTIFACT}
+        self.reply(200, result)
+
+    def do_DELETE(self):
+        _, status = self.record()
+        if self.path != BASE + "/" + PROVIDER_ID:
+            self.reply(404, {})
+        elif status == "queued":
+            self.reply(200, {})
+        else:
+            self.reply(400, {"error": "not cancelable"})
+
+
+class VideoJobs(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), SeedanceMock)
+        self.server.daemon_threads = True
+        self.server.lock = threading.Lock()
+        self.server.calls = []
+        self.server.mode = "ok"
+        self.server.job_status = "queued"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop_server)
+        self.port = free_port()
+        upstream = self.server.server_address[1]
+        self.path = Path(self.temp.name) / "config.toml"
+        self.path.write_text(f'''listen = "127.0.0.1:{self.port}"
+[media_jobs]
+path = {json.dumps(str(Path(self.temp.name) / "jobs.sqlite"))}
+ttl_secs = 86400
+[models]
+video = [{{ upstream = "seedance", model = "video-real" }}]
+[upstreams.seedance]
+base_url = "http://127.0.0.1:{upstream}/api/v3"
+[upstreams.seedance.accounts]
+a = "VIDEO_ACCOUNT_A"
+b = "VIDEO_ACCOUNT_B"
+[upstreams.seedance.models.video-real]
+protocols = ["video_jobs"]
+inputs = ["text"]
+tools = false
+streaming = false
+[callers.a]
+key_env = "VIDEO_CALLER_A"
+models = ["video"]
+[callers.b]
+key_env = "VIDEO_CALLER_B"
+models = ["video"]
+''')
+        self.log = open(Path(self.temp.name) / "gateway.log", "w+")
+        self.addCleanup(self.log.close)
+        self.proc = None
+        self.addCleanup(self.stop_process)
+        self.start_process()
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def start_process(self):
+        env = dict(os.environ, SLUICE_CONFIG=str(self.path), VIDEO_ACCOUNT_A=ACCOUNT_A, VIDEO_ACCOUNT_B=ACCOUNT_B,
+                   VIDEO_CALLER_A=CALLER_A, VIDEO_CALLER_B=CALLER_B)
+        self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                self.log.flush()
+                self.log.seek(0)
+                self.fail("gateway exited: " + self.log.read())
+            try:
+                if self.request("GET", "/healthz", key=None)[0] == 200:
+                    return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("gateway startup timed out")
+
+    def stop_process(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+
+    def request(self, method, path, body=None, *, key=CALLER_A, idem=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {} if key is None else {"Authorization": "Bearer " + key}
+        if idem is not None:
+            headers["Idempotency-Key"] = idem
+        payload = None if body is None else json.dumps(body).encode()
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, payload, headers)
+            response = conn.getresponse()
+            raw = response.read()
+            self.assertNotIn(PROVIDER_ID.encode(), raw)
+            return response.status, raw
+        finally:
+            conn.close()
+
+    def calls(self):
+        with self.server.lock:
+            return list(self.server.calls)
+
+    def create(self, *, key=CALLER_A, idem=None, prompt="a small bird"):
+        return self.request("POST", "/v1/media/jobs", {"model": "video", "content": [{"type": "text", "text": prompt}]}, key=key, idem=idem)
+
+    def create_job(self, idem=None):
+        status, raw = self.create(idem=idem)
+        self.assertEqual(status, 202, raw)
+        result = json.loads(raw)
+        self.assertTrue(result["id"].startswith("job_sluice_"), result)
+        self.assertEqual(result["model"], "video")
+        self.assertIn(result["status"], ("queued", "submitted"))
+        return result["id"]
+
+    def test_owner_isolation_restart_account_binding_and_artifact(self):
+        job = self.create_job()
+        first = self.calls()[0]
+        self.assertEqual(first[:3], ("POST", BASE, "Bearer " + ACCOUNT_A))
+        self.assertEqual(first[3]["model"], "video-real")
+        self.assertEqual(first[3]["content"], [{"type": "text", "text": "a small bird"}])
+        for method, suffix in (("GET", ""), ("DELETE", ""), ("GET", "/artifact")):
+            for key, identifier in ((CALLER_B, job), (CALLER_A, "job_sluice_nonexistent"), (CALLER_A, PROVIDER_ID)):
+                with self.subTest(method=method, identifier=identifier):
+                    before = len(self.calls())
+                    self.assertEqual(self.request(method, "/v1/media/jobs/" + identifier + suffix, key=key)[0], 404)
+                    self.assertEqual(len(self.calls()), before)
+        self.stop_process()
+        self.start_process()
+        status, raw = self.request("GET", "/v1/media/jobs/" + job)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual((json.loads(raw)["id"], json.loads(raw)["model"]), (job, "video"))
+        self.assertEqual(self.calls()[-1][:3], ("GET", BASE + "/" + PROVIDER_ID, first[2]))
+        self.assertEqual(self.request("GET", "/v1/media/jobs/" + job + "/artifact")[0], 409)
+        self.server.job_status = "succeeded"
+        status, raw = self.request("GET", "/v1/media/jobs/" + job)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["id"], job)
+        self.assertEqual(self.calls()[-1][2], first[2])
+        status, raw = self.request("GET", "/v1/media/jobs/" + job + "/artifact")
+        self.assertEqual(status, 200, raw)
+        artifact = json.loads(raw)
+        self.assertEqual((artifact["id"], artifact["url"]), (job, ARTIFACT))
+        self.assertTrue(all(call[2] == first[2] for call in self.calls()))
+
+    def test_cancel_queued_uses_owner_and_running_failure_stays_failure(self):
+        job = self.create_job()
+        status, raw = self.request("DELETE", "/v1/media/jobs/" + job)
+        self.assertIn(status, (200, 202), raw)
+        deletes = [call for call in self.calls() if call[0] == "DELETE"]
+        self.assertEqual(len(deletes), 1)
+        self.assertEqual(deletes[0][1:3], (BASE + "/" + PROVIDER_ID, "Bearer " + ACCOUNT_A))
+
+    def test_running_job_cannot_be_cancelled_when_provider_refuses(self):
+        job = self.create_job()
+        self.server.job_status = "running"
+        status, raw = self.request("GET", "/v1/media/jobs/" + job)
+        self.assertEqual(status, 200, raw)
+        status, raw = self.request("DELETE", "/v1/media/jobs/" + job)
+        self.assertTrue(400 <= status < 600, (status, raw))
+        self.assertEqual([call[0] for call in self.calls()].count("DELETE"), 1)
+
+    def test_idempotency_same_payload_and_conflicting_payload(self):
+        job = self.create_job(idem="stable-key")
+        status, raw = self.create(idem="stable-key")
+        self.assertEqual(status, 202, raw)
+        self.assertEqual(json.loads(raw)["id"], job)
+        self.assertEqual([call[0] for call in self.calls()].count("POST"), 1)
+        status, _ = self.create(idem="stable-key", prompt="a different bird")
+        self.assertEqual(status, 409)
+        self.assertEqual([call[0] for call in self.calls()].count("POST"), 1)
+        # The same key from a different owner must never return the first owner's job.
+        status, raw = self.create(key=CALLER_B, idem="stable-key")
+        self.assertEqual(status, 202, raw)
+        self.assertNotEqual(json.loads(raw)["id"], job)
+        self.assertEqual([call[0] for call in self.calls()].count("POST"), 2)
+
+    def test_concurrent_requests_claim_one_submission(self):
+        barrier = threading.Barrier(2)
+        def submit():
+            barrier.wait(timeout=3)
+            status, raw = self.create(idem="concurrent-claim")
+            self.assertEqual(status, 202, raw)
+            return json.loads(raw)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(submit)
+            second = pool.submit(submit)
+            rows = [first.result(timeout=8), second.result(timeout=8)]
+        self.assertEqual(rows[0]["id"], rows[1]["id"])
+        self.assertEqual(rows[0]["submission_request_id"], rows[1]["submission_request_id"])
+        self.assertEqual(len([call for call in self.calls() if call[0] == "POST"]), 1)
+
+    def test_submission_failure_or_disconnect_never_replays_same_key(self):
+        for mode in ("error", "disconnect"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                before = len([call for call in self.calls() if call[0] == "POST"])
+                status, _ = self.create(idem="failed-" + mode)
+                self.assertGreaterEqual(status, 400)
+                self.assertEqual(len([call for call in self.calls() if call[0] == "POST"]), before + 1)
+                self.server.mode = "ok"
+                self.create(idem="failed-" + mode)
+                self.assertEqual(len([call for call in self.calls() if call[0] == "POST"]), before + 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,8 @@ mod capabilities;
 mod config;
 mod credential;
 mod gateway;
+mod media_jobs;
+mod media_jobs_store;
 mod media_upload;
 mod pricing;
 mod probe;
@@ -78,6 +80,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/audio/transcriptions", post(gateway::transcribe))
         .route("/v1/audio/translations", post(gateway::translate_audio))
         .route("/v1/audio/speech", post(gateway::speech))
+        .route("/v1/media/jobs", post(gateway::job_create))
+        .route(
+            "/v1/media/jobs/{job_id}",
+            get(gateway::job_get).delete(gateway::job_delete),
+        )
+        .route(
+            "/v1/media/jobs/{job_id}/artifact",
+            get(gateway::job_artifact),
+        )
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))
         .route(

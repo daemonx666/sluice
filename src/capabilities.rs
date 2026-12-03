@@ -13,6 +13,7 @@ pub enum Protocol {
     AudioSpeech,
     AudioTranscriptions,
     AudioTranslations,
+    VideoJobs,
     Responses,
     Messages,
     Gemini,
@@ -29,6 +30,7 @@ impl Protocol {
             Self::AudioSpeech => "audio_speech",
             Self::AudioTranscriptions => "audio_transcriptions",
             Self::AudioTranslations => "audio_translations",
+            Self::VideoJobs => "video_jobs",
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
@@ -143,7 +145,8 @@ impl Requirements {
                             | Protocol::ImageEdits
                             | Protocol::AudioSpeech
                             | Protocol::AudioTranscriptions
-                            | Protocol::AudioTranslations => false,
+                            | Protocol::AudioTranslations
+                            | Protocol::VideoJobs => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -169,6 +172,32 @@ impl Requirements {
                     .is_some_and(|s| !s.is_empty())
                 {
                     result.inputs.insert(Input::Text);
+                }
+            }
+            Protocol::VideoJobs => {
+                if let Some(content) = body.get("content") {
+                    match content.as_array() {
+                        Some(items) => {
+                            for item in items {
+                                match item.get("type").and_then(Value::as_str) {
+                                    Some("text") => {
+                                        result.inputs.insert(Input::Text);
+                                    }
+                                    Some("image_url") => {
+                                        result.inputs.insert(Input::Image);
+                                    }
+                                    Some("audio_url") => {
+                                        result.inputs.insert(Input::Audio);
+                                    }
+                                    Some("video_url") => {
+                                        result.inputs.insert(Input::File);
+                                    }
+                                    _ => result.unknown_input = true,
+                                }
+                            }
+                        }
+                        None => result.unknown_input = true,
+                    }
                 }
             }
             Protocol::Responses => {

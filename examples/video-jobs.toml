@@ -1,0 +1,23 @@
+listen = "127.0.0.1:8787"
+
+[media_jobs]
+path = "./media-jobs.sqlite"
+ttl_secs = 604800
+
+[upstreams.ark]
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+
+[upstreams.ark.accounts]
+primary = "SLUICE_ARK_KEY"
+
+[upstreams.ark.models.seedance-endpoint]
+protocols = ["video_jobs"]
+inputs = ["text", "image", "audio", "file"]
+
+[[models.team-video]]
+upstream = "ark"
+model = "seedance-endpoint"
+
+[callers.app]
+key_env = "SLUICE_APP_KEY"
+models = ["team-video"]

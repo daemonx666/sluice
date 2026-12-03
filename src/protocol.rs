@@ -11,6 +11,10 @@ pub enum Operation {
     Speech,
     Transcribe,
     TranslateAudio,
+    JobCreate,
+    JobGet,
+    JobDelete,
+    JobArtifact,
     Responses,
     ResponsesCount,
     ResponsesGet,
@@ -34,11 +38,34 @@ impl Operation {
                 | Self::Speech
                 | Self::Transcribe
                 | Self::TranslateAudio
+                | Self::JobCreate
                 | Self::Responses
                 | Self::Messages
                 | Self::GeminiGenerate
                 | Self::GeminiStream
         )
+    }
+
+    pub fn is_job(self) -> bool {
+        matches!(
+            self,
+            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact
+        )
+    }
+
+    pub fn is_job_resource(self) -> bool {
+        matches!(self, Self::JobGet | Self::JobDelete | Self::JobArtifact)
+    }
+
+    pub fn valid_job_id(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 256
+            && value.trim() == value
+            && !value.contains("..")
+            && value != "."
+            && !value
+                .chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\')
     }
 
     pub fn is_upload(self) -> bool {
@@ -62,6 +89,9 @@ impl Operation {
             Self::Speech => Protocol::AudioSpeech,
             Self::Transcribe => Protocol::AudioTranscriptions,
             Self::TranslateAudio => Protocol::AudioTranslations,
+            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact => {
+                Protocol::VideoJobs
+            }
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 Protocol::Responses
             }
@@ -99,6 +129,15 @@ impl Operation {
                 }
                 Self::TranslateAudio => {
                     segments.extend(["audio", "translations"]);
+                }
+                Self::JobCreate => {
+                    segments.extend(["contents", "generations", "tasks"]);
+                }
+                Self::JobGet | Self::JobDelete | Self::JobArtifact => {
+                    if !Self::valid_job_id(model) {
+                        return None;
+                    }
+                    segments.extend(["contents", "generations", "tasks", model]);
                 }
                 Self::Responses => {
                     segments.push("responses");
@@ -164,7 +203,11 @@ impl Operation {
             | Self::ImageEdit
             | Self::Speech
             | Self::Transcribe
-            | Self::TranslateAudio => match input.get("stream") {
+            | Self::TranslateAudio
+            | Self::JobCreate
+            | Self::JobGet
+            | Self::JobDelete
+            | Self::JobArtifact => match input.get("stream") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
                 _ => None,
             },
@@ -181,6 +224,110 @@ impl Operation {
         }
     }
 
+    fn valid_job_content(body: &Value) -> bool {
+        fn forbidden(value: &Value) -> bool {
+            match value {
+                Value::Object(map) => map.iter().any(|(key, value)| {
+                    let k = key.to_ascii_lowercase();
+                    k == "callback_url"
+                        || k == "draft_task"
+                        || k == "draft_task_id"
+                        || k == "task_id"
+                        || k.ends_with("_task_id")
+                        || forbidden(value)
+                }),
+                Value::Array(items) => items.iter().any(forbidden),
+                _ => false,
+            }
+        }
+        fn media_url(value: &str, kind: &str) -> bool {
+            if let Some(rest) = value.strip_prefix("data:") {
+                let Some((metadata, data)) = rest.split_once(',') else {
+                    return false;
+                };
+                let Some(mime) = metadata.strip_suffix(";base64") else {
+                    return false;
+                };
+                let Some(subtype) = mime.strip_prefix(kind).and_then(|v| v.strip_prefix('/'))
+                else {
+                    return false;
+                };
+                if subtype.is_empty()
+                    || !subtype
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+                    || data.is_empty()
+                    || data.len() % 4 != 0
+                {
+                    return false;
+                }
+                let unpadded = data.trim_end_matches('=');
+                return !unpadded.is_empty()
+                    && data.len() - unpadded.len() <= 2
+                    && unpadded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'));
+            }
+            reqwest::Url::parse(value).ok().is_some_and(|url| {
+                url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+            })
+        }
+        if forbidden(body) {
+            return false;
+        }
+        body.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|item| {
+                        let Some(object) = item.as_object() else {
+                            return false;
+                        };
+                        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        if !object
+                            .keys()
+                            .all(|key| key == "type" || key == "role" || key == kind)
+                        {
+                            return false;
+                        }
+                        if item.get("role").is_some_and(|v| !v.is_string()) {
+                            return false;
+                        }
+                        match kind {
+                            "text" => item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty()),
+                            "image_url" | "audio_url" | "video_url" => {
+                                let Some(reference) = item.get(kind).and_then(Value::as_object)
+                                else {
+                                    return false;
+                                };
+                                if reference.len() != 1 {
+                                    return false;
+                                }
+                                let media = match kind {
+                                    "image_url" => "image",
+                                    "audio_url" => "audio",
+                                    _ => "video",
+                                };
+                                reference
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|url| media_url(url, media))
+                            }
+                            _ => false,
+                        }
+                    })
+            })
+    }
+
     pub fn valid_request(self, body: &Value) -> bool {
         fn tokens(value: &Value) -> bool {
             value.as_array().is_some_and(|items| {
@@ -191,6 +338,7 @@ impl Operation {
             value.as_str().is_some_and(|s| !s.is_empty())
         }
         match self {
+            Self::JobCreate => Self::valid_job_content(body),
             Self::Embeddings => match body.get("input") {
                 Some(Value::String(s)) => !s.is_empty(),
                 Some(Value::Array(values)) if !values.is_empty() => {
@@ -248,11 +396,33 @@ impl Operation {
         let Some(object) = value.as_object() else {
             return false;
         };
-        if object.contains_key("error") {
+        if object.contains_key("error")
+            && !(self.is_job()
+                && (object.get("error") == Some(&Value::Null)
+                    || (matches!(self, Self::JobGet | Self::JobArtifact)
+                        && object.get("status").and_then(Value::as_str) == Some("failed"))))
+        {
             return false;
         }
         match self {
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
+            Self::JobCreate => object
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(Self::valid_job_id),
+            Self::JobGet | Self::JobArtifact => {
+                object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(Self::valid_job_id)
+                    && matches!(
+                        object.get("status").and_then(Value::as_str),
+                        Some(
+                            "queued" | "running" | "succeeded" | "failed" | "cancelled" | "expired"
+                        )
+                    )
+            }
+            Self::JobDelete => true,
             Self::ImageGenerate | Self::ImageEdit => {
                 object.get("created").and_then(Value::as_u64).is_some()
                     && object
@@ -352,6 +522,7 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
+            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact => None,
             Self::Chat
             | Self::Embeddings
             | Self::ImageGenerate
@@ -374,6 +545,7 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
+            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact => return None,
             Self::Speech => return None,
             Self::ImageGenerate | Self::ImageEdit | Self::Transcribe | Self::TranslateAudio => (
                 number("input_tokens"),
@@ -443,7 +615,8 @@ impl Operation {
             | Protocol::ImageEdits
             | Protocol::AudioSpeech
             | Protocol::AudioTranscriptions
-            | Protocol::AudioTranslations => None,
+            | Protocol::AudioTranslations
+            | Protocol::VideoJobs => None,
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -534,7 +707,11 @@ impl Operation {
             | Self::ImageEdit
             | Self::Speech
             | Self::Transcribe
-            | Self::TranslateAudio => false,
+            | Self::TranslateAudio
+            | Self::JobCreate
+            | Self::JobGet
+            | Self::JobDelete
+            | Self::JobArtifact => false,
         }
     }
 }
@@ -713,5 +890,37 @@ mod tests {
                 .usage(&json!({"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}})),
             Some(json!({"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}))
         );
+    }
+    #[test]
+    fn job_paths_validation_and_safe_inputs() {
+        assert!(Operation::JobCreate.is_job());
+        assert!(Operation::JobGet.is_job_resource());
+        assert!(!Operation::JobCreate.is_job_resource());
+        assert_eq!(
+            Operation::JobGet
+                .path("https://example.test/v3/", "task-123")
+                .unwrap()
+                .path(),
+            "/v3/contents/generations/tasks/task-123"
+        );
+        assert!(
+            Operation::JobGet
+                .path("https://example.test/v3/", "../bad")
+                .is_none()
+        );
+        let request = json!({"content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.test/image"}}]});
+        assert!(Operation::JobCreate.valid_request(&request));
+        assert!(!Operation::JobCreate.valid_request(
+            &json!({"content":[{"type":"image_url","image_url":{"url":"asset://private"}}]})
+        ));
+        assert!(!Operation::JobCreate.valid_request(
+            &json!({"content":[{"type":"text","text":"hello"}],"draft_task_id":"private"})
+        ));
+        assert!(!Operation::JobCreate.valid_request(&json!({"content":[{"type":"text","text":"hello"}],"callback_url":"https://example.test"})));
+        assert!(
+            Operation::JobGet
+                .valid_reply(&json!({"id":"task-123","status":"running","error":null}))
+        );
+        assert!(Operation::JobDelete.valid_reply(&json!({})));
     }
 }

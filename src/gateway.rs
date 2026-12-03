@@ -4,10 +4,12 @@ use crate::{
     bridge::{Bridge, BridgeStream},
     capabilities::{Protocol, Requirements},
     config::Config,
+    media_jobs,
+    media_jobs_store::{JobClaim, JobError, JobState, JobStore},
     media_upload::{self, Upload, UploadError},
     protocol::Operation,
     response_context::{ResponseContext, ResponseLocks, valid_public_id},
-    response_store::ResponseStore,
+    response_store::{ResponseStore, StoredResponse},
     routing::{NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
     stream,
@@ -47,6 +49,7 @@ pub struct Gateway {
     pub(crate) admin_state: Option<crate::admin_state::AdminState>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
+    media_jobs: Option<JobStore>,
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
     pub(crate) client: reqwest::Client,
@@ -96,6 +99,7 @@ impl Gateway {
             .as_ref()
             .map(ResponseStore::open)
             .transpose()?;
+        let media_jobs = config.media_jobs.as_ref().map(JobStore::open).transpose()?;
         let routing = Routing::new(&config)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -111,6 +115,7 @@ impl Gateway {
             admin_state: None,
             pricing,
             response_store,
+            media_jobs,
             response_locks: ResponseLocks::default(),
             routing,
             client,
@@ -134,6 +139,16 @@ fn reject(audit: &mut Audit, status: StatusCode, code: &'static str) -> Response
     };
     let body = Json(error_body(audit.protocol, status, code, kind));
     tagged((status, body).into_response(), &audit.id)
+}
+
+fn job_result(mut audit: Audit, status: StatusCode, body: Value, outcome: &str) -> Response {
+    audit.finish(status.as_u16(), outcome);
+    let mut response = tagged((status, Json(body)).into_response(), &audit.id);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 fn error_body(protocol: Protocol, status: StatusCode, code: &str, kind: &str) -> Value {
@@ -267,6 +282,34 @@ pub async fn speech(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Speech, None).await
 }
 
+pub async fn job_create(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::JobCreate, None).await
+}
+
+pub async fn job_get(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::JobGet, Some(&id)).await
+}
+
+pub async fn job_delete(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::JobDelete, Some(&id)).await
+}
+
+pub async fn job_artifact(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::JobArtifact, Some(&id)).await
+}
+
 pub async fn responses(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Responses, None).await
 }
@@ -352,10 +395,42 @@ async fn forward(
         Ok(value) => value.map(str::to_owned),
         Err(()) => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_session_id"),
     };
-    let resource = matches!(
-        operation,
-        Operation::ResponsesGet | Operation::ResponsesDelete
-    );
+    let job_store = if operation.is_job() {
+        match &g.media_jobs {
+            Some(store) => Some(store),
+            None if operation.is_job_resource() => {
+                return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
+            }
+            None => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "media_jobs_unavailable",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let idempotency = if operation == Operation::JobCreate {
+        match media_jobs::idempotency_key(req.headers()) {
+            Ok(key) => key,
+            Err(()) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_idempotency_key",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let resource = operation.is_job_resource()
+        || matches!(
+            operation,
+            Operation::ResponsesGet | Operation::ResponsesDelete
+        );
     if resource && req.uri().query().is_some() {
         return reject(
             &mut audit,
@@ -419,7 +494,47 @@ async fn forward(
         None
     };
     let mut lease = None;
-    let previous = if let Some(id) = previous_id {
+    let previous = if operation.is_job_resource() {
+        let Some(id) = path_model.filter(|id| media_jobs::valid_public_id(id)) else {
+            return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
+        };
+        let store = job_store.expect("enabled media jobs");
+        lease = match timeout_at(deadline, g.response_locks.acquire(id)).await {
+            Ok(lease) => Some(lease),
+            Err(_) => return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "job_busy"),
+        };
+        let record = match timeout_at(deadline, store.lookup(name, id)).await {
+            Ok(Ok(Some(record))) => record,
+            Ok(Ok(None)) => return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found"),
+            _ => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "media_jobs_unavailable",
+                );
+            }
+        };
+        if !g.config.callers[name]
+            .models
+            .contains(&record.binding.alias)
+        {
+            return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
+        }
+        audit.alias.clone_from(&record.binding.alias);
+        if record.state != JobState::Assigned {
+            return if operation == Operation::JobGet {
+                job_result(
+                    audit,
+                    StatusCode::OK,
+                    media_jobs::local_status(&record),
+                    "job_local_status",
+                )
+            } else {
+                reject(&mut audit, StatusCode::CONFLICT, "job_not_assigned")
+            };
+        }
+        Some(record.binding)
+    } else if let Some(id) = previous_id {
         let Some(store) = g.response_store.as_ref().filter(|_| valid_public_id(id)) else {
             let (status, code) = if resource || g.response_store.is_some() {
                 (StatusCode::NOT_FOUND, "response_not_found")
@@ -503,6 +618,36 @@ async fn forward(
     {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_store_flag");
     }
+    let job_digest = if operation == Operation::JobCreate {
+        let hash = media_jobs::digest(&input);
+        if let Some(key) = idempotency.as_deref() {
+            let store = job_store.expect("enabled media jobs");
+            match timeout_at(deadline, store.find(name, key)).await {
+                Ok(Ok(Some(record))) if record.digest == hash => {
+                    return job_result(
+                        audit,
+                        StatusCode::ACCEPTED,
+                        media_jobs::local_status(&record),
+                        "job_idempotent_reuse",
+                    );
+                }
+                Ok(Ok(Some(_))) => {
+                    return reject(&mut audit, StatusCode::CONFLICT, "idempotency_conflict");
+                }
+                Ok(Ok(None)) => {}
+                _ => {
+                    return reject(
+                        &mut audit,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "media_jobs_unavailable",
+                    );
+                }
+            }
+        }
+        Some(hash)
+    } else {
+        None
+    };
     let writable_store =
         if operation == Operation::Responses && input.get("store") == Some(&Value::Bool(true)) {
             g.response_store.clone()
@@ -552,6 +697,7 @@ async fn forward(
                 if operation.is_billable()
                     && !matches!(operation, Operation::ImageGenerate | Operation::Speech)
                     && !operation.is_upload()
+                    && !operation.is_job()
                 {
                     audit.enable_pricing(g.pricing.clone());
                 }
@@ -663,8 +809,10 @@ async fn forward(
             );
         };
         let outbound = match upstream_operation {
-            Operation::ResponsesGet => g.client.get(endpoint),
-            Operation::ResponsesDelete => g.client.delete(endpoint),
+            Operation::ResponsesGet | Operation::JobGet | Operation::JobArtifact => {
+                g.client.get(endpoint)
+            }
+            Operation::ResponsesDelete | Operation::JobDelete => g.client.delete(endpoint),
             _ if upload.is_some() => {
                 let upload = upload.as_ref().expect("parsed media upload");
                 let (content_type, bytes) =
@@ -746,10 +894,76 @@ async fn forward(
             audit.attempt("account_changed_before_dispatch", 503, None);
             continue;
         }
+        let submitted = if let Some(digest) = &job_digest {
+            let store = job_store.expect("enabled media jobs");
+            let binding = StoredResponse {
+                public_id: media_jobs::public_id(&audit.id),
+                upstream_id: String::new(),
+                caller: name.to_owned(),
+                alias: alias.clone(),
+                upstream: candidate.upstream.clone(),
+                account: candidate.account.clone(),
+                model: candidate.model.clone(),
+                base_url: base_url.clone(),
+            };
+            match timeout_at(
+                first_deadline,
+                store.claim(binding.clone(), idempotency.clone(), digest.clone()),
+            )
+            .await
+            {
+                Ok(Ok(JobClaim::New)) => {}
+                Ok(Ok(JobClaim::Existing(record))) => {
+                    return job_result(
+                        audit,
+                        StatusCode::ACCEPTED,
+                        media_jobs::local_status(&record),
+                        "job_idempotent_reuse",
+                    );
+                }
+                Ok(Err(JobError::Conflict)) => {
+                    return reject(&mut audit, StatusCode::CONFLICT, "idempotency_conflict");
+                }
+                _ => {
+                    return reject(
+                        &mut audit,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "media_jobs_unavailable",
+                    );
+                }
+            }
+            if !g.routing.dispatchable(&candidate) {
+                audit.attempt("account_changed_before_dispatch", 503, None);
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "account_changed_before_dispatch",
+                );
+            }
+            Some(binding)
+        } else {
+            None
+        };
         audit.dispatch_attempt();
         let sent_auth = request.headers().get(header::AUTHORIZATION).cloned();
         let response = match timeout_at(first_deadline, g.client.execute(request)).await {
             Ok(Ok(response)) => response,
+            result if submitted.is_some() => {
+                let binding = submitted.as_ref().expect("pending job");
+                let status = if result.is_err() {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                audit.attempt("job_submission_unknown", status.as_u16(), None);
+                return job_result(
+                    audit,
+                    status,
+                    media_jobs::object(binding, "submission_unknown"),
+                    "job_submission_unknown",
+                );
+            }
             Ok(Err(e)) if e.is_connect() => {
                 g.routing
                     .backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(5)));
@@ -770,6 +984,48 @@ async fn forward(
             }
         };
         let status = response.status();
+        if let Some(binding) = &submitted
+            && !status.is_success()
+        {
+            let store = job_store.expect("enabled media jobs");
+            let rejected = matches!(
+                status.as_u16(),
+                400 | 401 | 403 | 404 | 413 | 415 | 422 | 429
+            );
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                g.routing.backoff(
+                    &candidate,
+                    Scope::Account,
+                    Some(retry_after(response.headers())),
+                );
+            }
+            if status == StatusCode::UNAUTHORIZED
+                && candidate
+                    .credential
+                    .authentication_rejected(sent_auth.as_ref())
+                    .await
+            {
+                g.routing.backoff(&candidate, Scope::Account, None);
+            }
+            audit.attempt("upstream_job_submission_failed", status.as_u16(), None);
+            let (outward, state) = if rejected {
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+                let outward = if matches!(status.as_u16(), 400 | 413 | 415 | 422 | 429) {
+                    status
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                (outward, "rejected")
+            } else {
+                (StatusCode::BAD_GATEWAY, "submission_unknown")
+            };
+            return job_result(
+                audit,
+                outward,
+                media_jobs::object(binding, state),
+                "upstream_job_submission_failed",
+            );
+        }
         match status {
             StatusCode::UNAUTHORIZED => {
                 if candidate
@@ -797,12 +1053,12 @@ async fn forward(
                 g.routing.backoff(&candidate, scope, Some(duration));
                 audit.attempt(reason, 429, Some(duration.as_secs()));
             }
-            StatusCode::OK => {
+            status if status == StatusCode::OK || (operation.is_job() && status.is_success()) => {
                 candidate
                     .credential
                     .authentication_accepted(sent_auth.as_ref())
                     .await;
-                audit.attempt("accepted", 200, None);
+                audit.attempt("accepted", status.as_u16(), None);
                 context.prepare_write(
                     &audit.caller,
                     &alias,
@@ -811,6 +1067,9 @@ async fn forward(
                     &candidate.model,
                     base_url,
                 );
+                let job_reply = job_store
+                    .zip(submitted.as_ref().or(context.previous.as_ref()))
+                    .map(|(store, binding)| (store, binding.clone()));
                 return complete(
                     response,
                     audit,
@@ -823,6 +1082,7 @@ async fn forward(
                         first_deadline,
                         upstream_operation,
                         transcript_type,
+                        job_reply,
                         include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
                     },
                     g.response_store.as_ref(),
@@ -831,7 +1091,12 @@ async fn forward(
             }
             StatusCode::NOT_FOUND if resource => {
                 audit.attempt("upstream_rejected", 404, None);
-                return reject(&mut audit, StatusCode::NOT_FOUND, "response_not_found");
+                let code = if operation.is_job() {
+                    "job_not_found"
+                } else {
+                    "response_not_found"
+                };
+                return reject(&mut audit, StatusCode::NOT_FOUND, code);
             }
             _ => {
                 audit.attempt("upstream_rejected", status.as_u16(), None);
@@ -888,12 +1153,13 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Duration {
     Duration::from_secs(seconds.unwrap_or(30).max(1))
 }
 
-struct ReplyTiming {
+struct ReplyTiming<'a> {
     streaming: bool,
     deadline: Instant,
     first_deadline: Instant,
     upstream_operation: Operation,
     transcript_type: Option<&'static str>,
+    job_reply: Option<(&'a JobStore, StoredResponse)>,
     include_usage: bool,
 }
 
@@ -903,7 +1169,7 @@ async fn complete(
     alias: String,
     operation: Operation,
     mut context: ResponseContext,
-    timing: ReplyTiming,
+    timing: ReplyTiming<'_>,
     store: Option<&ResponseStore>,
 ) -> Response {
     let ReplyTiming {
@@ -912,6 +1178,7 @@ async fn complete(
         first_deadline,
         upstream_operation,
         transcript_type,
+        job_reply,
         include_usage,
     } = timing;
     if streaming {
@@ -1064,6 +1331,9 @@ async fn complete(
             &audit.id,
         );
     }
+    if operation == Operation::JobDelete && data.is_empty() {
+        data.extend_from_slice(b"{}");
+    }
     let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
         return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_json");
     };
@@ -1073,6 +1343,12 @@ async fn complete(
             StatusCode::BAD_GATEWAY,
             "invalid_upstream_completion",
         );
+    }
+    if let Some((store, binding)) = job_reply {
+        return match media_jobs::reply(operation, &binding, store, &value, deadline).await {
+            Ok((status, body)) => job_result(audit, status, body, "success"),
+            Err((status, reason)) => reject(&mut audit, status, reason),
+        };
     }
     let upstream_usage = upstream_operation.usage(&value);
     if upstream_operation != operation {
