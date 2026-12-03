@@ -1,4 +1,5 @@
 mod admin_http;
+mod admin_mcp;
 mod admin_state;
 mod audit;
 mod auth;
@@ -15,6 +16,7 @@ mod extension_http;
 mod gateway;
 mod gemini_cache;
 mod marketplace_http;
+mod mcp_tools;
 mod media_jobs;
 mod media_jobs_store;
 mod media_upload;
@@ -103,6 +105,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/portal/portal.js", get(portal_http::serve))
         .route("/readyz", get(gateway::ready))
         .route("/admin", get(admin_http::console))
+        .route("/admin/mcp", get(admin_mcp::get).post(admin_mcp::post))
         .route("/admin/", get(admin_http::console))
         .route("/admin/console.css", get(admin_http::console))
         .route("/admin/console.js", get(admin_http::console))

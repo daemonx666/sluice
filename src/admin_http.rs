@@ -21,6 +21,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagementConfig {
+    #[serde(default)]
+    pub mcp: bool,
     pub admins: BTreeMap<String, AdminSpec>,
 }
 

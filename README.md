@@ -415,6 +415,21 @@ curl --fail-with-body --silent --show-error \
 
 通过 `GET /admin/v1/extensions` 查询扩展和激活代次，通过 `GET /admin/v1/extensions/{id}` 查看完整版本记录。登记上限为 4096 个扩展，每个扩展最多 1024 个版本。回滚对 `POST /admin/v1/extensions/{id}/rollback` 提交当前 `expected_generation`。调用方携带扩展版本允许的管理员角色，向 `POST /admin/v1/extensions/{id}/invoke` 提交 JSON。扩展服务使用 HTTP POST 接收请求，返回最多 256 KiB 的 JSON。
 
+## 管理 MCP
+
+在已有管理员配置的 `[management]` 中设置 `mcp = true`。客户端通过 Streamable HTTP 连接 `/admin/mcp`，使用 Viewer 或 Operator Key 认证。工具复用管理状态、节点和用量查询；启用 HTTP 扩展时也可列出扩展。管理 MCP 返回 JSON 结果及文本内容，调用用量工具时可按调用方、请求 ID 和数量查询。[MCP Streamable HTTP 规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_VIEWER_KEY}" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  --data-binary '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"local","version":"1"}}}' \
+  http://127.0.0.1:8080/admin/mcp
+```
+
+连接完成后由客户端发送初始化通知，再通过 `tools/list` 和 `tools/call` 发现与调用工具。该入口接受服务器到服务器或命令行客户端的请求，使用同一套管理审计和凭证。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -480,4 +495,12 @@ python3 -m venv /tmp/sluice-browser-venv
 /tmp/sluice-browser-venv/bin/python -m playwright install chromium
 /tmp/sluice-browser-venv/bin/python -B tests/admin_console.py
 /tmp/sluice-browser-venv/bin/python -B tests/user_portal.py
+```
+
+管理 MCP 的兼容性验收使用官方 Python SDK。
+
+```bash
+python3.13 -m venv /tmp/sluice-mcp-sdk-venv
+/tmp/sluice-mcp-sdk-venv/bin/python -m pip install mcp==1.29.0
+/tmp/sluice-mcp-sdk-venv/bin/python -B tests/admin_mcp.py
 ```
