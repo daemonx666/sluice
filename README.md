@@ -113,6 +113,30 @@ path = "/var/lib/sluice/usage.sqlite3"
 
 终止或取消的请求也记录状态，未知 Token 用量保留为空。请求结束后异步写入，查询可见性以 SQLite 提交为准。网关正常停止时会等待已有请求并刷盘。进程被强制终止时，尚未提交的队列记录可能丢失。写入失败后记录错误并拒绝新的待计量请求，可检查存储权限和剩余空间后重启恢复。
 
+### 费率与成本估算
+
+启用 `[usage.pricing]` 后，可以在 `usage.pricing.sales.<别名>` 配置调用方估算价格，在 `usage.pricing.costs.<上游>.<模型>` 配置上游成本。币种、费率版本和实际使用的档位随记录保存。示例对总输入达到 32,000 Token 的请求整量使用第二档费率。
+
+```toml
+[usage.pricing]
+currency = "USD"
+
+[usage.pricing.sales.team-chat]
+version = "retail-2026-12"
+tiers = [
+  { min_input_tokens = 0, input_micros_per_million = 1000000, cached_input_micros_per_million = 250000, output_micros_per_million = 3000000 },
+  { min_input_tokens = 32000, input_micros_per_million = 1800000, cached_input_micros_per_million = 450000, output_micros_per_million = 4500000 },
+]
+
+[usage.pricing.costs.primary.example-chat]
+version = "provider-2026-12"
+tiers = [
+  { min_input_tokens = 0, input_micros_per_million = 800000, output_micros_per_million = 2400000 },
+]
+```
+
+金额以所配货币的百万分之一表示。缓存折扣使用供应商报告的缓存输入量；缺少它时折扣档位的估算金额为空。未填写缓存费率时全部输入按同一费率计算。一次逻辑请求可关联多个上游尝试，任一已发出尝试的成本未知时，总成本也为空。重新配置费率会影响后续请求。此前记录仍显示各自的版本与费率，旧库升级保留历史用量并让新增金额列为空。
+
 ## 计划与验证
 
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)

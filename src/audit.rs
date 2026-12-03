@@ -3,7 +3,10 @@ use crate::{
     usage_store::{AttemptRecord, UsagePermit, UsageRecord},
 };
 use serde_json::Value;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 pub struct Audit {
@@ -22,6 +25,8 @@ pub struct Audit {
     first_ms: Option<u64>,
     prompt: Option<u64>,
     completion: Option<u64>,
+    cached: Option<u64>,
+    pricing: Option<Arc<crate::pricing::Pricing>>,
     total: Option<u64>,
     finished: bool,
     pub protocol: crate::capabilities::Protocol,
@@ -47,6 +52,8 @@ impl Audit {
             first_ms: None,
             prompt: None,
             completion: None,
+            cached: None,
+            pricing: None,
             total: None,
             finished: false,
             protocol: crate::capabilities::Protocol::ChatCompletions,
@@ -70,12 +77,21 @@ impl Audit {
                 .and_then(Value::as_u64)
                 .filter(|tokens| *tokens <= i64::MAX as u64)
                 .or(self.completion);
+            self.cached = usage
+                .get("cached_input_tokens")
+                .and_then(Value::as_u64)
+                .filter(|tokens| *tokens <= i64::MAX as u64)
+                .or(self.cached);
             self.total = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)
                 .filter(|tokens| *tokens <= i64::MAX as u64)
                 .or(self.total);
         }
+    }
+
+    pub fn enable_pricing(&mut self, pricing: Option<Arc<crate::pricing::Pricing>>) {
+        self.pricing = pricing;
     }
 
     pub fn reserve_usage(&mut self, permit: UsagePermit) {
@@ -92,6 +108,7 @@ impl Audit {
                 reason: "cancelled".into(),
                 status: None,
                 dispatched: false,
+                cost: None,
             });
         }
     }
@@ -130,6 +147,36 @@ impl Audit {
             .total
             .or_else(|| self.prompt?.checked_add(self.completion?))
             .filter(|tokens| *tokens <= i64::MAX as u64);
+        let (currency, charge, upstream_cost_micros) = if let Some(pricing) = &self.pricing {
+            let charge = if status == 200 {
+                pricing.sale(&self.alias, self.prompt, self.completion, self.cached)
+            } else {
+                None
+            };
+            let last = self.attempt_rows.len();
+            for (index, attempt) in self.attempt_rows.iter_mut().enumerate() {
+                if attempt.dispatched {
+                    let (prompt, output, cached) = if index + 1 == last && status == 200 {
+                        (self.prompt, self.completion, self.cached)
+                    } else {
+                        (None, None, None)
+                    };
+                    attempt.cost =
+                        pricing.cost(&attempt.upstream, &attempt.model, prompt, output, cached);
+                }
+            }
+            let cost = self
+                .attempt_rows
+                .iter()
+                .filter(|attempt| attempt.dispatched)
+                .try_fold(0u64, |sum, attempt| {
+                    sum.checked_add(attempt.cost.as_ref()?.amount_micros?)
+                })
+                .filter(|amount| *amount <= i64::MAX as u64);
+            (Some(pricing.currency.clone()), charge, cost)
+        } else {
+            (None, None, None)
+        };
         if let Some(permit) = self.usage_permit.take() {
             permit.send(UsageRecord {
                 request_id: self.id.clone(),
@@ -147,6 +194,10 @@ impl Audit {
                 prompt_tokens: self.prompt,
                 completion_tokens: self.completion,
                 total_tokens,
+                cached_input_tokens: self.cached,
+                currency,
+                charge,
+                upstream_cost_micros,
                 attempts: std::mem::take(&mut self.attempt_rows),
             });
         }

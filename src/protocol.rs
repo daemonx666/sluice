@@ -16,6 +16,17 @@ pub enum Operation {
 }
 
 impl Operation {
+    pub fn is_generation(self) -> bool {
+        matches!(
+            self,
+            Self::Chat
+                | Self::Responses
+                | Self::Messages
+                | Self::GeminiGenerate
+                | Self::GeminiStream
+        )
+    }
+
     pub fn protocol(self) -> Protocol {
         match self {
             Self::Chat => Protocol::ChatCompletions,
@@ -226,6 +237,19 @@ impl Operation {
                 result.insert(key.into(), value.into());
             }
         }
+        let cached = match self.protocol() {
+            Protocol::ChatCompletions => source
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64),
+            Protocol::Responses => source
+                .pointer("/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64),
+            Protocol::Messages => number("cache_read_input_tokens"),
+            Protocol::Gemini => number("cachedContentTokenCount"),
+        };
+        if let Some(cached) = cached {
+            result.insert("cached_input_tokens".into(), cached.into());
+        }
         (!result.is_empty()).then_some(Value::Object(result))
     }
 
@@ -338,7 +362,7 @@ mod tests {
         let mut event = json!({"type":"message_start","message":{"model":"private","usage":{"input_tokens":10,"cache_read_input_tokens":3}}});
         assert_eq!(
             Operation::Messages.usage(&event),
-            Some(json!({"prompt_tokens":13}))
+            Some(json!({"prompt_tokens":13,"cached_input_tokens":3}))
         );
         Operation::Messages.rewrite_reply(&mut event, "public");
         assert_eq!(event["message"]["model"], "public");

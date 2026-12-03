@@ -5,6 +5,7 @@ mod capabilities;
 mod config;
 mod credential;
 mod gateway;
+mod pricing;
 mod probe;
 mod protocol;
 mod response_context;

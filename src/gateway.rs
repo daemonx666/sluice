@@ -38,6 +38,7 @@ pub struct Gateway {
     pub(crate) config: Config,
     pub(crate) auth: Auth,
     pub(crate) usage: Option<crate::usage_store::Store>,
+    pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
@@ -52,6 +53,11 @@ impl Gateway {
             .as_ref()
             .map(crate::usage_store::Store::open)
             .transpose()?;
+        let pricing = config
+            .usage
+            .as_ref()
+            .and_then(|cfg| cfg.pricing.clone())
+            .map(Arc::new);
         let response_store = config
             .response_store
             .as_ref()
@@ -67,6 +73,7 @@ impl Gateway {
             config,
             auth,
             usage,
+            pricing,
             response_store,
             response_locks: ResponseLocks::default(),
             routing,
@@ -439,7 +446,12 @@ async fn forward(
     };
     if let Some(store) = &g.usage {
         match timeout_at(deadline, store.reserve()).await {
-            Ok(Ok(permit)) => audit.reserve_usage(permit),
+            Ok(Ok(permit)) => {
+                audit.reserve_usage(permit);
+                if operation.is_generation() {
+                    audit.enable_pricing(g.pricing.clone());
+                }
+            }
             _ => {
                 return reject(
                     &mut audit,
@@ -818,6 +830,7 @@ async fn complete(
             "invalid_upstream_completion",
         );
     }
+    let upstream_usage = upstream_operation.usage(&value);
     if upstream_operation != operation {
         let Ok(translated) = Bridge::reply(operation, &value, &alias) else {
             return reject(
@@ -862,7 +875,9 @@ async fn complete(
     if operation == Operation::Chat && value.get("model").is_none() {
         value["model"] = Value::String(alias);
     }
-    if let Some(usage) = operation.usage(&value) {
+    if operation.is_generation()
+        && let Some(usage) = upstream_usage
+    {
         audit.usage(&usage);
     }
     audit.finish(200, "success");

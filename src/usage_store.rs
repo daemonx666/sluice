@@ -12,11 +12,14 @@ use tokio::sync::{mpsc, oneshot};
 
 const QUEUE_CAPACITY: usize = 4096;
 const MAX_QUERY: usize = 1000;
+const MAX_QUOTE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UsageConfig {
     pub path: PathBuf,
+    #[serde(default)]
+    pub pricing: Option<crate::pricing::Pricing>,
 }
 
 impl UsageConfig {
@@ -28,6 +31,9 @@ impl UsageConfig {
                 .is_some_and(|s| s.trim().is_empty() || s == ":memory:" || s.starts_with("file:"))
         {
             return Err("usage store path must be a persistent file path".into());
+        }
+        if let Some(pricing) = &self.pricing {
+            pricing.validate()?;
         }
         Ok(())
     }
@@ -42,6 +48,7 @@ pub struct AttemptRecord {
     pub reason: String,
     pub status: Option<u16>,
     pub dispatched: bool,
+    pub cost: Option<crate::pricing::Quote>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -61,6 +68,10 @@ pub struct UsageRecord {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub currency: Option<String>,
+    pub charge: Option<crate::pricing::Quote>,
+    pub upstream_cost_micros: Option<u64>,
     pub attempts: Vec<AttemptRecord>,
 }
 
@@ -119,12 +130,23 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1 => {
+            1 | 2 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
             },
             _ => return Err("unsupported usage store version".into()),
+        }
+        if version <= 1 {
+            tx.execute_batch(
+                "ALTER TABLE usage_requests ADD COLUMN cached_input_tokens INTEGER;
+                ALTER TABLE usage_requests ADD COLUMN currency TEXT;
+                ALTER TABLE usage_requests ADD COLUMN charge_json TEXT;
+                ALTER TABLE usage_requests ADD COLUMN upstream_cost_micros INTEGER;
+                ALTER TABLE usage_attempts ADD COLUMN cost_json TEXT;
+                PRAGMA user_version = 2;",
+            )
+            .map_err(|_| "failed to migrate usage store".to_string())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
@@ -209,13 +231,13 @@ impl Store {
         let caller = caller.to_owned();
         tokio::task::spawn_blocking(move || {
             let conn = connection.lock().map_err(|_| ())?;
-            let mut stmt = conn.prepare("SELECT request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens
+            let mut stmt = conn.prepare("SELECT request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros
                 FROM usage_requests WHERE caller = ?1 AND (?2 IS NULL OR request_id = ?2)
                 AND (?3 IS NULL OR started_at >= ?3) AND (?4 IS NULL OR started_at < ?4)
                 ORDER BY started_at DESC, request_id DESC LIMIT ?5").map_err(|_| ())?;
             let rows = stmt.query_map(params![caller, request_id, after, before, limit as i64], request_row).map_err(|_| ())?;
             let mut results = Vec::new();
-            let mut attempts = conn.prepare("SELECT attempt_index, upstream, account, model, reason, status, dispatched FROM usage_attempts WHERE request_id = ?1 ORDER BY attempt_index ASC").map_err(|_| ())?;
+            let mut attempts = conn.prepare("SELECT attempt_index, upstream, account, model, reason, status, dispatched, cost_json FROM usage_attempts WHERE request_id = ?1 ORDER BY attempt_index ASC").map_err(|_| ())?;
             for row in rows {
                 let mut record = row.map_err(|_| ())?;
                 let rows = attempts.query_map([&record.request_id], |r| Ok(AttemptRecord {
@@ -226,6 +248,7 @@ impl Store {
                     reason: r.get(4)?,
                     status: r.get(5)?,
                     dispatched: r.get(6)?,
+                    cost: read_quote(r, 7)?,
                 })).map_err(|_| ())?;
                 record.attempts = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ())?;
                 results.push(record);
@@ -248,6 +271,47 @@ fn read_optional(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Opti
         .transpose()
 }
 
+fn read_quote(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<crate::pricing::Quote>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|value| {
+            if value.len() > MAX_QUOTE_BYTES {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "quote too large",
+                    )),
+                ));
+            }
+            serde_json::from_str(&value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn encode_quote(quote: Option<&crate::pricing::Quote>) -> Result<Option<String>, ()> {
+    let value = quote
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| ())?;
+    if value
+        .as_ref()
+        .is_some_and(|value| value.len() > MAX_QUOTE_BYTES)
+    {
+        return Err(());
+    }
+    Ok(value)
+}
+
 fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
     Ok(UsageRecord {
         request_id: row.get(0)?,
@@ -265,6 +329,10 @@ fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
         prompt_tokens: read_optional(row, 12)?,
         completion_tokens: read_optional(row, 13)?,
         total_tokens: read_optional(row, 14)?,
+        cached_input_tokens: read_optional(row, 15)?,
+        currency: row.get(16)?,
+        charge: read_quote(row, 17)?,
+        upstream_cost_micros: read_optional(row, 18)?,
         attempts: Vec::new(),
     })
 }
@@ -276,12 +344,14 @@ fn write_record(conn: &mut Connection, record: &UsageRecord) -> Result<(), ()> {
     let number = |n: u64| i64::try_from(n).map_err(|_| ());
     let optional = |n: Option<u64>| n.map(number).transpose();
     let tx = conn.transaction().map_err(|_| ())?;
-    tx.execute("INSERT INTO usage_requests (request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-        params![record.request_id, record.caller, record.alias, record.protocol, record.outcome, record.upstream, record.account, record.model, record.status, number(record.started_at)?, number(record.duration_ms)?, optional(record.first_byte_ms)?, optional(record.prompt_tokens)?, optional(record.completion_tokens)?, optional(record.total_tokens)?]).map_err(|_| ())?;
+    let charge = encode_quote(record.charge.as_ref())?;
+    tx.execute("INSERT INTO usage_requests (request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        params![record.request_id, record.caller, record.alias, record.protocol, record.outcome, record.upstream, record.account, record.model, record.status, number(record.started_at)?, number(record.duration_ms)?, optional(record.first_byte_ms)?, optional(record.prompt_tokens)?, optional(record.completion_tokens)?, optional(record.total_tokens)?, optional(record.cached_input_tokens)?, record.currency, charge, optional(record.upstream_cost_micros)?]).map_err(|_| ())?;
     for attempt in &record.attempts {
         let index = i64::try_from(attempt.index).map_err(|_| ())?;
-        tx.execute("INSERT INTO usage_attempts (request_id, attempt_index, upstream, account, model, reason, status, dispatched) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![record.request_id, index, attempt.upstream, attempt.account, attempt.model, attempt.reason, attempt.status, attempt.dispatched]).map_err(|_| ())?;
+        let cost = encode_quote(attempt.cost.as_ref())?;
+        tx.execute("INSERT INTO usage_attempts (request_id, attempt_index, upstream, account, model, reason, status, dispatched, cost_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![record.request_id, index, attempt.upstream, attempt.account, attempt.model, attempt.reason, attempt.status, attempt.dispatched, cost]).map_err(|_| ())?;
     }
     tx.commit().map_err(|_| ())
 }

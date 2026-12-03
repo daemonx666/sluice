@@ -177,6 +177,11 @@ const COLUMNS: &[&str] = &[
     "prompt_tokens",
     "completion_tokens",
     "total_tokens",
+    "cached_input_tokens",
+    "currency",
+    "price_version",
+    "charge_micros",
+    "upstream_cost_micros",
 ];
 
 fn csv_cell(value: &Value) -> String {
@@ -207,7 +212,16 @@ fn csv_rows(rows: &[Value]) -> String {
     for row in rows {
         let cells = COLUMNS
             .iter()
-            .map(|key| csv_cell(row.get(*key).unwrap_or(&Value::Null)))
+            .map(|key| {
+                csv_cell(
+                    match *key {
+                        "price_version" => row.pointer("/charge/version"),
+                        "charge_micros" => row.pointer("/charge/amount_micros"),
+                        _ => row.get(*key),
+                    }
+                    .unwrap_or(&Value::Null),
+                )
+            })
             .collect::<Vec<_>>();
         output.push_str(&cells.join(","));
         output.push_str("\r\n");

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -37,6 +38,7 @@ class Upstream(BaseHTTPRequestHandler):
             self.server.calls.append((self.path, auth, body))
             fail = self.server.fail_first and auth == "Bearer " + ACCOUNT_A
             omit_usage = self.server.omit_usage
+            usage = self.server.usage
         if fail:
             data = b'{"error":"account limited"}'
             self.send_response(429)
@@ -62,7 +64,7 @@ class Upstream(BaseHTTPRequestHandler):
             response = {"id": "chat_local", "object": "chat.completion", "model": body["model"],
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
             if not omit_usage:
-                response["usage"] = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                response["usage"] = usage
             data = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -81,6 +83,7 @@ class UsagePersistence(unittest.TestCase):
         self.server.calls = []
         self.server.fail_first = False
         self.server.omit_usage = False
+        self.server.usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
         self.server.first_sent = threading.Event()
         self.server.disconnected = threading.Event()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -91,6 +94,20 @@ class UsagePersistence(unittest.TestCase):
         self.path.write_text(f'''listen = "127.0.0.1:{self.port}"
 [usage]
 path = {json.dumps(str(self.db))}
+[usage.pricing]
+currency = "USD"
+[usage.pricing.sales.chat]
+version = "retail1"
+tiers = [
+  {{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 2000000, cached_input_micros_per_million = 0 }},
+  {{ min_input_tokens = 3, input_micros_per_million = 3000000, output_micros_per_million = 5000000, cached_input_micros_per_million = 1000000 }},
+]
+[usage.pricing.costs.provider.real-model]
+version = "cost1"
+tiers = [
+  {{ min_input_tokens = 0, input_micros_per_million = 500000, output_micros_per_million = 1000000, cached_input_micros_per_million = 0 }},
+  {{ min_input_tokens = 3, input_micros_per_million = 2000000, output_micros_per_million = 3000000, cached_input_micros_per_million = 500000 }},
+]
 [models]
 chat = [{{ upstream = "provider", model = "real-model" }}]
 [upstreams.provider]
@@ -236,12 +253,121 @@ models = ["chat"]
             self.assertNotIn(secret, serialized)
         self.assertEqual(status, 200)
 
+    def test_cached_token_tiers_and_pricing_snapshot_survive_rate_change(self):
+        self.server.usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+                             "prompt_tokens_details": {"cached_tokens": 2}}
+        status, headers, raw = self.chat()
+        self.assertEqual(status, 200, raw)
+        first_id = headers["x-request-id"]
+        row = self.wait_row(first_id)
+        self.assertEqual((row["cached_input_tokens"], row["currency"]), (2, "USD"))
+        charge, cost = row["charge"], row["attempts"][0]["cost"]
+        for quote, expected in ((charge, ("retail1", 15, 3, 3000000, 1000000, 5000000)),
+                                (cost, ("cost1", 9, 3, 2000000, 500000, 3000000))):
+            self.assertEqual(tuple(quote[key] for key in ("version", "amount_micros", "tier_min_input_tokens",
+                             "input_micros_per_million", "cached_input_micros_per_million", "output_micros_per_million")), expected)
+        self.assertEqual(row["upstream_cost_micros"], 9)
+        self.stop_process()
+        config = self.path.read_text().replace('version = "retail1"', 'version = "retail2"').replace(
+            'input_micros_per_million = 3000000, output_micros_per_million = 5000000',
+            'input_micros_per_million = 4000000, output_micros_per_million = 5000000')
+        self.path.write_text(config)
+        self.start_process()
+        self.assertEqual(self.usage(request_id=first_id), [row])
+        status, headers, raw = self.chat()
+        self.assertEqual(status, 200, raw)
+        updated = self.wait_row(headers["x-request-id"])
+        self.assertEqual((updated["charge"]["version"], updated["charge"]["amount_micros"]), ("retail2", 16))
+        self.assertEqual(updated["attempts"][0]["cost"], cost)
+
+    def test_lower_tier_and_no_cache_discount_without_cache_metadata(self):
+        self.server.usage = {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4,
+                             "prompt_tokens_details": {"cached_tokens": 1}}
+        status, headers, raw = self.chat()
+        self.assertEqual(status, 200, raw)
+        row = self.wait_row(headers["x-request-id"])
+        self.assertEqual((row["charge"]["tier_min_input_tokens"], row["charge"]["amount_micros"]), (0, 5))
+        self.stop_process()
+        config = self.path.read_text()
+        for rate in (0, 1000000, 500000):
+            config = config.replace(f", cached_input_micros_per_million = {rate} }}", " }")
+        self.path.write_text(config)
+        self.server.usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        self.start_process()
+        status, headers, raw = self.chat()
+        self.assertEqual(status, 200, raw)
+        row = self.wait_row(headers["x-request-id"])
+        self.assertIsNone(row["cached_input_tokens"])
+        self.assertEqual(row["charge"]["amount_micros"], 19)
+        self.assertEqual(row["upstream_cost_micros"], 12)
+
+    def test_failover_cost_of_unreported_attempt_is_unknown(self):
+        self.server.fail_first = True
+        self.server.usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+                             "prompt_tokens_details": {"cached_tokens": 2}}
+        status, headers, raw = self.chat()
+        self.assertEqual(status, 200, raw)
+        row = self.wait_row(headers["x-request-id"])
+        self.assertEqual(row["charge"]["amount_micros"], 15)
+        self.assertEqual(len(row["attempts"]), 2)
+        self.assertIsNone(row["attempts"][0]["cost"]["amount_micros"])
+        self.assertTrue(row["attempts"][0]["cost"]["reason"])
+        self.assertEqual(row["attempts"][1]["cost"]["amount_micros"], 9)
+        self.assertIsNone(row["upstream_cost_micros"])
+
+    def test_cache_count_missing_with_discount_makes_prices_unknown(self):
+        status, headers, raw = self.chat()
+        self.assertEqual(status, 200, raw)
+        row = self.wait_row(headers["x-request-id"])
+        self.assertIsNone(row["cached_input_tokens"])
+        self.assertIsNone(row["charge"]["amount_micros"])
+        self.assertTrue(row["charge"]["reason"])
+        self.assertIsNone(row["attempts"][0]["cost"]["amount_micros"])
+        self.assertIsNone(row["upstream_cost_micros"])
+
+    def test_previous_database_migrates_without_repricing_existing_rows(self):
+        self.stop_process()
+        old_path = Path(self.temp.name) / "usage-v1.sqlite3"
+        with sqlite3.connect(old_path) as db:
+            db.executescript("""
+                CREATE TABLE usage_requests (
+                    request_id TEXT PRIMARY KEY NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL,
+                    protocol TEXT NOT NULL, outcome TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL,
+                    model TEXT NOT NULL, status INTEGER NOT NULL, started_at INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL, first_byte_ms INTEGER, prompt_tokens INTEGER,
+                    completion_tokens INTEGER, total_tokens INTEGER
+                );
+                CREATE INDEX usage_caller_time ON usage_requests(caller, started_at DESC, request_id DESC);
+                CREATE TABLE usage_attempts (
+                    request_id TEXT NOT NULL REFERENCES usage_requests(request_id), attempt_index INTEGER NOT NULL,
+                    upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, reason TEXT NOT NULL,
+                    status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
+                );
+                INSERT INTO usage_requests VALUES (
+                    '11111111-1111-4111-8111-111111111111','a','chat','chat_completions','success',
+                    'provider','a','real-model',200,1,1,1,3,2,5);
+                INSERT INTO usage_attempts VALUES (
+                    '11111111-1111-4111-8111-111111111111',1,'provider','a','real-model','accepted',200,1);
+                PRAGMA user_version = 1;
+            """)
+        config = self.path.read_text().replace(str(self.db), str(old_path))
+        self.path.write_text(config)
+        self.start_process()
+        row = self.usage(request_id="11111111-1111-4111-8111-111111111111")[0]
+        self.assertEqual(row["total_tokens"], 5)
+        self.assertIsNone(row["charge"])
+        self.assertIsNone(row["attempts"][0]["cost"])
+        with sqlite3.connect(old_path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+
     def test_missing_usage_remains_unknown(self):
         self.server.omit_usage = True
         status, headers, raw = self.chat()
         self.assertEqual(status, 200, raw)
         row = self.wait_row(headers["x-request-id"])
         self.assertEqual((row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]), (None, None, None))
+        self.assertIsNone(row["charge"]["amount_micros"])
+        self.assertIsNone(row["upstream_cost_micros"])
 
     def test_canceled_stream_is_persisted_and_upstream_is_released(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
