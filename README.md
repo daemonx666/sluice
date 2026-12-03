@@ -124,6 +124,16 @@ ttl_secs = 86400
 - 探测间隔可设 1–86400 秒，单次最多 10 秒，全进程最多 16 个探测并发。429 遵循已有账号级/上游级退避。临时连接错误、服务端错误和探测端点权限不足会标记探测异常，同时保留最后确认的配额状态。模型探测成功但配额接口缺少权限时，记录 `quota_unavailable` 并保留模型发现结果。模型发现记录进日志，发布别名及调用方权限仍由管理员配置。
 - `account_probe` 记录结果和剩余配额，`models_discovered` 记录模型列表变更，`account_alert` 标记异常/恢复转换。可由日志平台订阅这些事件；`/healthz` 用于服务进程探活。
 
+### 导入已授权的 OAuth 凭证
+
+在 Unix 节点配置带有 `refresh_token_file` 的 OAuth 账号。授权文档需包含 `client_id` 和 `refresh_token`，其中客户端 ID 与账号配置一致。使用运行 Sluice 的系统账号和配置环境，通过标准输入导入。
+
+```bash
+SLUICE_CONFIG=/etc/sluice/sluice.toml sluice oauth-import primary delegated < /secure/authorized-refresh.json
+```
+
+命令以 0600 权限创建凭证文件。路径已存在时保留原凭证并返回错误。命令输出上游和账号标识，导入期间使用本地文件操作。启用账号后，正常请求沿用现有的 OAuth 刷新与轮换。授权文档和当前 refresh token 应保持私有。[OAuth 令牌保护](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14)
+
 ## 团队流量控制
 
 可分别为调用方、公开模型别名和上游账号设置 `requests_per_minute` 与 `max_concurrent`。两个参数都是可选的正整数，省略某项即不限该项。示例把调用方 automation 的并发限制为 4，即使有两个上游账号，累计也只能同时服务 4 个该调用方的请求。[完整配置](examples/team-traffic.toml)

@@ -301,12 +301,30 @@ fn run_maintenance(
     args: &[std::ffi::OsString],
 ) -> Result<bool, String> {
     use std::path::Path;
-    let usage = "usage: sluice [serve | desktop [--no-open] | backup <new-dir> | restore <snapshot-dir> <new-dir>]";
+    let usage = "usage: sluice [serve | desktop [--no-open] | backup <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account>]";
     let (operation, databases) = match args {
         [] => return Ok(false),
         [command] if command == "serve" => return Ok(false),
         [command] if command == "--help" || command == "-h" => {
             println!("{usage}");
+            return Ok(true);
+        }
+        [command, upstream, account] if command == "oauth-import" => {
+            let config = parse_config(&read_config_source(config_path)?)?;
+            let (upstream, account) = upstream
+                .to_str()
+                .zip(account.to_str())
+                .ok_or("invalid OAuth account identifier")?;
+            let spec = config
+                .upstreams
+                .get(upstream)
+                .and_then(|provider| provider.accounts.get(account))
+                .ok_or("OAuth account not found")?;
+            credential::import::import(spec, std::io::stdin().lock())?;
+            println!(
+                "{}",
+                serde_json::json!({"operation":"oauth_import","upstream":upstream,"account":account})
+            );
             return Ok(true);
         }
         [command, destination] if command == "backup" => {

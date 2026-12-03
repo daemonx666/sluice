@@ -66,6 +66,10 @@ def verify_sigv4(method, target, headers, body):
     return hmac.compare_digest(hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest(), signature)
 
 
+class AdapterServer(ThreadingHTTPServer):
+    request_queue_size = 32
+
+
 class Mock(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -110,7 +114,7 @@ class CredentialAdapters(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.state = {"lock": threading.Lock(), "refreshes": [], "chats": [], "mode": "oauth", "reject_chats": 0}
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        self.server = AdapterServer(("127.0.0.1", 0), Mock)
         self.server.daemon_threads = True
         self.server.state = self.state
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -147,8 +151,7 @@ class CredentialAdapters(unittest.TestCase):
         finally:
             conn.close()
 
-    def start(self, mode, token_file=None, traffic=""):
-        self.state["mode"] = mode
+    def settings(self, mode, token_file=None, traffic=""):
         upstream = self.server.server_address[1]
         if mode == "oauth":
             source = f"refresh_token_file = {json.dumps(str(token_file))}" if token_file else 'refresh_token_env = "ADAPTER_REFRESH"'
@@ -169,6 +172,11 @@ models = ["chat"]
         config_path.write_text(config + traffic)
         env = dict(os.environ, SLUICE_CONFIG=str(config_path), ADAPTER_CALLER=CALLER, ADAPTER_REFRESH=REFRESH,
                    ADAPTER_AWS_ACCESS=AWS_ACCESS, ADAPTER_AWS_SECRET=AWS_SECRET, ADAPTER_AWS_SESSION=AWS_SESSION)
+        return env
+
+    def start(self, mode, token_file=None, traffic=""):
+        self.state["mode"] = mode
+        env = self.settings(mode, token_file, traffic)
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -263,6 +271,39 @@ models = ["chat"]
         with self.state["lock"]:
             self.assertEqual(len(self.state["chats"]), 2)
             self.assertEqual(len(self.state["refreshes"]), 2)
+
+    @unittest.skipUnless(os.name == "posix", "OAuth files require Unix")
+    def test_authorized_oauth_import_is_private_atomic_and_ready_for_existing_rotation(self):
+        target = Path(self.temp.name) / "oauth-imported-token"
+        env = self.settings("oauth", token_file=target)
+
+        def run_import(client, refresh=REFRESH, account="a"):
+            data = json.dumps({"client_id": client, "refresh_token": refresh, "access_token": ACCESS})
+            return subprocess.run(
+                [str(BINARY), "oauth-import", "primary", account], cwd=ROOT, env=env,
+                input=data.encode(), capture_output=True, timeout=8,
+            )
+
+        for result in (run_import("some-other-client"), run_import("adapter-client", account="missing")):
+            self.assertNotEqual(result.returncode, 0)
+            self.assert_no_secrets(result.stdout + result.stderr)
+        self.assertFalse(target.exists())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(run_import, ["adapter-client", "adapter-client"]))
+        self.assertEqual(sum(result.returncode == 0 for result in results), 1)
+        for result in results:
+            self.assert_no_secrets(result.stdout + result.stderr)
+        self.assertEqual(target.read_text(), REFRESH)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(target.parent.glob(".sluice-import-*.tmp")), [])
+        self.assertEqual(self.state["refreshes"], [])
+
+        self.start("oauth", token_file=target)
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(target.read_text(), ROTATED)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual(run_import("adapter-client").returncode, 0)
+        self.assertEqual(target.read_text(), ROTATED)
 
     def test_oauth_file_rotation_survives_restart(self):
         token_file = Path(self.temp.name) / "refresh-token"
