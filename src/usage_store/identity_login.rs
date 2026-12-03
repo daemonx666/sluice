@@ -1,4 +1,4 @@
-use super::{IdentityError, Store, valid_identity_id};
+use super::{IdentityError, Store, TeamRole, valid_identity_id};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
@@ -14,6 +14,7 @@ pub struct LoginSession {
     pub team: String,
     pub member: String,
     pub expires_at: u64,
+    pub role: TeamRole,
 }
 
 pub struct VerifiedLogin {
@@ -22,6 +23,7 @@ pub struct VerifiedLogin {
     pub subject: String,
     pub invitation: Option<[u8; 32]>,
     pub session: [u8; 32],
+    pub assurance: Option<[u8; 32]>,
     pub now: u64,
     pub expires_at: u64,
 }
@@ -69,6 +71,36 @@ fn active(tx: &Transaction<'_>, team: &str, member: &str) -> Result<(), Identity
         Some(_) => Err(IdentityError::Conflict),
     }
 }
+pub(super) fn issue_invitation(
+    tx: &Transaction<'_>,
+    team: &str,
+    member: &str,
+    digest: [u8; 32],
+    expires: i64,
+) -> Result<(), IdentityError> {
+    active(tx, team, member)?;
+    let already_bound: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity_login_bindings WHERE team_id=?1 AND member_id=?2)",
+                params![team,member], |row| row.get(0),
+            ).map_err(sql)?;
+    if already_bound {
+        return Err(IdentityError::Conflict);
+    }
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT team_id,member_id FROM identity_invitations WHERE digest=?1",
+            [digest.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    if existing.is_some_and(|(t, m)| t != team || m != member) {
+        return Err(IdentityError::Conflict);
+    }
+    tx.execute("INSERT INTO identity_invitations(team_id,member_id,digest,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(team_id,member_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at",params![team,member,digest.as_slice(),expires]).map_err(sql)?;
+    Ok(())
+}
+
 impl Store {
     pub async fn issue_login_invitation(
         &self,
@@ -88,21 +120,15 @@ impl Store {
         let team = team.to_owned();
         let member = member.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut db=connection.lock().map_err(|_|IdentityError::Unavailable)?;
-            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-            active(&tx,&team,&member)?;
-            let already_bound: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM identity_login_bindings WHERE team_id=?1 AND member_id=?2)",
-                params![team,member], |row| row.get(0),
-            ).map_err(sql)?;
-            if already_bound {
-                return Err(IdentityError::Conflict);
-            }
-            let existing:Option<(String,String)>=tx.query_row("SELECT team_id,member_id FROM identity_invitations WHERE digest=?1",[digest.as_slice()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
-            if existing.is_some_and(|(t,m)|t!=team||m!=member) {return Err(IdentityError::Conflict);}
-            tx.execute("INSERT INTO identity_invitations(team_id,member_id,digest,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(team_id,member_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at",params![team,member,digest.as_slice(),expires]).map_err(sql)?;
+            let mut db = connection.lock().map_err(|_| IdentityError::Unavailable)?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            issue_invitation(&tx, &team, &member, digest, expires)?;
             tx.commit().map_err(sql)
-        }).await.map_err(|_|IdentityError::Unavailable)?
+        })
+        .await
+        .map_err(|_| IdentityError::Unavailable)?
     }
     pub async fn complete_verified_login(
         &self,
@@ -148,15 +174,18 @@ impl Store {
             if count>=MAX_SESSIONS {return Err(IdentityError::Unavailable);}
             let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_login_sessions WHERE digest=?1)",[login.session.as_slice()],|r|r.get(0)).map_err(sql)?;
             if duplicate {return Err(IdentityError::Conflict);}
-            tx.execute("INSERT INTO identity_login_sessions(digest,team_id,member_id,expires_at) VALUES(?1,?2,?3,?4)",params![login.session.as_slice(),login.team,member,expires]).map_err(sql)?;
+            let role:String=tx.query_row("SELECT role FROM identity_members WHERE team_id=?1 AND id=?2",params![login.team,member],|r|r.get(0)).map_err(sql)?;
+            let role=TeamRole::parse(&role)?;
+            tx.execute("INSERT INTO identity_login_sessions(digest,team_id,member_id,expires_at,assurance) VALUES(?1,?2,?3,?4,?5)",params![login.session.as_slice(),login.team,member,expires,login.assurance.as_ref().map(|x|x.as_slice())]).map_err(sql)?;
             tx.commit().map_err(sql)?;
-            Ok(LoginSession { team:login.team,member,expires_at:login.expires_at })
+            Ok(LoginSession { team:login.team,member,expires_at:login.expires_at,role })
         }).await.map_err(|_|IdentityError::Unavailable)?
     }
     pub async fn lookup_login_session(
         &self,
         digest: [u8; 32],
         now: u64,
+        assurance: Option<[u8; 32]>,
     ) -> Result<Option<LoginSession>, IdentityError> {
         let now = time(now)?;
         if self.failed.load(Ordering::Acquire) {
@@ -165,12 +194,14 @@ impl Store {
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
             let db=connection.lock().map_err(|_|IdentityError::Unavailable)?;
-            type SessionRow = (String, String, i64, Option<i64>, Option<i64>);
-            let row: Option<SessionRow> = db.query_row("SELECT s.team_id,s.member_id,s.expires_at,t.revoked_at,m.revoked_at FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1",[digest.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(sql)?;
-            let Some((team,member,expires,tr,mr))=row else {return Ok(None);};
+            type SessionRow = (String, String, i64, Option<i64>, Option<i64>, String, Option<Vec<u8>>);
+            let row: Option<SessionRow> = db.query_row("SELECT s.team_id,s.member_id,s.expires_at,t.revoked_at,m.revoked_at,m.role,s.assurance FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1",[digest.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(sql)?;
+            let Some((team,member,expires,tr,mr,role,stored_assurance))=row else {return Ok(None);};
             if !valid_identity_id(&team)||!valid_identity_id(&member)||expires<0||tr.is_some_and(|v|v<0)||mr.is_some_and(|v|v<0) {return Err(IdentityError::Unavailable);}
-            if expires<=now||tr.is_some()||mr.is_some() {return Ok(None);}
-            Ok(Some(LoginSession {team,member,expires_at:expires as u64}))
+            if stored_assurance.as_ref().is_some_and(|v|v.len()!=32) {return Err(IdentityError::Unavailable);}
+            let role=TeamRole::parse(&role)?;
+            if expires<=now||tr.is_some()||mr.is_some()||stored_assurance.as_deref()!=assurance.as_ref().map(|v|v.as_slice()) {return Ok(None);}
+            Ok(Some(LoginSession {team,member,expires_at:expires as u64,role}))
         }).await.map_err(|_|IdentityError::Unavailable)?
     }
     pub async fn revoke_login_session(&self, digest: [u8; 32]) -> Result<(), IdentityError> {

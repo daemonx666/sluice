@@ -30,6 +30,9 @@ issuer = "https://sso.example.com"
 client_id = "sluice"
 client_secret_env = "SLUICE_OIDC_CLIENT_SECRET"
 redirect_uri = "https://gateway.example.com/v1/auth/oidc/callback"
+# Set these only when the issuer advertises the same signed claims.
+# required_acr = "urn:example:sso:mfa"
+# required_amr = ["mfa"]
 
 [egress]
 allowed_hosts = ["sso.example.com", "api.openai.com"]

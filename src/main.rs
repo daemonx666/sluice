@@ -45,6 +45,7 @@ mod stream;
 mod stripe;
 mod stripe_http;
 mod subscription_http;
+mod team_members_http;
 mod traffic;
 mod usage_http;
 mod usage_store;
@@ -251,8 +252,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .patch(gateway::cache::update)
                 .delete(gateway::cache::delete),
         );
-    let app =
-        member_keys_http::routes(oidc_http::routes(identity_http::routes(app))).with_state(state);
+    let app = identity_http::routes(app);
+    let app = oidc_http::routes(app);
+    let app = member_keys_http::routes(app);
+    let app = team_members_http::routes(app).with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;

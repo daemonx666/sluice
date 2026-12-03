@@ -404,6 +404,12 @@ Operator 通过 `POST /admin/v1/identity/teams/{team}/members/{member}/invitatio
 
 会话最长 8 小时。用 `GET /v1/auth/session` 查看当前成员，用 `POST /v1/auth/logout` 注销。团队或成员撤销后，会话查询立即拒绝访问。推理继续用调用方 Key。成员会话用于在门户创建和撤销自己的 Key。
 
+### 团队管理角色与登录强度
+
+Operator 向 `PUT /admin/v1/identity/teams/{team}/members/{member}/role` 发送 `{"role":"manager"}` 可授予团队管理角色，设置为 `member` 可收回。经理通过 `GET /v1/auth/team/members` 查询自己的团队，通过 `PUT /v1/auth/team/members/{member}` 创建普通成员，并可向该路径的 `/invitation` 或 `/revoke` 发送 POST 签发邀请或撤销普通成员。角色变更对已有会话生效。Operator 管理经理之间的授权。
+
+在 `[oidc]` 中可配置 `required_acr` 和 `required_amr`，精确匹配身份提供方签发的认证强度及方式。配置强度要求后，旧策略建立的会话需要重新登录。TOTP 和通行密钥由身份提供方执行，Sluice 依据签名后的声明放行。请使用该发行方实际提供的声明值。[OIDC 认证上下文](https://openid.net/specs/openid-connect-core-1_0-errata1.html)
+
 ### 成员自助 Key
 
 在门户中登录团队后，可为已绑定到自己的调用方创建 Key。新 Key 沿用该调用方的模型权限、流控、预算和用量归属。明文仅在签发时返回，成员可以选择复制保存或用于当前门户会话。每枚 Key 默认有效 30 天，可以设置 1 到 90 天。撤销一枚 Key 保留同一调用方的其他 Key；撤销调用方、成员或团队会同时使所属 Key 失效。

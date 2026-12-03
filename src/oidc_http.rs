@@ -2,7 +2,7 @@ use crate::{
     admin_http::{audit, authenticate, error, response},
     auth::{secret_digest as digest, unix_seconds as now},
     gateway::Gateway,
-    usage_store::{IdentityError, LoginSession, Store, VerifiedLogin, valid_identity_id},
+    usage_store::{IdentityError, KeyOwner, LoginSession, Store, VerifiedLogin, valid_identity_id},
 };
 use axum::{
     Router,
@@ -26,7 +26,7 @@ const STATE_COOKIE: &str = "sluice_oidc_state";
 const SESSION_COOKIE: &str = "sluice_session";
 const STATE_SECONDS: u64 = 600;
 const SESSION_SECONDS: u64 = 28_800;
-const INVITATION_SECONDS: u64 = 86_400;
+pub(crate) const INVITATION_SECONDS: u64 = 86_400;
 const MAX_PENDING: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -307,6 +307,7 @@ async fn callback(
         session: digest(&session),
         now,
         expires_at: now + SESSION_SECONDS,
+        assurance: oidc.assurance(),
     };
     match timeout(IO_TIMEOUT, store.complete_verified_login(verified)).await {
         Ok(Ok(_)) => {}
@@ -336,6 +337,17 @@ pub(crate) struct MemberSession<'a> {
     pub now: u64,
 }
 
+impl MemberSession<'_> {
+    pub fn key_owner(&self) -> KeyOwner {
+        KeyOwner {
+            team: self.login.team.clone(),
+            member: self.login.member.clone(),
+            session: self.digest,
+            now: self.now,
+        }
+    }
+}
+
 pub(crate) async fn member_session<'a>(
     g: &'a Gateway,
     headers: &HeaderMap,
@@ -355,7 +367,12 @@ pub(crate) async fn member_session<'a>(
     let value = cookie(headers, SESSION_COOKIE).ok_or_else(|| Box::new(login_denied(id)))?;
     let digest = digest(value);
     let now = now().ok_or_else(|| Box::new(unavailable(id)))?;
-    match timeout(IO_TIMEOUT, store.lookup_login_session(digest, now)).await {
+    match timeout(
+        IO_TIMEOUT,
+        store.lookup_login_session(digest, now, oidc.assurance()),
+    )
+    .await
+    {
         Ok(Ok(Some(login))) => Ok(MemberSession {
             store,
             login,

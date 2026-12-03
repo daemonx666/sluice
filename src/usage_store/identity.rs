@@ -1,4 +1,4 @@
-use super::Store;
+use super::{Store, TeamRole};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
@@ -7,7 +7,7 @@ use std::{
 };
 
 const MAX_TEAMS: i64 = 1024;
-const MAX_MEMBERS: i64 = 1024;
+pub(super) const MAX_MEMBERS: i64 = 1024;
 const MAX_KEYS: i64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub struct IdentityKey {
 #[derive(Clone, Debug, Serialize)]
 pub struct IdentityMember {
     pub id: String,
+    pub role: TeamRole,
     pub revoked_at: Option<u64>,
     pub keys: Vec<IdentityKey>,
 }
@@ -165,8 +166,62 @@ fn owner(
         && read_time(member_rev)?.is_none();
     Ok(Some((IdentityOwner { team, member }, allowed)))
 }
+pub(super) fn create_member(
+    tx: &Transaction<'_>,
+    team: &str,
+    member: &str,
+) -> Result<(), IdentityError> {
+    if team_revoked(tx, team)?.is_some() {
+        return Err(IdentityError::Conflict);
+    }
+    let existing: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT revoked_at FROM identity_members WHERE team_id=?1 AND id=?2",
+            params![team, member],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| IdentityError::Unavailable)?;
+    if let Some(revoked) = existing {
+        return if read_time(revoked)?.is_some() {
+            Err(IdentityError::Conflict)
+        } else {
+            Ok(())
+        };
+    }
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM identity_members WHERE team_id=?1",
+            [team],
+            |r| r.get(0),
+        )
+        .map_err(|_| IdentityError::Unavailable)?;
+    if count >= MAX_MEMBERS {
+        return Err(IdentityError::Conflict);
+    }
+    tx.execute(
+        "INSERT INTO identity_members(team_id,id,revoked_at) VALUES (?1,?2,NULL)",
+        params![team, member],
+    )
+    .map_err(database)?;
+    Ok(())
+}
+
+pub(super) fn revoke_member(
+    tx: &Transaction<'_>,
+    team: &str,
+    member: &str,
+) -> Result<(), IdentityError> {
+    team_revoked(tx, team)?;
+    if member_revoked(tx, team, member)?.is_none() {
+        tx.execute("UPDATE identity_members SET revoked_at=?3 WHERE team_id=?1 AND id=?2 AND revoked_at IS NULL",
+            params![team, member, timestamp()?]).map_err(|_| IdentityError::Unavailable)?;
+    }
+    Ok(())
+}
+
 impl Store {
-    async fn identity_write<F>(&self, operation: F) -> Result<(), IdentityError>
+    pub(super) async fn identity_write<F>(&self, operation: F) -> Result<(), IdentityError>
     where
         F: FnOnce(&Transaction<'_>) -> Result<(), IdentityError> + Send + 'static,
     {
@@ -274,43 +329,8 @@ impl Store {
         }
         let team = team.to_owned();
         let member = member.to_owned();
-        self.identity_write(move |tx| {
-            if team_revoked(tx, &team)?.is_some() {
-                return Err(IdentityError::Conflict);
-            }
-            let existing: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT revoked_at FROM identity_members WHERE team_id=?1 AND id=?2",
-                    params![team, member],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|_| IdentityError::Unavailable)?;
-            if let Some(revoked) = existing {
-                return if read_time(revoked)?.is_some() {
-                    Err(IdentityError::Conflict)
-                } else {
-                    Ok(())
-                };
-            }
-            let count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM identity_members WHERE team_id=?1",
-                    [&team],
-                    |r| r.get(0),
-                )
-                .map_err(|_| IdentityError::Unavailable)?;
-            if count >= MAX_MEMBERS {
-                return Err(IdentityError::Conflict);
-            }
-            tx.execute(
-                "INSERT INTO identity_members(team_id,id,revoked_at) VALUES (?1,?2,NULL)",
-                params![team, member],
-            )
-            .map_err(database)?;
-            Ok(())
-        })
-        .await
+        self.identity_write(move |tx| create_member(tx, &team, &member))
+            .await
     }
     pub async fn bind_identity_key(
         &self,
@@ -364,11 +384,8 @@ impl Store {
         }
         let team = team.to_owned();
         let member = member.to_owned();
-        self.identity_write(move |tx| {
-            team_revoked(tx,&team)?;
-            if member_revoked(tx,&team,&member)?.is_none() {tx.execute("UPDATE identity_members SET revoked_at=?3 WHERE team_id=?1 AND id=?2 AND revoked_at IS NULL",params![team,member,timestamp()?]).map_err(|_|IdentityError::Unavailable)?;}
-            Ok(())
-        }).await
+        self.identity_write(move |tx| revoke_member(tx, &team, &member))
+            .await
     }
     pub async fn revoke_identity_key(
         &self,
@@ -427,10 +444,10 @@ impl Store {
             let tx=conn.transaction().map_err(|_|IdentityError::Unavailable)?;
             let revoked_at=team_revoked(&tx,&team)?;
             let mut members=Vec::new(); let mut total_keys=0usize;
-            let mut stmt=tx.prepare("SELECT id,revoked_at FROM identity_members WHERE team_id=?1 ORDER BY id LIMIT 1025").map_err(|_|IdentityError::Unavailable)?;
-            let rows=stmt.query_map([&team],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).map_err(|_|IdentityError::Unavailable)?;
+            let mut stmt=tx.prepare("SELECT id,revoked_at,role FROM identity_members WHERE team_id=?1 ORDER BY id LIMIT 1025").map_err(|_|IdentityError::Unavailable)?;
+            let rows=stmt.query_map([&team],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?))).map_err(|_|IdentityError::Unavailable)?;
             for member in rows {
-                let (id,revoked)=member.map_err(|_|IdentityError::Unavailable)?;
+                let (id,revoked,role)=member.map_err(|_|IdentityError::Unavailable)?;
                 if !valid_identity_id(&id) {return Err(IdentityError::Unavailable);}
                 let mut keys=Vec::new();
                 let mut key_stmt=tx.prepare("SELECT caller,revoked_at FROM identity_keys WHERE team_id=?1 AND member_id=?2 ORDER BY caller LIMIT 4097").map_err(|_|IdentityError::Unavailable)?;
@@ -442,7 +459,7 @@ impl Store {
                 }
                 total_keys=total_keys.checked_add(keys.len()).ok_or(IdentityError::Unavailable)?;
                 if total_keys>MAX_KEYS as usize {return Err(IdentityError::Unavailable);}
-                members.push(IdentityMember {id,revoked_at:read_time(revoked)?,keys});
+                members.push(IdentityMember {id,role:TeamRole::parse(&role)?,revoked_at:read_time(revoked)?,keys});
             }
             if members.len()>MAX_MEMBERS as usize {return Err(IdentityError::Unavailable);}
             Ok(IdentityTeamDetails {id:team,revoked_at,members})

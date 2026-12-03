@@ -106,6 +106,10 @@ class Issuer(BaseHTTPRequestHandler):
         claims = {"iss": self.server.issuer, "sub": self.server.subject, "aud": CLIENT, "iat": now, "exp": now + 300,
                   "nonce": "wrong-nonce" if mode == "bad_nonce" else authorization["nonce"],
                   "email": "local@example.invalid", "email_verified": True}
+        if self.server.acr is not None:
+            claims["acr"] = self.server.acr
+        if self.server.amr is not None:
+            claims["amr"] = self.server.amr
         header = {"alg": "none" if mode == "unsigned" else "RS256", "kid": "local-key", "typ": "JWT"}
         signing = (b64(json.dumps(header, separators=(",", ":")).encode()) + "." +
                    b64(json.dumps(claims, separators=(",", ":")).encode())).encode()
@@ -154,6 +158,8 @@ class OIDCLogin(unittest.TestCase):
         self.issuer.token_requests = []
         self.issuer.token_mode = "ok"
         self.issuer.subject = "local-subject"
+        self.issuer.acr = None
+        self.issuer.amr = None
         threading.Thread(target=self.issuer.serve_forever, daemon=True).start()
         self.addCleanup(self.stop_issuer)
         fixture.AdminAPI.setUp(self)
@@ -482,6 +488,72 @@ redirect_uri = "http://127.0.0.1:{self.port}/v1/auth/oidc/callback"
         self.stop_process()
         self.start_process()
         self.deny_dynamic_key(key)
+
+    def test_manager_team_scope_and_ordinary_member_permissions(self):
+        manager, _ = self.complete("alpha", "manager")
+        role_path = "/admin/v1/identity/teams/alpha/members/manager/role"
+        self.assertEqual(self.http("PUT", role_path, {"role": "manager"}, key=OPERATOR)[0], 204)
+        status, _, raw = self.http("GET", "/v1/auth/session", cookie=manager)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["role"], "manager")
+        path = "/v1/auth/team/members"
+        self.assertEqual(self.http("GET", path)[0], 401)
+        self.assertEqual(self.http("PUT", path + "/newbie", cookie=manager)[0], 204)
+        status, _, raw = self.http("GET", path, cookie=manager)
+        self.assertEqual(status, 200, raw)
+        members = {member["id"]: member for member in json.loads(raw)["data"]}
+        self.assertEqual((members["manager"]["role"], members["newbie"]["role"]), ("manager", "member"))
+        self.assertEqual(self.http("POST", path + "/newbie/invitation", cookie=manager)[0], 201)
+        # A team manager cannot use the global role assignment API.
+        self.assertEqual(self.http("PUT", "/admin/v1/identity/teams/alpha/members/newbie/role",
+                                   {"role": "manager"}, cookie=manager)[0], 401)
+        self.assertEqual(self.http("PUT", "/admin/v1/identity/teams/alpha/members/chief2", key=OPERATOR)[0], 204)
+        self.assertEqual(self.http("PUT", "/admin/v1/identity/teams/alpha/members/chief2/role",
+                                   {"role": "manager"}, key=OPERATOR)[0], 204)
+        self.assertIn(self.http("POST", path + "/chief2/revoke", cookie=manager)[0], (403, 409))
+        self.assertEqual(self.http("PUT", "/admin/v1/identity/teams/beta", key=OPERATOR)[0], 204)
+        self.assertEqual(self.http("PUT", "/admin/v1/identity/teams/beta/members/external", key=OPERATOR)[0], 204)
+        self.assertEqual(self.http("POST", path + "/external/invitation", cookie=manager)[0], 404)
+        self.assertEqual(self.http("POST", path + "/external/revoke", cookie=manager)[0], 404)
+        self.assertNotIn("external", {member["id"] for member in json.loads(self.http("GET", path, cookie=manager)[2])["data"]})
+        self.issuer.subject = "local-subject-ordinary"
+        member, _ = self.complete("alpha", "ordinary")
+        status, _, raw = self.http("GET", "/v1/auth/session", cookie=member)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["role"], "member")
+        for method, target in (("GET", path), ("PUT", path + "/other"),
+                               ("POST", path + "/newbie/invitation"), ("POST", path + "/newbie/revoke")):
+            self.assertEqual(self.http(method, target, cookie=member)[0], 403)
+        self.assertEqual(self.http("POST", path + "/newbie/revoke", cookie=manager)[0], 204)
+
+    def test_acr_amr_policy_invalidates_old_session_and_requires_matching_claims(self):
+        old_session, _ = self.complete("alpha", "weak")
+        self.assertEqual(self.http("GET", "/v1/auth/session", cookie=old_session)[0], 200)
+        self.stop_process()
+        original = self.path.read_text()
+        marker = 'client_secret_env = "OIDC_TEST_SECRET"'
+        self.assertIn(marker, original)
+        self.path.write_text(original.replace(marker, marker + '\nrequired_acr = "urn:local:strong"\nrequired_amr = ["pwd", "mfa"]'))
+        self.start_process()
+        self.assertEqual(self.http("GET", "/v1/auth/session", cookie=old_session)[0], 401)
+        self.assertEqual(self.chat(CALLER)[0], 200)
+        for index, (acr, amr) in enumerate((("urn:local:weak", ["pwd", "mfa"]),
+                                             ("urn:local:strong", ["pwd"]))):
+            with self.subTest(acr=acr, amr=amr):
+                self.issuer.subject = "policy-bad-" + str(index)
+                self.issuer.acr, self.issuer.amr = acr, amr
+                invitation = self.invitation("alpha", "policybad" + str(index))
+                callback, state_cookie = self.start("alpha", invitation)
+                status, headers, _ = self.http("GET", callback, cookie=state_cookie)
+                self.assertGreaterEqual(status, 400)
+                self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+        self.issuer.subject = "policy-good"
+        self.issuer.acr, self.issuer.amr = "urn:local:strong", ["pwd", "mfa"]
+        strong_session, _ = self.complete("alpha", "strong")
+        status, _, raw = self.http("GET", "/v1/auth/session", cookie=strong_session)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual((json.loads(raw)["team"], json.loads(raw)["member"]), ("alpha", "strong"))
+        self.assertEqual(self.chat(CALLER)[0], 200)
 
     def test_revoked_team_invalidates_existing_session(self):
         session, _ = self.complete()

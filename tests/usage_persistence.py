@@ -358,7 +358,7 @@ models = ["chat"]
         self.assertIsNone(row["charge"])
         self.assertIsNone(row["attempts"][0]["cost"])
         with sqlite3.connect(old_path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (14,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (15,))
 
     def test_missing_usage_remains_unknown(self):
         self.server.omit_usage = True

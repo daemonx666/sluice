@@ -1,8 +1,8 @@
 use crate::gateway::Gateway;
 use openidconnect::{
-    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, TokenResponse,
+    AccessTokenHash, AsyncHttpClient, AuthenticationContextClass, AuthorizationCode, ClientId,
+    ClientSecret, CsrfToken, HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse,
     core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
 };
 use serde::Deserialize;
@@ -26,6 +26,10 @@ pub struct Config {
     pub client_id: String,
     pub client_secret_env: String,
     pub redirect_uri: String,
+    #[serde(default)]
+    pub required_acr: Option<String>,
+    #[serde(default)]
+    pub required_amr: Vec<String>,
 }
 
 fn secure_url(url: &reqwest::Url) -> bool {
@@ -54,6 +58,10 @@ fn valid_text(value: &str, max: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn valid_factor(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 255 && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 impl Config {
     pub fn validate(&self, has_secret: &impl Fn(&str) -> bool) -> Result<(), String> {
         let issuer =
@@ -75,6 +83,17 @@ impl Config {
             || !valid_text(&self.client_secret_env, 255)
             || self.client_secret_env.contains('=')
             || !has_secret(&self.client_secret_env)
+            || self
+                .required_acr
+                .as_deref()
+                .is_some_and(|value| !valid_factor(value))
+            || self.required_amr.len() > 16
+            || self.required_amr.iter().any(|value| !valid_factor(value))
+            || self
+                .required_amr
+                .iter()
+                .enumerate()
+                .any(|(index, value)| self.required_amr[..index].contains(value))
         {
             return Err("invalid OIDC configuration".into());
         }
@@ -187,6 +206,37 @@ impl Oidc {
         &self.config.redirect_uri
     }
 
+    pub fn assurance(&self) -> Option<[u8; 32]> {
+        if self.config.required_acr.is_none() && self.config.required_amr.is_empty() {
+            return None;
+        }
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(b"sluice-oidc-assurance-v1");
+        let mut add = |value: &str| {
+            digest.update(&(value.len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
+        };
+        add(&self.config.issuer);
+        add(self.config.required_acr.as_deref().unwrap_or(""));
+        let mut methods: Vec<&str> = self
+            .config
+            .required_amr
+            .iter()
+            .map(String::as_str)
+            .collect();
+        methods.sort_unstable();
+        for method in methods {
+            add(method);
+        }
+        Some(
+            digest
+                .finish()
+                .as_ref()
+                .try_into()
+                .expect("SHA-256 is 32 bytes"),
+        )
+    }
+
     fn http(&self, g: &Gateway) -> Result<Http, OidcError> {
         Ok(Http {
             client: g.client.clone(),
@@ -230,14 +280,17 @@ impl Oidc {
         )
         .set_redirect_uri(redirect);
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let (url, state, nonce) = client
+        let mut request = client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
                 Nonce::new_random,
             )
-            .set_pkce_challenge(challenge)
-            .url();
+            .set_pkce_challenge(challenge);
+        if let Some(acr) = &self.config.required_acr {
+            request = request.add_auth_context_value(AuthenticationContextClass::new(acr.clone()));
+        }
+        let (url, state, nonce) = request.url();
         if !secure_url(&url) || !g.permits_upstream(&url) {
             return Err(OidcError::Unavailable);
         }
@@ -287,6 +340,17 @@ impl Oidc {
         let claims = token
             .claims(&verifier, &Nonce::new(nonce))
             .map_err(|_| OidcError::Invalid)?;
+        if self.config.required_acr.as_ref().is_some_and(|required| {
+            !claims
+                .auth_context_ref()
+                .is_some_and(|actual| actual.as_str() == required)
+        }) || self.config.required_amr.iter().any(|required| {
+            !claims
+                .auth_method_refs()
+                .is_some_and(|methods| methods.iter().any(|method| method.as_str() == required))
+        }) {
+            return Err(OidcError::Invalid);
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| OidcError::Unavailable)?
@@ -332,6 +396,8 @@ mod tests {
             client_id: "client".into(),
             client_secret_env: "OIDC_SECRET".into(),
             redirect_uri: "http://127.0.0.1:8080/v1/auth/oidc/callback".into(),
+            required_acr: None,
+            required_amr: vec![],
         };
         assert!(config.validate(&|_| true).is_ok());
         config.issuer = "http://localhost:8080".into();
@@ -340,5 +406,31 @@ mod tests {
         assert!(config.validate(&|_| true).is_err());
         config.issuer = "https://issuer.example?x=1".into();
         assert!(config.validate(&|_| true).is_err());
+    }
+    #[test]
+    fn assurance_is_order_independent_and_changes_with_policy() {
+        let config = Config {
+            issuer: "https://issuer.example".into(),
+            client_id: "client".into(),
+            client_secret_env: "OIDC_SECRET".into(),
+            redirect_uri: "http://127.0.0.1:8080/v1/auth/oidc/callback".into(),
+            required_acr: None,
+            required_amr: vec![],
+        };
+        let mut oidc = Oidc {
+            config,
+            client_secret: String::new(),
+        };
+        assert_eq!(oidc.assurance(), None);
+        oidc.config.required_amr = vec!["pwd".into(), "otp".into()];
+        let original = oidc.assurance();
+        oidc.config.required_amr.reverse();
+        assert_eq!(oidc.assurance(), original);
+        oidc.config.required_acr = Some("urn:example:mfa".into());
+        assert_ne!(oidc.assurance(), original);
+        oidc.config.required_amr.push("pwd".into());
+        assert!(oidc.config.validate(&|_| true).is_err());
+        oidc.config.required_amr = vec!["bad value".into()];
+        assert!(oidc.config.validate(&|_| true).is_err());
     }
 }

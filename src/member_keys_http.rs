@@ -2,8 +2,8 @@ use crate::{
     admin_http::{error, response},
     auth::{ISSUED_KEY_PREFIX, secret_digest},
     gateway::Gateway,
-    oidc_http::{MemberSession, empty, member_session, token},
-    usage_store::{IdentityError, IssueKey, KeyOwner, MAX_ISSUED_KEY_DAYS},
+    oidc_http::{empty, member_session, token},
+    usage_store::{IdentityError, IssueKey, MAX_ISSUED_KEY_DAYS},
 };
 use axum::{
     Router,
@@ -26,15 +26,6 @@ pub(crate) fn routes(router: Router<Arc<Gateway>>) -> Router<Arc<Gateway>> {
         .route("/v1/auth/keys/{id}/revoke", post(revoke))
 }
 
-fn owner(session: &MemberSession<'_>) -> KeyOwner {
-    KeyOwner {
-        team: session.login.team.clone(),
-        member: session.login.member.clone(),
-        session: session.digest,
-        now: session.now,
-    }
-}
-
 fn failure(id: &str, err: IdentityError) -> Response {
     match err {
         IdentityError::Invalid => error(id, StatusCode::BAD_REQUEST, "invalid_issued_key_request"),
@@ -54,7 +45,7 @@ async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
         Ok(session) => session,
         Err(err) => return *err,
     };
-    let owner = owner(&session);
+    let owner = session.key_owner();
     let queries = async {
         let callers = session.store.member_key_callers(&owner).await?;
         let keys = session.store.list_member_keys(&owner).await?;
@@ -108,7 +99,7 @@ async fn issue(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     }
     let secret = format!("{ISSUED_KEY_PREFIX}{}", token());
     let record = IssueKey {
-        owner: owner(&session),
+        owner: session.key_owner(),
         caller: issue.caller,
         label: issue.label,
         id: uuid::Uuid::new_v4().to_string(),
@@ -142,7 +133,9 @@ async fn revoke(
     };
     match timeout(
         IO_TIMEOUT,
-        session.store.revoke_member_key(&owner(&session), &key_id),
+        session
+            .store
+            .revoke_member_key(&session.key_owner(), &key_id),
     )
     .await
     {

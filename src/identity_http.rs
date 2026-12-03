@@ -44,7 +44,7 @@ pub(crate) fn routes(router: Router<Arc<Gateway>>) -> Router<Arc<Gateway>> {
         .route("/v1/identity", get(own_identity))
 }
 
-fn map_error(id: &str, failure: IdentityError) -> Response {
+pub(crate) fn map_error(id: &str, failure: IdentityError) -> Response {
     let (status, code) = match failure {
         IdentityError::Invalid => (StatusCode::BAD_REQUEST, "invalid_identity"),
         IdentityError::NotFound => (StatusCode::NOT_FOUND, "identity_not_found"),
@@ -54,7 +54,7 @@ fn map_error(id: &str, failure: IdentityError) -> Response {
     error(id, status, code)
 }
 
-fn admin<'a>(
+pub(crate) fn admin<'a>(
     g: &'a Gateway,
     headers: &HeaderMap,
     write: bool,

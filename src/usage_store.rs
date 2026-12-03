@@ -3,6 +3,7 @@ mod extensions;
 mod identity;
 mod identity_issued_keys;
 mod identity_login;
+mod identity_roles;
 mod orders;
 mod preferences;
 mod referrals;
@@ -16,6 +17,7 @@ pub use identity::IdentityError;
 pub(crate) use identity::{valid_identity_caller, valid_identity_id};
 pub(crate) use identity_issued_keys::{IssueKey, KeyOwner, MAX_ISSUED_KEY_DAYS};
 pub use identity_login::{LoginSession, VerifiedLogin};
+pub use identity_roles::TeamRole;
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
 pub(crate) use preferences::Preferences;
 pub(crate) use referrals::ReferralError;
@@ -196,7 +198,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=14 => {
+            1..=15 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -276,6 +278,12 @@ impl Store {
                 .map_err(|_| "failed to migrate issued keys".to_owned())?;
             tx.pragma_update(None, "user_version", 14)
                 .map_err(|_| "failed to advance issued key schema".to_owned())?;
+        }
+        if version <= 14 {
+            identity_roles::migrate(&tx)
+                .map_err(|_| "failed to migrate identity roles".to_owned())?;
+            tx.pragma_update(None, "user_version", 15)
+                .map_err(|_| "failed to advance identity roles schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
