@@ -42,7 +42,10 @@ impl VideoProvider {
             segments.pop_if_empty().push("videos");
             match operation {
                 Operation::JobCreate => segments.push("generations"),
-                Operation::JobGet | Operation::JobArtifact | Operation::JobContent
+                Operation::JobGet
+                | Operation::JobArtifact
+                | Operation::JobContent
+                | Operation::JobRetain
                     if Operation::valid_job_id(id) =>
                 {
                     segments.push(id)
@@ -193,6 +196,7 @@ pub struct DownloadConfig {
     #[serde(default = "default_download_limit")]
     pub max_bytes: usize,
     pub egress: crate::egress::Config,
+    pub retention: Option<crate::media_artifacts::RetentionConfig>,
 }
 
 fn default_download_limit() -> usize {
@@ -204,7 +208,11 @@ impl DownloadConfig {
         if !(1..=512 * 1024 * 1024).contains(&self.max_bytes) {
             return Err("media job artifact size limit out of range".into());
         }
-        self.egress.validate()
+        self.egress.validate()?;
+        if let Some(config) = &self.retention {
+            config.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -212,6 +220,7 @@ pub struct ArtifactDownloader {
     client: reqwest::Client,
     policy: crate::egress::Policy,
     pub max_bytes: usize,
+    pub vault: Option<crate::media_artifacts::ArtifactVault>,
 }
 
 impl ArtifactDownloader {
@@ -228,6 +237,11 @@ impl ArtifactDownloader {
             client,
             policy,
             max_bytes: config.max_bytes,
+            vault: config
+                .retention
+                .as_ref()
+                .map(crate::media_artifacts::ArtifactVault::open)
+                .transpose()?,
         })
     }
 

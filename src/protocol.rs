@@ -18,6 +18,7 @@ pub enum Operation {
     JobDelete,
     JobArtifact,
     JobContent,
+    JobRetain,
     Realtime,
     Responses,
     ResponsesCount,
@@ -92,14 +93,19 @@ impl Operation {
     pub fn is_job(self) -> bool {
         matches!(
             self,
-            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent
+            Self::JobCreate
+                | Self::JobGet
+                | Self::JobDelete
+                | Self::JobArtifact
+                | Self::JobContent
+                | Self::JobRetain
         )
     }
 
     pub fn is_job_resource(self) -> bool {
         matches!(
             self,
-            Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent
+            Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent | Self::JobRetain
         )
     }
 
@@ -146,7 +152,8 @@ impl Operation {
             | Self::JobGet
             | Self::JobDelete
             | Self::JobArtifact
-            | Self::JobContent => Protocol::VideoJobs,
+            | Self::JobContent
+            | Self::JobRetain => Protocol::VideoJobs,
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 Protocol::Responses
             }
@@ -231,7 +238,11 @@ impl Operation {
                 Self::JobCreate => {
                     segments.extend(["contents", "generations", "tasks"]);
                 }
-                Self::JobGet | Self::JobDelete | Self::JobArtifact | Self::JobContent => {
+                Self::JobGet
+                | Self::JobDelete
+                | Self::JobArtifact
+                | Self::JobContent
+                | Self::JobRetain => {
                     if !Self::valid_job_id(model) {
                         return None;
                     }
@@ -320,6 +331,7 @@ impl Operation {
             | Self::JobDelete
             | Self::JobArtifact
             | Self::JobContent
+            | Self::JobRetain
             | Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -715,8 +727,10 @@ impl Operation {
         if object.contains_key("error")
             && !(self.is_job()
                 && (object.get("error") == Some(&Value::Null)
-                    || (matches!(self, Self::JobGet | Self::JobArtifact | Self::JobContent)
-                        && object.get("status").and_then(Value::as_str) == Some("failed"))))
+                    || (matches!(
+                        self,
+                        Self::JobGet | Self::JobArtifact | Self::JobContent | Self::JobRetain
+                    ) && object.get("status").and_then(Value::as_str) == Some("failed"))))
         {
             return false;
         }
@@ -760,7 +774,7 @@ impl Operation {
                 .get("id")
                 .and_then(Value::as_str)
                 .is_some_and(Self::valid_job_id),
-            Self::JobGet | Self::JobArtifact | Self::JobContent => {
+            Self::JobGet | Self::JobArtifact | Self::JobContent | Self::JobRetain => {
                 object
                     .get("id")
                     .and_then(Value::as_str)
@@ -1026,6 +1040,7 @@ impl Operation {
             | Self::JobDelete
             | Self::JobArtifact
             | Self::JobContent
+            | Self::JobRetain
             | Self::Realtime => None,
             Self::Chat
             | Self::Embeddings
@@ -1067,6 +1082,7 @@ impl Operation {
             | Self::JobDelete
             | Self::JobArtifact
             | Self::JobContent
+            | Self::JobRetain
             | Self::Realtime => return None,
             Self::Speech => return None,
             Self::ImageGenerate | Self::ImageEdit | Self::Transcribe | Self::TranslateAudio => (
@@ -1240,6 +1256,7 @@ impl Operation {
             | Self::JobDelete
             | Self::JobArtifact
             | Self::JobContent
+            | Self::JobRetain
             | Self::Realtime
             | Self::Moderations
             | Self::BedrockConverse

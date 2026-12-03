@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal", "fs", "io-util"] }
 toml = "0.9"
 url = "2"
 async-stream = "0.3"

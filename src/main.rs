@@ -21,6 +21,7 @@ mod gemini_cache;
 mod identity_http;
 mod marketplace_http;
 mod mcp_tools;
+mod media_artifacts;
 mod media_jobs;
 mod media_jobs_store;
 mod media_upload;
@@ -228,6 +229,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             get(gateway::job_artifact),
         )
         .route("/v1/media/jobs/{job_id}/content", get(gateway::job_content))
+        .route(
+            "/v1/media/jobs/{job_id}/artifact/retain",
+            post(gateway::job_retain),
+        )
         .route(
             "/v1/responses",
             get(gateway::responses_socket::upgrade).post(gateway::responses),

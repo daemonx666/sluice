@@ -167,6 +167,13 @@ models = ["video"]
                 database.commit()
             finally:
                 database.close()
+        if self._testMethodName == "test_retained_content_owner_restart_and_expiration":
+            (Path(self.temp.name) / "retained").mkdir(mode=0o700)
+            self.path.write_text(self.path.read_text() + f'''
+[media_jobs.artifact_download.retention]
+directory = {json.dumps(str(Path(self.temp.name) / "retained"))}
+ttl_secs = 8
+''')
         if self._testMethodName == "test_cancel_content_stream_releases_upstream_and_alias_capacity":
             self.path.write_text(self.path.read_text() + "\n[traffic.models.video]\nmax_concurrent = 1\n")
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
@@ -244,6 +251,46 @@ models = ["video"]
 
     def artifact_calls(self):
         return [call for call in self.calls() if call[1].startswith("/cdn/")]
+
+    def test_retention_disabled_is_not_found_without_outbound(self):
+        job = self.create_job()
+        before = len(self.calls())
+        self.assertEqual(self.request("POST", "/v1/media/jobs/" + job + "/artifact/retain")[0], 404)
+        self.assertEqual(len(self.calls()), before)
+
+    def test_retained_content_owner_restart_and_expiration(self):
+        job = self.create_job()
+        retain = "/v1/media/jobs/" + job + "/artifact/retain"
+        content = "/v1/media/jobs/" + job + "/content"
+        before = len(self.calls())
+        self.assertEqual(self.request("POST", retain, key=CALLER_B)[0], 404)
+        self.assertEqual(len(self.calls()), before)
+        self.server.job_status = "succeeded"
+        self.server.artifact_url = f"http://127.0.0.1:{self.server.server_address[1]}/cdn/video"
+        status, raw = self.request("POST", retain)
+        self.assertEqual(status, 200, raw)
+        result = json.loads(raw)
+        self.assertEqual(result["id"], job)
+        self.assertEqual(result["content_type"], "video/mp4")
+        self.assertEqual(result["size_bytes"], len(VIDEO))
+        self.assertGreater(result["expires_at"], time.time())
+        self.assertLessEqual(result["expires_at"], time.time() + 9)
+        retained = Path(self.temp.name) / "retained"
+        files = [p for p in retained.rglob("*") if p.is_file()]
+        self.assertEqual(len(files), 1)
+        self.server.mode = "error"
+        self.server.job_status = "failed"
+        self.stop_process()
+        self.start_process()
+        before = len(self.calls())
+        self.assertEqual(self.request("GET", content, key=CALLER_B)[0], 404)
+        self.assertEqual(self.request("GET", content), (200, VIDEO))
+        self.assertEqual(len(self.calls()), before)
+        while time.time() <= result["expires_at"]:
+            time.sleep(0.05)
+        self.assertEqual(self.request("GET", content)[0], 410)
+        self.assertEqual(len(self.calls()), before)
+        self.assertTrue(files[0].read_bytes().endswith(VIDEO))
 
     def test_content_requires_owner_and_completion_and_strips_credentials(self):
         endpoint = self.artifact_endpoint()

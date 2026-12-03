@@ -499,6 +499,14 @@ pub async fn job_content(
     forward(&g, req, Operation::JobContent, Some(&id)).await
 }
 
+pub async fn job_retain(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::JobRetain, Some(&id)).await
+}
+
 pub async fn job_artifact(
     State(g): State<Arc<Gateway>>,
     Path(id): Path<String>,
@@ -633,6 +641,18 @@ async fn forward(
             &mut audit,
             StatusCode::NOT_FOUND,
             "job_artifact_download_disabled",
+        );
+    }
+    if operation == Operation::JobRetain
+        && g.artifact_downloader
+            .as_ref()
+            .and_then(|downloader| downloader.vault.as_ref())
+            .is_none()
+    {
+        return reject(
+            &mut audit,
+            StatusCode::NOT_FOUND,
+            "job_artifact_retention_disabled",
         );
     }
     let job_store = if operation.is_job() {
@@ -1099,6 +1119,31 @@ async fn forward(
             Ok(candidate) => candidate,
             Err(response) => return *response,
         };
+        if matches!(operation, Operation::JobContent | Operation::JobRetain)
+            && let Some(downloader) = &g.artifact_downloader
+            && let Some(vault) = &downloader.vault
+            && let Some(binding) = &context.previous
+        {
+            match vault
+                .lookup(&binding.public_id, downloader.max_bytes, deadline)
+                .await
+            {
+                Ok(Some(artifact)) => {
+                    if !dispatch.allows(name).await {
+                        return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+                    }
+                    return retained_result(
+                        artifact,
+                        operation,
+                        &binding.public_id,
+                        audit,
+                        deadline,
+                    );
+                }
+                Ok(None) => {}
+                Err((status, reason)) => return reject(&mut audit, status, reason),
+            }
+        }
         if !reserved_budget && operation.is_billable() {
             if let Err(response) = reserve_caller_budget(g, &mut audit, deadline).await {
                 return *response;
@@ -1163,6 +1208,7 @@ async fn forward(
             | Operation::JobGet
             | Operation::JobArtifact
             | Operation::JobContent
+            | Operation::JobRetain
             | Operation::GeminiCacheGet => g.client.get(endpoint),
             Operation::ResponsesDelete | Operation::JobDelete | Operation::GeminiCacheDelete => {
                 g.client.delete(endpoint)
@@ -1843,6 +1889,102 @@ struct ReplyTiming<'a> {
     include_usage: bool,
 }
 
+fn retained_result(
+    artifact: crate::media_artifacts::RetainedArtifact,
+    operation: Operation,
+    id: &str,
+    mut audit: Audit,
+    deadline: Instant,
+) -> Response {
+    if operation == Operation::JobRetain {
+        return resource_result(
+            audit,
+            StatusCode::OK,
+            json!({"id":id,"content_type":artifact.mime,"size_bytes":artifact.bytes,"expires_at":artifact.expires_at}),
+            "artifact_retained",
+        );
+    }
+    use tokio::io::AsyncReadExt as _;
+    let crate::media_artifacts::RetainedArtifact {
+        mut file,
+        mime,
+        bytes,
+        ..
+    } = artifact;
+    let request_id = audit.id.clone();
+    let stream = async_stream::stream! {
+        let mut remaining = bytes;
+        let mut buffer = vec![0; 64 * 1024];
+        while remaining > 0 {
+            let capacity = buffer.len().min(remaining as usize);
+            let size = match timeout_at(deadline, file.read(&mut buffer[..capacity])).await {
+                Ok(Ok(size)) if size > 0 => size,
+                _ => {
+                    audit.finish(502, "retained_artifact_read_failed");
+                    yield Err(std::io::Error::other("retained artifact read failed"));
+                    return;
+                }
+            };
+            remaining -= size as u64;
+            audit.first_byte();
+            yield Ok(bytes::Bytes::copy_from_slice(&buffer[..size]));
+        }
+        audit.finish(200, "success");
+    };
+    let response = (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_DISPOSITION, "attachment"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response();
+    tagged(response, &request_id)
+}
+
+async fn retain_job_artifact(
+    vault: &crate::media_artifacts::ArtifactVault,
+    downloader: &media_jobs::ArtifactDownloader,
+    binding: &StoredResponse,
+    value: &Value,
+    mut audit: Audit,
+    deadline: Instant,
+) -> Response {
+    let url = match media_jobs::artifact_url(binding, value) {
+        Ok(url) => url,
+        Err((status, reason)) => return reject(&mut audit, status, reason),
+    };
+    let (response, kind) = match downloader
+        .fetch(url, deadline.min(Instant::now() + FIRST))
+        .await
+    {
+        Ok(result) => result,
+        Err((status, reason)) => return reject(&mut audit, status, reason),
+    };
+    let artifact = match vault
+        .retain(
+            &binding.public_id,
+            response,
+            kind,
+            downloader.max_bytes,
+            deadline,
+        )
+        .await
+    {
+        Ok(artifact) => artifact,
+        Err((status, reason)) => return reject(&mut audit, status, reason),
+    };
+    retained_result(
+        artifact,
+        Operation::JobRetain,
+        &binding.public_id,
+        audit,
+        deadline,
+    )
+}
+
 async fn download_job_artifact(
     downloader: &media_jobs::ArtifactDownloader,
     binding: &StoredResponse,
@@ -2149,6 +2291,17 @@ async fn complete(
         );
     }
     if let Some((store, binding, _)) = job_reply {
+        if operation == Operation::JobRetain {
+            let downloader = gateway
+                .artifact_downloader
+                .as_ref()
+                .expect("enabled artifact download");
+            let vault = downloader
+                .vault
+                .as_ref()
+                .expect("enabled artifact retention");
+            return retain_job_artifact(vault, downloader, &binding, &value, audit, deadline).await;
+        }
         if operation == Operation::JobContent {
             let downloader = gateway
                 .artifact_downloader

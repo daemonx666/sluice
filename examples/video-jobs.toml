@@ -10,6 +10,10 @@ max_bytes = 134217728
 [media_jobs.artifact_download.egress]
 allowed_hosts = ["video-artifacts.example.com"]
 
+[media_jobs.artifact_download.retention]
+directory = "./retained-video"
+ttl_secs = 86400
+
 [upstreams.ark]
 base_url = "https://ark.cn-beijing.volces.com/api/v3"
 
