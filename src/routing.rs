@@ -17,6 +17,13 @@ pub struct Candidate {
     pub credential: Arc<Credential>,
     pub converted: bool,
     probe_version: u64,
+    pending_session: Option<PendingSessionBinding>,
+}
+
+struct PendingSessionBinding {
+    key: SessionKey,
+    target: usize,
+    previous: Option<(usize, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,12 +114,17 @@ fn remember_limit(slot: &mut Option<Limited>, limit: Limited) {
     }
 }
 
+struct AccountSelection<'a> {
+    bound: Option<&'a str>,
+    shared_context: bool,
+    order: Option<u64>,
+}
+
 impl Upstream {
     fn choose_account(
         &self,
         name: &str,
-        bound: Option<&str>,
-        shared_context: bool,
+        selection: AccountSelection<'_>,
         now: Instant,
         tried: &HashSet<(String, String)>,
         mut has_capacity: impl FnMut(&str) -> bool,
@@ -131,19 +143,26 @@ impl Upstream {
                     .any(|(upstream, id)| upstream == name && id == &account.name)
                 && has_capacity(&account.name)
         };
-        if let Some(name) = bound {
+        if let Some(name) = selection.bound {
             if let Some(index) = self.accounts.iter().position(|a| a.name == name)
                 && available(index)
             {
                 return Ok((index, true));
             }
-            if !shared_context {
+            if !selection.shared_context {
                 return Err("bound_account_unavailable");
             }
         }
         let count = self.accounts.len();
+        let start = if count == 0 {
+            0
+        } else {
+            selection
+                .order
+                .map_or(self.next, |ticket| (ticket % count as u64) as usize)
+        };
         for offset in 0..count {
-            let index = (self.next + offset) % count;
+            let index = (start + offset) % count;
             if available(index) {
                 return Ok((index, false));
             }
@@ -205,6 +224,16 @@ impl Routing {
         request: &RouteRequest,
         tried: &HashSet<(String, String)>,
         admission: &mut Admission,
+    ) -> Decision {
+        self.next_with_order(request, tried, admission, None)
+    }
+
+    pub fn next_with_order(
+        &self,
+        request: &RouteRequest<'_>,
+        tried: &HashSet<(String, String)>,
+        admission: &mut Admission,
+        order: Option<u64>,
     ) -> Decision {
         admission.release_account();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -326,8 +355,11 @@ impl Routing {
             let mut blocked = None;
             let selection = pool.choose_account(
                 &target.upstream,
-                bound,
-                shared_context && request.pinned.is_none(),
+                AccountSelection {
+                    bound,
+                    shared_context: shared_context && request.pinned.is_none(),
+                    order,
+                },
                 now,
                 tried,
                 |account| {
@@ -409,9 +441,17 @@ impl Routing {
             admission,
         );
         if let Some(key) = &request.session {
-            state
-                .sessions
-                .bind(key, selected.target, &candidate.account, now);
+            if request.config.distributed_traffic.is_some() {
+                candidate.pending_session = Some(PendingSessionBinding {
+                    key: key.clone(),
+                    target: selected.target,
+                    previous: binding.as_ref().map(|b| (b.target, b.account.clone())),
+                });
+            } else {
+                state
+                    .sessions
+                    .bind(key, selected.target, &candidate.account, now);
+            }
         }
         Decision {
             candidate: Ok(candidate),
@@ -419,17 +459,42 @@ impl Routing {
         }
     }
 
-    pub fn backoff(&self, candidate: &Candidate, scope: Scope, duration: Option<Duration>) {
+    pub fn confirm_session(&self, candidate: &Candidate) -> Result<(), NoRoute> {
+        let Some(pending) = &candidate.pending_session else {
+            return Ok(());
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let current = state
+            .sessions
+            .lookup(&pending.key, now)
+            .map_err(|_| NoRoute::SessionCapacity)?;
+        let current = current.as_ref().map(|b| (b.target, b.account.as_str()));
+        let previous = pending
+            .previous
+            .as_ref()
+            .map(|(target, account)| (*target, account.as_str()));
+        let selected = Some((pending.target, candidate.account.as_str()));
+        if current != previous && current != selected {
+            return Err(NoRoute::ContextConflict);
+        }
+        state
+            .sessions
+            .bind(&pending.key, pending.target, &candidate.account, now);
+        Ok(())
+    }
+
+    pub fn backoff(&self, candidate: &Candidate, scope: Scope, duration: Option<Duration>) -> bool {
         let now = Instant::now();
         let cooldown = duration
             .and_then(|d| now.checked_add(d))
             .map_or(Cooldown::Indefinite, Cooldown::Until);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(upstream) = state.upstreams.get_mut(&candidate.upstream) else {
-            return;
+            return false;
         };
         let Some(account) = upstream.accounts.iter_mut().find(|a| a.matches(candidate)) else {
-            return;
+            return false;
         };
         account.probe_version = account.probe_version.wrapping_add(1);
         if matches!(scope, Scope::Account) && duration.is_none() {
@@ -438,13 +503,14 @@ impl Routing {
                     outcome="rejected", source="request");
             }
             account.rejected = true;
-            return;
+            return true;
         }
         let slot = match scope {
             Scope::Upstream => &mut upstream.cooldown,
             Scope::Account => &mut account.cooldown,
         };
         *slot = Some(slot.map_or(cooldown, |previous| previous.longer(cooldown)));
+        true
     }
 }
 
@@ -707,5 +773,103 @@ accounts = { c = "unused" }
                 .candidate
                 .is_err()
         );
+    }
+    #[test]
+    fn explicit_account_order_is_stable_and_respects_pins() {
+        let (routing, config) = fixture();
+        let route = plain(&config);
+        let select = |order, tried: &HashSet<(String, String)>| {
+            routing
+                .next_with_order(&route, tried, &mut Admission::default(), Some(order))
+                .candidate
+                .unwrap()
+                .account
+        };
+        assert_eq!(select(0, &HashSet::new()), "a");
+        assert_eq!(select(1, &HashSet::new()), "b");
+        assert_eq!(select(2, &HashSet::new()), "a");
+        let tried = [("first".to_string(), "b".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(select(1, &tried), "a");
+        let key = SessionKey::new("team", "chat", "ordered-session");
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .bind(&key, 0, "b", Instant::now());
+        let mut pinned = plain(&config);
+        pinned.session = Some(key);
+        let chosen = routing
+            .next_with_order(&pinned, &HashSet::new(), &mut Admission::default(), Some(0))
+            .candidate
+            .unwrap();
+        assert_eq!(chosen.account, "b");
+    }
+
+    #[test]
+    fn backoff_rejects_old_credential_candidate() {
+        let (routing, config) = fixture();
+        let old = routing
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        {
+            let mut state = routing.state.lock().unwrap();
+            let account = state
+                .upstreams
+                .get_mut(&old.upstream)
+                .unwrap()
+                .accounts
+                .iter_mut()
+                .find(|a| a.name == old.account)
+                .unwrap();
+            account.credential = Some(Arc::new(Credential::fixture_bearer()));
+        }
+        assert!(!routing.backoff(&old, Scope::Account, Some(Duration::from_secs(5))));
+        let current = routing
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert!(routing.backoff(&current, Scope::Account, Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn distributed_session_binds_after_confirmation_and_rejects_conflicts() {
+        let (routing, mut config) = fixture();
+        config.distributed_traffic = Some(crate::distributed_traffic::DistributedConfig {
+            url_env: "REDIS_URL".into(),
+            namespace: "test".into(),
+        });
+        let key = SessionKey::new("team", "chat", "concurrent");
+        let mut route = plain(&config);
+        route.session = Some(key.clone());
+        let a = routing
+            .next_with_order(&route, &HashSet::new(), &mut Admission::default(), Some(0))
+            .candidate
+            .unwrap();
+        let b = routing
+            .next_with_order(&route, &HashSet::new(), &mut Admission::default(), Some(1))
+            .candidate
+            .unwrap();
+        assert_eq!(a.account, "a");
+        assert_eq!(b.account, "b");
+        assert!(
+            routing
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .lookup(&key, Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        assert!(routing.confirm_session(&b).is_ok());
+        assert!(matches!(
+            routing.confirm_session(&a),
+            Err(NoRoute::ContextConflict)
+        ));
+        assert!(routing.confirm_session(&b).is_ok());
     }
 }

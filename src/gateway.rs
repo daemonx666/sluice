@@ -146,6 +146,17 @@ impl Gateway {
             realtime_tasks: tokio_util::task::TaskTracker::new(),
         })
     }
+    async fn backoff(&self, candidate: &Candidate, scope: Scope, duration: Option<Duration>) {
+        if self.routing.backoff(candidate, scope, duration)
+            && let Some((shared, duration)) = self.distributed_traffic.as_ref().zip(duration)
+            && shared
+                .publish_cooldown(&candidate.upstream, &candidate.account, scope, duration)
+                .await
+                .is_err()
+        {
+            tracing::warn!(event="distributed_cooldown_publish_failed", upstream=%candidate.upstream, account=%candidate.account);
+        }
+    }
 }
 
 fn tagged(mut response: Response, id: &str) -> Response {
@@ -979,13 +990,13 @@ async fn forward(
         {
             Ok(Ok(())) => {}
             Ok(Err(crate::credential::AuthFailure::Rejected)) => {
-                g.routing.backoff(&candidate, Scope::Account, None);
+                g.backoff(&candidate, Scope::Account, None).await;
                 audit.attempt("credential_rejected", 401, None);
                 continue;
             }
             Ok(Err(crate::credential::AuthFailure::Temporary)) | Err(_) => {
-                g.routing
-                    .backoff(&candidate, Scope::Account, Some(Duration::from_secs(5)));
+                g.backoff(&candidate, Scope::Account, Some(Duration::from_secs(5)))
+                    .await;
                 audit.attempt("credential_temporarily_unavailable", 503, Some(5));
                 continue;
             }
@@ -1065,8 +1076,8 @@ async fn forward(
                 );
             }
             Ok(Err(e)) if e.is_connect() => {
-                g.routing
-                    .backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(5)));
+                g.backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(5)))
+                    .await;
                 audit.attempt("connect_failed", 502, Some(5));
                 continue;
             }
@@ -1093,11 +1104,12 @@ async fn forward(
                 400 | 401 | 403 | 404 | 413 | 415 | 422 | 429
             );
             if status == StatusCode::TOO_MANY_REQUESTS {
-                g.routing.backoff(
+                g.backoff(
                     &candidate,
                     Scope::Account,
                     Some(retry_after(response.headers())),
-                );
+                )
+                .await;
             }
             if status == StatusCode::UNAUTHORIZED
                 && candidate
@@ -1105,7 +1117,7 @@ async fn forward(
                     .authentication_rejected(sent_auth.as_ref())
                     .await
             {
-                g.routing.backoff(&candidate, Scope::Account, None);
+                g.backoff(&candidate, Scope::Account, None).await;
             }
             audit.attempt("upstream_job_submission_failed", status.as_u16(), None);
             let (outward, state) = if rejected {
@@ -1133,7 +1145,7 @@ async fn forward(
                     .authentication_rejected(sent_auth.as_ref())
                     .await
                 {
-                    g.routing.backoff(&candidate, Scope::Account, None);
+                    g.backoff(&candidate, Scope::Account, None).await;
                     audit.attempt("account_unauthorized", 401, None);
                 } else {
                     audit.attempt("access_token_rejected", 401, None);
@@ -1150,7 +1162,7 @@ async fn forward(
                 } else {
                     (Scope::Upstream, "upstream_rate_limited")
                 };
-                g.routing.backoff(&candidate, scope, Some(duration));
+                g.backoff(&candidate, scope, Some(duration)).await;
                 audit.attempt(reason, 429, Some(duration.as_secs()));
             }
             status
@@ -1255,12 +1267,32 @@ async fn next_candidate(
     audit: &mut Audit,
     deadline: Instant,
 ) -> Result<Candidate, Box<Response>> {
+    if audit.shared_order.is_none()
+        && route.session.is_none()
+        && route.pinned.is_none()
+        && let Some(shared) = &g.distributed_traffic
+    {
+        match timeout_at(deadline, shared.rotation_ticket(route.alias)).await {
+            Ok(Ok(ticket)) => audit.shared_order = Some(ticket),
+            _ => {
+                return Err(Box::new(reject(
+                    audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "distributed_traffic_unavailable",
+                )));
+            }
+        }
+    }
     let mut excluded_accounts = tried.clone();
     let mut account_limit = None;
     loop {
-        let decision = g
-            .routing
-            .next(route, &excluded_accounts, &mut audit.admission);
+        let decision = if let Some(order) = audit.shared_order {
+            g.routing
+                .next_with_order(route, &excluded_accounts, &mut audit.admission, Some(order))
+        } else {
+            g.routing
+                .next(route, &excluded_accounts, &mut audit.admission)
+        };
         for (index, reason) in decision.excluded {
             let target = &g.config.models[route.alias][index];
             tracing::info!(event="route_excluded", request_id=%audit.id, caller=route.caller, alias=route.alias,
@@ -1299,13 +1331,36 @@ async fn next_candidate(
         )
         .await
         {
-            Ok(Ok(())) => return Ok(candidate),
+            Ok(Ok(())) => {
+                if let Err(error) = g.routing.confirm_session(&candidate) {
+                    let (status, code) = if error == NoRoute::SessionCapacity {
+                        (StatusCode::SERVICE_UNAVAILABLE, "session_capacity_reached")
+                    } else {
+                        (StatusCode::CONFLICT, "incompatible_session_context")
+                    };
+                    return Err(Box::new(reject(audit, status, code)));
+                }
+                return Ok(candidate);
+            }
             Ok(Err(SharedError::Limited(limit))) if limit.scope == "account" => {
                 account_limit = Some(limit);
                 excluded_accounts.insert((candidate.upstream, candidate.account));
             }
             Ok(Err(SharedError::Limited(limit))) => {
                 return Err(Box::new(traffic_rejection(audit, limit)));
+            }
+            Ok(Err(SharedError::Cooling { upstream })) => {
+                if upstream {
+                    excluded_accounts.extend(
+                        g.config.upstreams[&candidate.upstream]
+                            .accounts
+                            .keys()
+                            .map(|account| (candidate.upstream.clone(), account.clone())),
+                    );
+                }
+                tracing::info!(event="distributed_cooldown_excluded", request_id=%audit.id,
+                    upstream=%candidate.upstream, account=%candidate.account, upstream_scope=upstream);
+                excluded_accounts.insert((candidate.upstream, candidate.account));
             }
             _ => {
                 tracing::warn!(event="distributed_traffic_unavailable", request_id=%audit.id);

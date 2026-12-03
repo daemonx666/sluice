@@ -12,6 +12,12 @@ local time = redis.call('TIME')
 local now = time[1]*1000 + math.floor(time[2]/1000)
 local id, attempt, charged = ARGV[1],ARGV[2],ARGV[3] == '1'
 local ttl = 1860000
+local upstream_cooling = redis.call('PTTL',KEYS[8])
+if upstream_cooling == -1 then return {5,0,0} end
+if upstream_cooling >= 0 then return {4,1,0} end
+local account_cooling = redis.call('PTTL',KEYS[9])
+if account_cooling == -1 then return {5,0,0} end
+if account_cooling >= 0 then return {4,2,0} end
 for i=1,6,2 do
   redis.call('ZREMRANGEBYSCORE',KEYS[i],'-inf',now-60000)
   redis.call('ZREMRANGEBYSCORE',KEYS[i+1],'-inf',now)
@@ -38,6 +44,15 @@ end
 return {0,0,0}
 "#;
 const RELEASE: &str = r#"for i=1,#KEYS do redis.call('ZREM',KEYS[i],ARGV[1]) end return 1"#;
+const ROTATION: &str =
+    r#"local n=redis.call('INCR',KEYS[1]); redis.call('PEXPIRE',KEYS[1],3600000); return n-1"#;
+const COOLDOWN: &str = r#"
+local old=redis.call('PTTL',KEYS[1])
+if old == -1 then return -1 end
+local requested=tonumber(ARGV[1])
+if old < requested then redis.call('PSETEX',KEYS[1],requested,'1') end
+return 1
+"#;
 
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +89,7 @@ pub struct Ticket<'a> {
 #[derive(Debug)]
 pub enum SharedError {
     Limited(Limited),
+    Cooling { upstream: bool },
     Unavailable,
 }
 
@@ -166,6 +182,64 @@ impl DistributedTraffic {
             kind
         )
     }
+    pub async fn rotation_ticket(&self, alias: &str) -> Result<u64, SharedError> {
+        if alias.is_empty() || alias.len() > 512 || alias.chars().any(char::is_control) {
+            return Err(SharedError::Unavailable);
+        }
+        let key = self.key("model", &[alias], "rotation");
+        let mut manager = self.manager().await?;
+        match timeout(
+            OP_TIMEOUT,
+            Script::new(ROTATION)
+                .key(key)
+                .invoke_async::<u64>(&mut manager),
+        )
+        .await
+        {
+            Ok(Ok(ticket)) => Ok(ticket),
+            _ => Err(SharedError::Unavailable),
+        }
+    }
+    pub async fn publish_cooldown(
+        &self,
+        upstream: &str,
+        account: &str,
+        scope: crate::routing::Scope,
+        duration: Duration,
+    ) -> Result<(), SharedError> {
+        if [upstream, account]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 512 || s.chars().any(char::is_control))
+        {
+            return Err(SharedError::Unavailable);
+        }
+        let millis = duration
+            .as_millis()
+            .checked_add(u128::from(
+                !duration.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .ok_or(SharedError::Unavailable)?;
+        if millis == 0 || millis > 2_592_000_000 {
+            return Err(SharedError::Unavailable);
+        }
+        let key = match scope {
+            crate::routing::Scope::Upstream => self.key("upstream", &[upstream], "cooldown"),
+            crate::routing::Scope::Account => self.key("account", &[upstream, account], "cooldown"),
+        };
+        let mut manager = self.manager().await?;
+        match timeout(
+            OP_TIMEOUT,
+            Script::new(COOLDOWN)
+                .key(key)
+                .arg(millis as u64)
+                .invoke_async::<i64>(&mut manager),
+        )
+        .await
+        {
+            Ok(Ok(1)) => Ok(()),
+            _ => Err(SharedError::Unavailable),
+        }
+    }
     pub async fn acquire(
         &self,
         config: &TrafficConfig,
@@ -196,6 +270,8 @@ impl DistributedTraffic {
         let model_c = self.key("model", &[ticket.alias], "concurrency");
         let account_r = self.key("account", &[ticket.upstream, ticket.account], "rate");
         let account_c = self.key("account", &[ticket.upstream, ticket.account], "concurrency");
+        let upstream_cooldown = self.key("upstream", &[ticket.upstream], "cooldown");
+        let account_cooldown = self.key("account", &[ticket.upstream, ticket.account], "cooldown");
         let old = if held.charged {
             held.account_key.clone()
         } else {
@@ -218,7 +294,15 @@ impl DistributedTraffic {
         let script = Script::new(ACQUIRE);
         let mut invoke = script.prepare_invoke();
         for key in [
-            &caller_r, &caller_c, &model_r, &model_c, &account_r, &account_c, &old,
+            &caller_r,
+            &caller_c,
+            &model_r,
+            &model_c,
+            &account_r,
+            &account_c,
+            &old,
+            &upstream_cooldown,
+            &account_cooldown,
         ] {
             invoke.key(key);
         }
@@ -252,6 +336,13 @@ impl DistributedTraffic {
             _ => return Err(SharedError::Unavailable),
         };
         pending.keys = None;
+        if scope == 4 {
+            return match kind {
+                1 => Err(SharedError::Cooling { upstream: true }),
+                2 => Err(SharedError::Cooling { upstream: false }),
+                _ => Err(SharedError::Unavailable),
+            };
+        }
         if scope != 0 {
             let scope = match scope {
                 1 => "caller",

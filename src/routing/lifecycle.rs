@@ -38,6 +38,7 @@ impl Account {
             credential: Arc::clone(self.credential.as_ref()?),
             probe_version: self.probe_version,
             converted: false,
+            pending_session: None,
         })
     }
     pub(super) fn matches(&self, c: &Candidate) -> bool {

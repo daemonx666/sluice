@@ -20,6 +20,7 @@ REDIS = os.environ.get("SLUICE_TEST_REDIS_SERVER") or shutil.which("redis-server
 CALLER = "distributed-private-caller"
 LIMITED = "distributed-private-limited"
 ACCOUNT = "distributed-private-account"
+ACCOUNT_B = "distributed-private-account-b"
 
 
 class MockUpstream(BaseHTTPRequestHandler):
@@ -33,6 +34,17 @@ class MockUpstream(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.calls.append((self.path, self.headers.get("Authorization"), body))
             mode = self.server.mode
+            action = self.server.actions.get(self.headers.get("Authorization"))
+        if action in ("upstream429", "account429"):
+            data = b'{"error":"local rate limit"}'
+            self.send_response(429)
+            self.send_header("Retry-After", "60")
+            if action == "account429":
+                self.send_header("x-ratelimit-scope", "account")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.server.entered.set()
         if mode == "hold_sse":
             self.send_response(200)
@@ -94,6 +106,7 @@ class DistributedTraffic(unittest.TestCase):
         self.server.lock = threading.Lock()
         self.server.calls = []
         self.server.mode = "ok"
+        self.server.actions = {}
         self.server.entered = threading.Event()
         self.server.release = threading.Event()
         self.server.first_sent = threading.Event()
@@ -147,6 +160,7 @@ hold = [{{ upstream = "normal", model = "real" }}]
 base_url = "http://127.0.0.1:{upstream}/v1"
 [upstreams.normal.accounts]
 a = "DIST_ACCOUNT"
+b = "DIST_ACCOUNT_B"
 [upstreams.normal.models.real]
 protocols = ["chat_completions"]
 inputs = ["text"]
@@ -180,7 +194,7 @@ requests_per_minute = 1
         path.write_text(config)
         log = open(Path(self.temp.name) / ("gateway-" + str(port) + ".log"), "w+")
         self.logs.append(log)
-        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED,
+        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_ACCOUNT_B=ACCOUNT_B, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED,
                    TEST_REDIS_URL=f"redis://127.0.0.1:{self.redis_port}/0")
         proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
         self.procs.append(proc)
@@ -197,9 +211,11 @@ requests_per_minute = 1
                 time.sleep(0.05)
         self.fail("gateway readiness timed out")
 
-    def request(self, port, method, path, body=None, key=CALLER):
+    def request(self, port, method, path, body=None, key=CALLER, session=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         headers = {} if key is None else {"Authorization": "Bearer " + key}
+        if session is not None:
+            headers["x-sluice-session"] = session
         payload = None if body is None else json.dumps(body).encode()
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -210,9 +226,9 @@ requests_per_minute = 1
         finally:
             conn.close()
 
-    def chat(self, port, alias, key=CALLER, **extra):
+    def chat(self, port, alias, key=CALLER, session=None, **extra):
         return self.request(port, "POST", "/v1/chat/completions",
-                            {"model": alias, "messages": [{"role": "user", "content": "hello"}], **extra}, key)
+                            {"model": alias, "messages": [{"role": "user", "content": "hello"}], **extra}, key, session)
 
     def calls(self):
         with self.server.lock:
@@ -229,6 +245,53 @@ requests_per_minute = 1
                 self.assertEqual(json.loads(raw)["error"]["scope"], scope)
                 self.assertIn("retry-after", headers)
                 self.assertEqual(len(self.calls()), before)
+
+    def test_account_round_robin_is_shared_across_nodes(self):
+        for port in (self.ports[0], self.ports[1], self.ports[0], self.ports[1]):
+            self.assertEqual(self.chat(port, "caller-model")[0], 200)
+        self.assertEqual([call[1] for call in self.calls()], ["Bearer " + ACCOUNT, "Bearer " + ACCOUNT_B,
+                                                               "Bearer " + ACCOUNT, "Bearer " + ACCOUNT_B])
+
+    def test_upstream_cooldown_is_shared_but_not_between_namespaces(self):
+        self.server.actions["Bearer " + ACCOUNT] = "upstream429"
+        status, _, raw = self.chat(self.ports[0], "caller-model")
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(len(self.calls()), 1)
+        before = len(self.calls())
+        self.assertEqual(self.chat(self.ports[1], "caller-model")[0], 503)
+        self.assertEqual(len(self.calls()), before)
+        self.server.actions.clear()
+        isolated = self.start_gateway("cluster-two")
+        self.assertEqual(self.chat(isolated, "caller-model")[0], 200)
+        self.assertEqual(self.calls()[-1][1], "Bearer " + ACCOUNT)
+        before = len(self.calls())
+        self.assertEqual(self.chat(self.ports[1], "caller-model")[0], 503)
+        self.assertEqual(len(self.calls()), before)
+
+    def test_account_cooldown_is_shared_without_bypassing_caller_or_namespace(self):
+        self.server.actions["Bearer " + ACCOUNT] = "account429"
+        self.assertEqual(self.chat(self.ports[0], "caller-model")[0], 200)
+        self.assertEqual([call[1] for call in self.calls()], ["Bearer " + ACCOUNT, "Bearer " + ACCOUNT_B])
+        self.assertEqual(self.chat(self.ports[1], "caller-model", LIMITED, session="cooldown-fallback")[0], 200)
+        self.assertEqual(self.calls()[-1][1], "Bearer " + ACCOUNT_B)
+        before = len(self.calls())
+        status, _, raw = self.chat(self.ports[0], "caller-model", LIMITED)
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "caller")
+        self.assertEqual(len(self.calls()), before)
+        self.assertEqual(self.chat(self.ports[0], "model-limit")[0], 200)
+        self.assertEqual(self.calls()[-1][1], "Bearer " + ACCOUNT_B)
+        before = len(self.calls())
+        status, _, raw = self.chat(self.ports[1], "model-limit")
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "model")
+        self.assertEqual(len(self.calls()), before)
+        self.server.actions.clear()
+        isolated = self.start_gateway("cluster-two")
+        self.assertEqual(self.chat(isolated, "caller-model")[0], 200)
+        self.assertEqual(self.calls()[-1][1], "Bearer " + ACCOUNT)
+        self.assertEqual(self.chat(self.ports[1], "caller-model")[0], 200)
+        self.assertEqual(self.calls()[-1][1], "Bearer " + ACCOUNT_B)
 
     def test_simultaneous_instances_only_dispatch_one_concurrent_request(self):
         self.server.mode = "hold_json"

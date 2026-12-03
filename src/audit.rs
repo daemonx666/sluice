@@ -20,6 +20,7 @@ pub struct Audit {
     pub attempts: usize,
     pub admission: Admission,
     pub shared_admission: SharedAdmission,
+    pub shared_order: Option<u64>,
     started: Instant,
     started_at: u64,
     usage_permit: Option<UsagePermit>,
@@ -46,6 +47,7 @@ impl Audit {
             attempts: 0,
             admission: Admission::default(),
             shared_admission: SharedAdmission::default(),
+            shared_order: None,
             started: Instant::now(),
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)

@@ -145,13 +145,13 @@ pub(super) async fn connect_upstream(
         {
             Ok(Ok(())) => {}
             Ok(Err(crate::credential::AuthFailure::Rejected)) => {
-                g.routing.backoff(&candidate, Scope::Account, None);
+                g.backoff(&candidate, Scope::Account, None).await;
                 audit.attempt("credential_rejected", 401, None);
                 continue;
             }
             _ => {
-                g.routing
-                    .backoff(&candidate, Scope::Account, Some(Duration::from_secs(5)));
+                g.backoff(&candidate, Scope::Account, Some(Duration::from_secs(5)))
+                    .await;
                 audit.attempt("credential_temporarily_unavailable", 503, Some(5));
                 continue;
             }
@@ -170,14 +170,14 @@ pub(super) async fn connect_upstream(
                     .authentication_rejected(authorization.as_ref())
                     .await
                 {
-                    g.routing.backoff(&candidate, Scope::Account, None);
+                    g.backoff(&candidate, Scope::Account, None).await;
                 }
                 audit.attempt("realtime_upstream_unauthorized", 401, None);
                 continue;
             }
             Err(ConnectError::Status(StatusCode::TOO_MANY_REQUESTS)) => {
-                g.routing
-                    .backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(30)));
+                g.backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(30)))
+                    .await;
                 audit.attempt("realtime_upstream_rate_limited", 429, Some(30));
                 continue;
             }
@@ -190,8 +190,8 @@ pub(super) async fn connect_upstream(
                 )));
             }
             Err(ConnectError::Transport) => {
-                g.routing
-                    .backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(5)));
+                g.backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(5)))
+                    .await;
                 audit.attempt("realtime_connect_failed", 502, Some(5));
                 continue;
             }
