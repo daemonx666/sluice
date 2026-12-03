@@ -14,6 +14,7 @@ mod media_jobs_store;
 mod media_upload;
 mod pricing;
 mod probe;
+mod prompt_cache;
 mod protocol;
 mod realtime_transport;
 mod response_context;

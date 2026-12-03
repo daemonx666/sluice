@@ -45,6 +45,6 @@
 | --- | --- |
 | 实时会话与平台边界 | Sub2API 的通用路径 `/v1/realtime` 有 Grok 平台限制，Codex Live 和 Responses WebSocket 各有协议。媒体能力还可能取决于账号资格。协议识别、能力准入和底层传输分别验收。[网关](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/gateway.go) |
 | 组和会话连续性 | Sub2API 的复合组按实际平台归属计价和检查权限，Claude 与 Antigravity 会话上下文存在互操作限制。共用候选选择器时，平台兼容性必须先于调度。TypeSafe 的 System One 有独立请求语义。[复合组](https://github.com/Wei-Shaw/sub2api/blob/667902572/docs/COMPOSITE_GROUPS.md) · [平台说明](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md) |
-| 缓存 | Gemini 显式缓存有资源 ID 和生命周期；Grok 客户端工具缓存有单独的选择策略；缓存 Token 的计费和统计另行处理。三者可共享观测事件，各自保留契约。[Grok 缓存](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/service/openai_gateway_grok_cache.go) |
+| 缓存 | Gemini 显式缓存有资源 ID 和生命周期；Grok 客户端工具缓存有单独的选择策略；OpenAI 兼容提示词缓存键按调用方、模型、账号、出站协议和工具定义隔离；缓存 Token 共用现有统计与计价。[Grok 缓存](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/service/openai_gateway_grok_cache.go) |
 | 管理扩展与出网 | New API 插件有独立的 allowedHosts 和管理员信任边界。Sub2API 有上游出网白名单、私网选项、计费熔断，以及面向用户或管理员的 MCP OAuth 授权和审计。统一管理身份，下设扩展权限与目的地策略。[插件规范](https://github.com/QuantumNous/new-api/blob/5911c8cca/pluginkit/v1.md) · [管理 MCP](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/mcp.go) |
 | 使用方式 | New API 提供 Electron 桌面打包；Sub2API 有适合单用户或内网的 Simple Mode。桌面包装、运行模式与服务部署分别评估。[Electron](https://github.com/QuantumNous/new-api/tree/5911c8cca/electron) · [Simple Mode](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md#simple-mode) |

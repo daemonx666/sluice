@@ -80,6 +80,10 @@ ttl_secs = 86400
 
 配置 `[gemini_cache]` 后可使用 `/v1beta/cachedContents` 创建和分页列出缓存，再通过 `/v1beta/cachedContents/{id}` 查询、续期或删除。创建时以 `models/<别名>` 指定模型，在 Gemini 生成或计数请求中传入返回的 `cachedContent`。网关复用原创建账号校验权限。SQLite 保留公开标识和必要元数据，缓存正文保存在上游。访问受供应商到期时间和本地保留期控制。[完整配置](examples/gemini-cache.toml) · [Gemini 缓存 API](https://ai.google.dev/api/caching)
 
+### 工具提示缓存键
+
+支持在 Chat Completions 和 Responses 请求中提供最多 64 字符的 `prompt_cache_key`。网关把键绑定到调用方、模型别名、供应商账号、出站协议及工具定义。相同作用域复用键，协议转换转发转换后作用域的键。供应商决定是否命中，并通过其 Token 用量返回实际命中结果。[OpenAI 提示词缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching)
+
 ## 模型路由与账号恢复
 
 [双上游配置示例](examples/model-routing.toml)将一个公开别名映射到两个目标。两者健康时，普通文本请求按 3∶1 分流；工具调用、流式或图片请求只发往声明了对应能力的目标。所有别名继续共用上游账号池。
@@ -240,6 +244,7 @@ python3 -m venv /tmp/sluice-openai-sdk-venv
 python3 -B tests/video_jobs.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/realtime_ws.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/gemini_cache.py
+python3 -B tests/tool_cache.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

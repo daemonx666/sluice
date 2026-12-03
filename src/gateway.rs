@@ -10,6 +10,7 @@ use crate::{
     gemini_cache, media_jobs,
     media_jobs_store::{JobClaim, JobError, JobState, JobStore},
     media_upload::{self, Upload, UploadError},
+    prompt_cache::PromptCacheKey,
     protocol::Operation,
     response_context::{ResponseContext, ResponseLocks, valid_public_id},
     response_store::{ResponseStore, StoredResponse},
@@ -755,6 +756,16 @@ async fn forward(
         };
     let mut context = ResponseContext::new(previous, writable_store);
     context.lease = lease;
+    let prompt_cache_key = match PromptCacheKey::take(operation, &mut input) {
+        Ok(key) => key,
+        Err(()) => {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_REQUEST,
+                "invalid_prompt_cache_key",
+            );
+        }
+    };
     let resource_requirements = if operation.is_cache() {
         json!({"contents":[]})
     } else {
@@ -904,6 +915,9 @@ async fn forward(
             _ if candidate.converted => {
                 let converted = &mut bridge.as_mut().expect("conversion selected").body;
                 upstream_operation.rewrite_request(converted, &candidate.model);
+                if let Some(key) = &prompt_cache_key {
+                    key.apply(converted, upstream_operation, name, &alias, &candidate);
+                }
                 g.client.post(endpoint).json(converted)
             }
             _ => {
@@ -912,6 +926,9 @@ async fn forward(
                     reference.rewrite(&mut input, &cached.upstream_id);
                 }
                 context.apply_request(&mut input);
+                if let Some(key) = &prompt_cache_key {
+                    key.apply(&mut input, operation, name, &alias, &candidate);
+                }
                 g.client.post(endpoint).json(&input)
             }
         };
