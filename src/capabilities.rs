@@ -9,7 +9,10 @@ pub enum Protocol {
     Embeddings,
     Rerank,
     Images,
+    ImageEdits,
     AudioSpeech,
+    AudioTranscriptions,
+    AudioTranslations,
     Responses,
     Messages,
     Gemini,
@@ -22,7 +25,10 @@ impl Protocol {
             Self::Embeddings => "embeddings",
             Self::Rerank => "rerank",
             Self::Images => "images",
+            Self::ImageEdits => "image_edits",
             Self::AudioSpeech => "audio_speech",
+            Self::AudioTranscriptions => "audio_transcriptions",
+            Self::AudioTranslations => "audio_translations",
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
@@ -134,7 +140,10 @@ impl Requirements {
                             Protocol::Embeddings
                             | Protocol::Rerank
                             | Protocol::Images
-                            | Protocol::AudioSpeech => false,
+                            | Protocol::ImageEdits
+                            | Protocol::AudioSpeech
+                            | Protocol::AudioTranscriptions
+                            | Protocol::AudioTranslations => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -147,6 +156,20 @@ impl Requirements {
         match protocol {
             Protocol::Embeddings | Protocol::Rerank | Protocol::Images | Protocol::AudioSpeech => {
                 result.inputs.insert(Input::Text);
+            }
+            Protocol::ImageEdits => {
+                result.inputs.insert(Input::Image);
+                result.inputs.insert(Input::Text);
+            }
+            Protocol::AudioTranscriptions | Protocol::AudioTranslations => {
+                result.inputs.insert(Input::Audio);
+                if body
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    result.inputs.insert(Input::Text);
+                }
             }
             Protocol::Responses => {
                 if let Some(instructions) = body.get("instructions") {

@@ -4,6 +4,7 @@ use crate::{
     bridge::{Bridge, BridgeStream},
     capabilities::{Protocol, Requirements},
     config::Config,
+    media_upload::{self, Upload, UploadError},
     protocol::Operation,
     response_context::{ResponseContext, ResponseLocks, valid_public_id},
     response_store::ResponseStore,
@@ -33,8 +34,8 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTEMPTS: usize = 4;
 const TOTAL: Duration = Duration::from_secs(90);
 const FIRST: Duration = Duration::from_secs(10);
-const IMAGE_FIRST: Duration = Duration::from_secs(120);
-const IMAGE_TOTAL: Duration = Duration::from_secs(180);
+const MEDIA_FIRST: Duration = Duration::from_secs(120);
+const MEDIA_TOTAL: Duration = Duration::from_secs(180);
 const MAX_IMAGE_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Gateway {
@@ -250,6 +251,18 @@ pub async fn image_generate(State(g): State<Arc<Gateway>>, req: Request) -> Resp
     forward(&g, req, Operation::ImageGenerate, None).await
 }
 
+pub async fn image_edit(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::ImageEdit, None).await
+}
+
+pub async fn transcribe(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Transcribe, None).await
+}
+
+pub async fn translate_audio(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::TranslateAudio, None).await
+}
+
 pub async fn speech(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Speech, None).await
 }
@@ -309,11 +322,12 @@ async fn forward(
 ) -> Response {
     let mut audit = Audit::new();
     audit.protocol = operation.protocol();
-    let (first_timeout, total_timeout) = if operation == Operation::ImageGenerate {
-        (IMAGE_FIRST, IMAGE_TOTAL)
-    } else {
-        (FIRST, TOTAL)
-    };
+    let (first_timeout, total_timeout) =
+        if operation == Operation::ImageGenerate || operation.is_upload() {
+            (MEDIA_FIRST, MEDIA_TOTAL)
+        } else {
+            (FIRST, TOTAL)
+        };
     let deadline = Instant::now() + total_timeout;
     let key_header = match operation.protocol() {
         Protocol::Messages => Some("x-api-key"),
@@ -349,8 +363,27 @@ async fn forward(
             "unsupported_resource_query",
         );
     }
+    let mut upload = None;
     let mut input = if resource {
         json!({})
+    } else if operation.is_upload() {
+        match timeout_at(deadline, Upload::parse(req, operation)).await {
+            Ok(Ok((metadata, parsed))) => {
+                upload = Some(parsed);
+                metadata
+            }
+            Ok(Err(UploadError::Invalid)) => {
+                return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_media_upload");
+            }
+            Ok(Err(UploadError::TooLarge)) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "media_upload_too_large",
+                );
+            }
+            Err(_) => return reject(&mut audit, StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+        }
     } else {
         let body = match timeout_at(deadline, to_bytes(req.into_body(), MAX_REQUEST_BYTES)).await {
             Ok(Ok(bytes)) => bytes,
@@ -444,6 +477,11 @@ async fn forward(
     let Some(streaming) = operation.streaming(&input) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_stream_flag");
     };
+    let transcript_type = if operation.is_audio_upload() {
+        media_upload::transcript_content_type(&input)
+    } else {
+        None
+    };
     if !operation.valid_request(&input) {
         return reject(
             &mut audit,
@@ -513,6 +551,7 @@ async fn forward(
                 audit.reserve_usage(permit);
                 if operation.is_billable()
                     && !matches!(operation, Operation::ImageGenerate | Operation::Speech)
+                    && !operation.is_upload()
                 {
                     audit.enable_pricing(g.pricing.clone());
                 }
@@ -626,6 +665,24 @@ async fn forward(
         let outbound = match upstream_operation {
             Operation::ResponsesGet => g.client.get(endpoint),
             Operation::ResponsesDelete => g.client.delete(endpoint),
+            _ if upload.is_some() => {
+                let upload = upload.as_ref().expect("parsed media upload");
+                let (content_type, bytes) =
+                    match timeout_at(first_deadline, upload.encode(&candidate.model)).await {
+                        Ok(Ok(payload)) => payload,
+                        _ => {
+                            return reject(
+                                &mut audit,
+                                StatusCode::BAD_GATEWAY,
+                                "invalid_upstream_media_upload",
+                            );
+                        }
+                    };
+                g.client
+                    .post(endpoint)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(bytes)
+            }
             _ if candidate.converted => {
                 let converted = &mut bridge.as_mut().expect("conversion selected").body;
                 upstream_operation.rewrite_request(converted, &candidate.model);
@@ -643,6 +700,8 @@ async fn forward(
                 "text/event-stream"
             } else if operation == Operation::Speech {
                 "audio/*, application/octet-stream"
+            } else if transcript_type.is_some() {
+                "text/plain, text/vtt, application/x-subrip"
             } else {
                 "application/json"
             },
@@ -763,6 +822,7 @@ async fn forward(
                         deadline,
                         first_deadline,
                         upstream_operation,
+                        transcript_type,
                         include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
                     },
                     g.response_store.as_ref(),
@@ -833,6 +893,7 @@ struct ReplyTiming {
     deadline: Instant,
     first_deadline: Instant,
     upstream_operation: Operation,
+    transcript_type: Option<&'static str>,
     include_usage: bool,
 }
 
@@ -850,6 +911,7 @@ async fn complete(
         deadline,
         first_deadline,
         upstream_operation,
+        transcript_type,
         include_usage,
     } = timing;
     if streaming {
@@ -949,11 +1011,18 @@ async fn complete(
             ),
         };
     }
-    let max_bytes = if operation == Operation::ImageGenerate {
+    let max_bytes = if matches!(operation, Operation::ImageGenerate | Operation::ImageEdit) {
         MAX_IMAGE_REPLY_BYTES
     } else {
         MAX_RESPONSE_BYTES
     };
+    if transcript_type.is_some() && !media_upload::is_text_transcript(response.headers()) {
+        return reject(
+            &mut audit,
+            StatusCode::BAD_GATEWAY,
+            "invalid_transcript_content_type",
+        );
+    }
     let mut data = Vec::new();
     loop {
         let until = if data.is_empty() {
@@ -972,6 +1041,28 @@ async fn complete(
             Err(_) => return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "upstream_timeout"),
             _ => return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_body"),
         }
+    }
+    if let Some(content_type) = transcript_type {
+        let Ok(text) = String::from_utf8(data) else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_transcript_text",
+            );
+        };
+        audit.finish(200, "success");
+        return tagged(
+            (
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                text,
+            )
+                .into_response(),
+            &audit.id,
+        );
     }
     let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
         return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_json");

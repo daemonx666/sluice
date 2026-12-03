@@ -7,7 +7,10 @@ pub enum Operation {
     Embeddings,
     Rerank,
     ImageGenerate,
+    ImageEdit,
     Speech,
+    Transcribe,
+    TranslateAudio,
     Responses,
     ResponsesCount,
     ResponsesGet,
@@ -27,12 +30,26 @@ impl Operation {
                 | Self::Embeddings
                 | Self::Rerank
                 | Self::ImageGenerate
+                | Self::ImageEdit
                 | Self::Speech
+                | Self::Transcribe
+                | Self::TranslateAudio
                 | Self::Responses
                 | Self::Messages
                 | Self::GeminiGenerate
                 | Self::GeminiStream
         )
+    }
+
+    pub fn is_upload(self) -> bool {
+        matches!(
+            self,
+            Self::ImageEdit | Self::Transcribe | Self::TranslateAudio
+        )
+    }
+
+    pub fn is_audio_upload(self) -> bool {
+        matches!(self, Self::Transcribe | Self::TranslateAudio)
     }
 
     pub fn protocol(self) -> Protocol {
@@ -41,7 +58,10 @@ impl Operation {
             Self::Embeddings => Protocol::Embeddings,
             Self::Rerank => Protocol::Rerank,
             Self::ImageGenerate => Protocol::Images,
+            Self::ImageEdit => Protocol::ImageEdits,
             Self::Speech => Protocol::AudioSpeech,
+            Self::Transcribe => Protocol::AudioTranscriptions,
+            Self::TranslateAudio => Protocol::AudioTranslations,
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 Protocol::Responses
             }
@@ -68,8 +88,17 @@ impl Operation {
                 Self::ImageGenerate => {
                     segments.extend(["images", "generations"]);
                 }
+                Self::ImageEdit => {
+                    segments.extend(["images", "edits"]);
+                }
                 Self::Speech => {
                     segments.extend(["audio", "speech"]);
+                }
+                Self::Transcribe => {
+                    segments.extend(["audio", "transcriptions"]);
+                }
+                Self::TranslateAudio => {
+                    segments.extend(["audio", "translations"]);
                 }
                 Self::Responses => {
                     segments.push("responses");
@@ -129,12 +158,16 @@ impl Operation {
 
     pub fn streaming(self, input: &Value) -> Option<bool> {
         match self {
-            Self::Embeddings | Self::Rerank | Self::ImageGenerate | Self::Speech => {
-                match input.get("stream") {
-                    None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
-                    _ => None,
-                }
-            }
+            Self::Embeddings
+            | Self::Rerank
+            | Self::ImageGenerate
+            | Self::ImageEdit
+            | Self::Speech
+            | Self::Transcribe
+            | Self::TranslateAudio => match input.get("stream") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
+                _ => None,
+            },
             Self::GeminiStream => Some(true),
             Self::GeminiGenerate
             | Self::GeminiCount
@@ -167,12 +200,15 @@ impl Operation {
                 }
                 _ => false,
             },
-            Self::ImageGenerate => {
+            Self::ImageGenerate | Self::ImageEdit => {
                 body.get("prompt").is_some_and(text)
                     && body
                         .get("partial_images")
                         .is_none_or(|v| v.is_null() || v.as_u64() == Some(0))
             }
+            Self::Transcribe | Self::TranslateAudio => body
+                .get("prompt")
+                .is_none_or(|v| v.is_null() || v.is_string()),
             Self::Speech => {
                 body.get("input").is_some_and(text)
                     && body.get("voice").is_some_and(text)
@@ -217,7 +253,7 @@ impl Operation {
         }
         match self {
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
-            Self::ImageGenerate => {
+            Self::ImageGenerate | Self::ImageEdit => {
                 object.get("created").and_then(Value::as_u64).is_some()
                     && object
                         .get("data")
@@ -235,6 +271,9 @@ impl Operation {
                         })
             }
             Self::Speech => false,
+            Self::Transcribe | Self::TranslateAudio => {
+                object.get("text").is_some_and(Value::is_string)
+            }
             Self::Embeddings => {
                 object.get("object").and_then(Value::as_str) == Some("list")
                     && object
@@ -313,7 +352,12 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
-            Self::Chat | Self::Embeddings | Self::ImageGenerate => value.get("usage"),
+            Self::Chat
+            | Self::Embeddings
+            | Self::ImageGenerate
+            | Self::ImageEdit
+            | Self::Transcribe
+            | Self::TranslateAudio => value.get("usage"),
             Self::Speech => None,
             Self::Rerank => value.pointer("/meta/billed_units"),
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
@@ -331,7 +375,7 @@ impl Operation {
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
             Self::Speech => return None,
-            Self::ImageGenerate => (
+            Self::ImageGenerate | Self::ImageEdit | Self::Transcribe | Self::TranslateAudio => (
                 number("input_tokens"),
                 number("output_tokens"),
                 number("total_tokens"),
@@ -393,9 +437,13 @@ impl Operation {
                 .and_then(Value::as_u64),
             Protocol::Messages => number("cache_read_input_tokens"),
             Protocol::Gemini => number("cachedContentTokenCount"),
-            Protocol::Embeddings | Protocol::Rerank | Protocol::Images | Protocol::AudioSpeech => {
-                None
-            }
+            Protocol::Embeddings
+            | Protocol::Rerank
+            | Protocol::Images
+            | Protocol::ImageEdits
+            | Protocol::AudioSpeech
+            | Protocol::AudioTranscriptions
+            | Protocol::AudioTranslations => None,
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -479,9 +527,14 @@ impl Operation {
                         })
                     })
             }
-            Self::Chat | Self::Embeddings | Self::Rerank | Self::ImageGenerate | Self::Speech => {
-                false
-            }
+            Self::Chat
+            | Self::Embeddings
+            | Self::Rerank
+            | Self::ImageGenerate
+            | Self::ImageEdit
+            | Self::Speech
+            | Self::Transcribe
+            | Self::TranslateAudio => false,
         }
     }
 }
@@ -622,6 +675,43 @@ mod tests {
         assert_eq!(
             Operation::Speech.usage(&json!({"usage":{"input_tokens":1}})),
             None
+        );
+    }
+    #[test]
+    fn upload_media_paths_validation_and_usage() {
+        assert!(Operation::ImageEdit.is_upload());
+        assert!(Operation::Transcribe.is_audio_upload());
+        assert!(!Operation::ImageEdit.is_audio_upload());
+        assert_eq!(
+            Operation::ImageEdit
+                .path("https://example.test/v1/", "ignored")
+                .unwrap()
+                .path(),
+            "/v1/images/edits"
+        );
+        assert_eq!(
+            Operation::TranslateAudio
+                .path("https://example.test/v1/", "ignored")
+                .unwrap()
+                .path(),
+            "/v1/audio/translations"
+        );
+        assert!(Operation::ImageEdit.valid_request(&json!({"prompt":"edit"})));
+        assert!(!Operation::ImageEdit.valid_request(&json!({"prompt":"edit","partial_images":1})));
+        assert_eq!(
+            Operation::Transcribe.streaming(&json!({"stream":true})),
+            None
+        );
+        assert!(Operation::Transcribe.valid_reply(&json!({"text":"hello"})));
+        assert!(!Operation::TranslateAudio.valid_reply(&json!({"text":123})));
+        assert_eq!(
+            Operation::Transcribe.usage(&json!({"usage":{"type":"duration","seconds":12}})),
+            None
+        );
+        assert_eq!(
+            Operation::Transcribe
+                .usage(&json!({"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}})),
+            Some(json!({"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}))
         );
     }
 }

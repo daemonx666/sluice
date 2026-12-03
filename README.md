@@ -58,9 +58,13 @@ ttl_secs = 86400
 
 ### 同步图片与语音
 
-`POST /v1/images/generations` 使用 `images` 能力，返回上游 JSON 内的 base64 或图片地址。网关允许等待首字节最多 120 秒，整次请求限 180 秒，响应上限 32 MiB。`POST /v1/audio/speech` 使用 `audio_speech` 能力，允许内置语音名称；音频按字节转发，上限 16 MiB，下载结束和取消均释放在途名额。SSE、自定义语音资源和文件上传分别接入。[完整配置](examples/media-routing.toml)
+`POST /v1/images/generations` 使用 `images` 能力，返回上游 JSON 内的 base64 或图片地址。网关允许等待首字节最多 120 秒，整次请求限 180 秒，响应上限 32 MiB。`POST /v1/audio/speech` 使用 `audio_speech` 能力，允许内置语音名称；音频按字节转发，上限 16 MiB，下载结束和取消均释放在途名额。该入口支持音频字节流；SSE 和自定义语音资源分别接入。[完整配置](examples/media-routing.toml)
 
 图片 Token 用量按上游提供的字段记录。图片和语音继续执行预算预留，媒体费用需按对应供应商计价后对账。
+
+### 图片编辑与音频文件
+
+图片编辑 `POST /v1/images/edits` 使用 `image_edits`，允许图片与文本输入，接受 `image`、`image[]` 和可选 `mask` 文件字段。音频转写和翻译分别使用 `POST /v1/audio/transcriptions`（`audio_transcriptions`）及 `POST /v1/audio/translations`（`audio_translations`），允许音频及可选文本提示。发送 multipart 文件并显式指定模型别名。单文件上限 25 MiB，整个请求上限 32 MiB，最多 96 个字段。音频支持同步 JSON、纯文本及字幕，计量时长保持上游单位。合成、转写及翻译共用原有账号、权限、预算与用量。
 
 ## 模型路由与账号恢复
 
@@ -218,6 +222,7 @@ python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python tests/openai_client.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/vector_api.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/media_api.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/media_upload.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

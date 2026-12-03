@@ -8,6 +8,7 @@ mod capabilities;
 mod config;
 mod credential;
 mod gateway;
+mod media_upload;
 mod pricing;
 mod probe;
 mod protocol;
@@ -73,6 +74,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/rerank", post(gateway::rerank))
         .route("/v2/rerank", post(gateway::rerank))
         .route("/v1/images/generations", post(gateway::image_generate))
+        .route("/v1/images/edits", post(gateway::image_edit))
+        .route("/v1/audio/transcriptions", post(gateway::transcribe))
+        .route("/v1/audio/translations", post(gateway::translate_audio))
         .route("/v1/audio/speech", post(gateway::speech))
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))

@@ -7,10 +7,19 @@ base_url = "https://api.openai.com/v1"
 primary = "SLUICE_OPENAI_KEY"
 
 [upstreams.media.models."gpt-image-2.6-flare"]
-protocols = ["images"]
+protocols = ["images", "image_edits"]
+inputs = ["text", "image"]
 
 [upstreams.media.models.gpt-4o-mini-tts]
 protocols = ["audio_speech"]
+
+[upstreams.media.models.gpt-transcribe]
+protocols = ["audio_transcriptions"]
+inputs = ["text", "audio"]
+
+[[models.team-transcript]]
+upstream = "media"
+model = "gpt-transcribe"
 
 [[models.team-images]]
 upstream = "media"
@@ -22,4 +31,4 @@ model = "gpt-4o-mini-tts"
 
 [callers.app]
 key_env = "SLUICE_APP_KEY"
-models = ["team-images", "team-speech"]
+models = ["team-images", "team-speech", "team-transcript"]
