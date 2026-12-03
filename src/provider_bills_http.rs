@@ -22,6 +22,7 @@ const MAX_QUERY: usize = 4096;
 pub(crate) fn routes(router: Router<Arc<Gateway>>) -> Router<Arc<Gateway>> {
     router
         .route("/admin/v1/provider-bills", get(list).post(import))
+        .route("/admin/v1/provider-bills/feeds", get(feeds))
         .route("/admin/v1/provider-bills/{id}", get(detail))
 }
 
@@ -181,6 +182,29 @@ async fn list(
         }
         Err(_) => {
             audit(&actor, ACTION, "timeout", &id);
+            error(
+                &id,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_bill_unavailable",
+            )
+        }
+    }
+}
+
+async fn feeds(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    const ACTION: &str = "provider_bill_feeds";
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, &headers, false, &id, ACTION) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match g.bill_feeds.snapshot() {
+        Ok(feeds) => {
+            audit(&actor, ACTION, "success", &id);
+            response(&id, StatusCode::OK, json!({"data": feeds}))
+        }
+        Err(()) => {
+            audit(&actor, ACTION, "unavailable", &id);
             error(
                 &id,
                 StatusCode::SERVICE_UNAVAILABLE,

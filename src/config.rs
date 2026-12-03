@@ -17,6 +17,8 @@ pub struct Config {
     pub management: Option<crate::admin_http::ManagementConfig>,
     pub oidc: Option<crate::oidc::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
+    #[serde(default)]
+    pub provider_bill_feeds: BTreeMap<String, crate::provider_bill_feeds::FeedSpec>,
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
@@ -87,6 +89,7 @@ impl Config {
             && self.management == other.management
             && self.oidc == other.oidc
             && self.usage == other.usage
+            && self.provider_bill_feeds == other.provider_bill_feeds
             && self.response_store == other.response_store
             && self.media_jobs == other.media_jobs
             && self.gemini_cache == other.gemini_cache
@@ -178,6 +181,20 @@ impl Config {
                 return Err(
                     "team identity management requires a single instance and usage storage".into(),
                 );
+            }
+        }
+        if !self.provider_bill_feeds.is_empty() {
+            let egress = self
+                .egress
+                .as_ref()
+                .ok_or("provider bill feeds require configured egress")?;
+            if self.usage.is_none() || self.provider_bill_feeds.len() > 32 {
+                return Err(
+                    "provider bill feeds require usage storage and at most 32 sources".into(),
+                );
+            }
+            for (id, feed) in &self.provider_bill_feeds {
+                feed.validate(id, &has_secret, egress)?;
             }
         }
         if let Some(oidc) = &self.oidc {

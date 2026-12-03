@@ -1,0 +1,302 @@
+use crate::{egress, gateway::Gateway, usage_store::ProviderBillInput};
+use reqwest::{
+    Url,
+    header::{AUTHORIZATION, HeaderValue},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, MissedTickBehavior, timeout_at},
+};
+
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_BILLS: usize = 32;
+const TIMEOUT: Duration = Duration::from_secs(30);
+fn default_interval() -> u64 {
+    300
+}
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && s != "."
+        && s != ".."
+}
+fn valid_upstream(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control)
+}
+fn env_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FeedSpec {
+    pub url: String,
+    pub upstream: String,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default = "default_interval")]
+    pub interval_seconds: u64,
+}
+impl FeedSpec {
+    pub fn validate(
+        &self,
+        id: &str,
+        has_secret: &impl Fn(&str) -> bool,
+        egress: &egress::Config,
+    ) -> Result<(), String> {
+        if !valid_name(id)
+            || !valid_upstream(&self.upstream)
+            || !(1..=86400).contains(&self.interval_seconds)
+        {
+            return Err("invalid provider bill feed".into());
+        }
+        if self
+            .token_env
+            .as_ref()
+            .is_some_and(|s| !env_name(s) || !has_secret(s))
+        {
+            return Err("invalid provider bill feed credential".into());
+        }
+        let url = Url::parse(&self.url).map_err(|_| "invalid provider bill feed URL".to_owned())?;
+        egress
+            .check_url(&url)
+            .map_err(|_| "provider bill feed URL denied".to_owned())
+    }
+}
+#[derive(Clone, Serialize)]
+pub struct FeedStatus {
+    pub id: String,
+    pub upstream: String,
+    pub last_attempt: Option<u64>,
+    pub last_success: Option<u64>,
+    pub last_error: Option<String>,
+    pub created: u64,
+    pub replayed: u64,
+}
+struct Feed {
+    id: String,
+    upstream: String,
+    url: Url,
+    authorization: Option<HeaderValue>,
+    interval: Duration,
+}
+pub struct ProviderBillFeeds {
+    feeds: Vec<Feed>,
+    status: Mutex<BTreeMap<String, FeedStatus>>,
+}
+impl ProviderBillFeeds {
+    pub fn load(specs: &BTreeMap<String, FeedSpec>) -> Result<Self, String> {
+        let mut feeds = Vec::new();
+        let mut status = BTreeMap::new();
+        for (id, spec) in specs {
+            if !valid_name(id)
+                || !valid_upstream(&spec.upstream)
+                || !(1..=86400).contains(&spec.interval_seconds)
+            {
+                return Err("invalid provider bill feed".into());
+            }
+            let url =
+                Url::parse(&spec.url).map_err(|_| "invalid provider bill feed URL".to_owned())?;
+            let authorization = spec
+                .token_env
+                .as_ref()
+                .map(|name| {
+                    if !env_name(name) {
+                        return Err("invalid provider bill feed credential".to_owned());
+                    }
+                    let value = std::env::var(name)
+                        .map_err(|_| "provider bill feed credential unavailable".to_owned())?;
+                    if value.is_empty() || value.trim() != value || value.len() > 8192 {
+                        return Err("invalid provider bill feed credential".to_owned());
+                    }
+                    let mut header = HeaderValue::from_str(&format!("Bearer {value}"))
+                        .map_err(|_| "invalid provider bill feed credential".to_owned())?;
+                    header.set_sensitive(true);
+                    Ok(header)
+                })
+                .transpose()?;
+            feeds.push(Feed {
+                id: id.clone(),
+                upstream: spec.upstream.clone(),
+                url,
+                authorization,
+                interval: Duration::from_secs(spec.interval_seconds),
+            });
+            status.insert(
+                id.clone(),
+                FeedStatus {
+                    id: id.clone(),
+                    upstream: spec.upstream.clone(),
+                    last_attempt: None,
+                    last_success: None,
+                    last_error: None,
+                    created: 0,
+                    replayed: 0,
+                },
+            );
+        }
+        Ok(Self {
+            feeds,
+            status: Mutex::new(status),
+        })
+    }
+    pub fn snapshot(&self) -> Result<Vec<FeedStatus>, ()> {
+        Ok(self
+            .status
+            .lock()
+            .map_err(|_| ())?
+            .values()
+            .cloned()
+            .collect())
+    }
+    fn update(&self, id: &str, apply: impl FnOnce(&mut FeedStatus)) {
+        if let Ok(mut status) = self.status.lock()
+            && let Some(entry) = status.get_mut(id)
+        {
+            apply(entry);
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedPayload {
+    bills: Vec<ProviderBillInput>,
+}
+fn now() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|v| v.as_secs())
+}
+async fn fetch(g: &Gateway, feeds: &ProviderBillFeeds, feed: &Feed) -> Result<(), &'static str> {
+    let store = g.usage.as_ref().ok_or("store_unavailable")?;
+    if !g.permits_upstream(&feed.url) {
+        return Err("egress_denied");
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let mut request = g.client.get(feed.url.clone());
+    if let Some(value) = &feed.authorization {
+        request = request.header(AUTHORIZATION, value.clone());
+    }
+    let mut response = timeout_at(deadline, request.send())
+        .await
+        .map_err(|_| "timeout")?
+        .map_err(|_| "request_failed")?;
+    if !response.status().is_success() || response.url() != &feed.url {
+        return Err("request_failed");
+    }
+    if response
+        .content_length()
+        .is_some_and(|v| v > MAX_BODY as u64)
+    {
+        return Err("body_too_large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = timeout_at(deadline, response.chunk())
+        .await
+        .map_err(|_| "timeout")?
+        .map_err(|_| "request_failed")?
+    {
+        if chunk.len() > MAX_BODY.saturating_sub(bytes.len()) {
+            return Err("body_too_large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let payload: FeedPayload = serde_json::from_slice(&bytes).map_err(|_| "invalid_payload")?;
+    if payload.bills.len() > MAX_BILLS
+        || payload
+            .bills
+            .iter()
+            .any(|bill| bill.upstream != feed.upstream)
+    {
+        return Err("invalid_payload");
+    }
+    for bill in payload.bills {
+        let imported = timeout_at(deadline, store.import_provider_bill(bill))
+            .await
+            .map_err(|_| "timeout")?
+            .map_err(|_| "import_failed")?;
+        feeds.update(&feed.id, |status| {
+            if imported.created {
+                status.created = status.created.saturating_add(1)
+            } else {
+                status.replayed = status.replayed.saturating_add(1)
+            }
+        });
+    }
+    Ok(())
+}
+pub async fn run(g: Arc<Gateway>) {
+    let mut tasks = JoinSet::new();
+    for index in 0..g.bill_feeds.feeds.len() {
+        let g = Arc::clone(&g);
+        tasks.spawn(async move {
+            let feeds = &g.bill_feeds;
+            let feed = &feeds.feeds[index];
+            let mut interval = tokio::time::interval(feed.interval);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                feeds.update(&feed.id, |status| status.last_attempt = now());
+                let error = fetch(&g, feeds, feed).await.err();
+                let mut changed = false;
+                feeds.update(&feed.id, |status| {
+                    changed = status.last_error.as_deref() != error;
+                    status.last_error = error.map(str::to_owned);
+                    if error.is_none() {
+                        status.last_success = now();
+                    }
+                });
+                if changed {
+                    if let Some(error) = error {
+                        tracing::warn!(event="provider_bill_feed_failed", source=%feed.id,
+                            upstream=%feed.upstream, error);
+                    } else {
+                        tracing::info!(event="provider_bill_feed_recovered", source=%feed.id,
+                            upstream=%feed.upstream);
+                    }
+                }
+            }
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_uses_existing_egress_and_interval_rules() {
+        let policy = egress::Config {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allow_private: true,
+            allow_http: true,
+            ..egress::Config::default()
+        };
+        let mut feed = FeedSpec {
+            url: "http://127.0.0.1/feed".into(),
+            upstream: "provider".into(),
+            token_env: Some("FEED_TOKEN".into()),
+            interval_seconds: 300,
+        };
+        assert!(feed.validate("local", &|_| true, &policy).is_ok());
+        assert!(feed.validate("local", &|_| false, &policy).is_err());
+        feed.url = "https://outside.example/feed".into();
+        assert!(feed.validate("local", &|_| true, &policy).is_err());
+        feed.url = "http://127.0.0.1/feed".into();
+        feed.interval_seconds = 0;
+        assert!(feed.validate("local", &|_| true, &policy).is_err());
+    }
+}

@@ -1,5 +1,9 @@
 """Local provider bill reconciliation acceptance using synthetic usage records."""
 import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 import uuid
 
@@ -8,10 +12,52 @@ import admin_api as fixture
 VIEWER, OPERATOR = fixture.VIEWER, fixture.OPERATOR
 CALLER = fixture.CALLER_A
 BASE = "/admin/v1/provider-bills"
+FEED_TOKEN = "local-provider-feed-private-token"
+
+
+class BillFeed(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.calls.append((self.path, self.headers.get("Authorization")))
+            mode = self.server.mode
+        bill1 = {"upstream": "provider", "reference": "feed-one", "currency": "USD",
+                 "lines": [{"id": "one", "actual_micros": 10}]}
+        bill2 = {"upstream": "provider", "reference": "feed-two", "currency": "USD",
+                 "lines": [{"id": "two", "actual_micros": -2}]}
+        if mode == "wrong":
+            payload = {"bills": [bill1, {**bill2, "upstream": "backup"}]}
+        elif mode == "partial":
+            payload = {"bills": [bill1, {**bill2, "reference": ""}]}
+        else:
+            payload = {"bills": [bill1, bill2]}
+        body = b"{invalid-json" if mode == "invalid" else json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class ProviderBills(unittest.TestCase):
-    setUp = fixture.AdminAPI.setUp
+    def setUp(self):
+        if self._testMethodName.startswith("test_feed_"):
+            self.feed = ThreadingHTTPServer(("127.0.0.1", 0), BillFeed)
+            self.feed.daemon_threads = True
+            self.feed.lock = threading.Lock()
+            self.feed.calls = []
+            self.feed.mode = "wrong" if self._testMethodName.endswith("recovery") else "valid"
+            threading.Thread(target=self.feed.serve_forever, daemon=True).start()
+            self.addCleanup(self.stop_feed)
+        fixture.AdminAPI.setUp(self)
+
+    def stop_feed(self):
+        self.feed.shutdown()
+        self.feed.server_close()
     stop_server = fixture.AdminAPI.stop_server
     stop_process = fixture.AdminAPI.stop_process
     request = fixture.AdminAPI.request
@@ -33,9 +79,29 @@ inputs = ["text"]
 tools = true
 streaming = true
 '''
+            if hasattr(self, "feed"):
+                config += f'''
+[egress]
+allowed_hosts = ["127.0.0.1"]
+allow_http = true
+allow_private = true
+[provider_bill_feeds.local]
+url = "http://127.0.0.1:{self.feed.server_address[1]}/feed"
+upstream = "provider"
+token_env = "TEST_PROVIDER_FEED_TOKEN"
+interval_seconds = 1
+'''
             self.path.write_text(config)
             self.bill_configured = True
-        fixture.AdminAPI.start_process(self)
+        previous = os.environ.get("TEST_PROVIDER_FEED_TOKEN")
+        os.environ["TEST_PROVIDER_FEED_TOKEN"] = FEED_TOKEN
+        try:
+            fixture.AdminAPI.start_process(self)
+        finally:
+            if previous is None:
+                os.environ.pop("TEST_PROVIDER_FEED_TOKEN", None)
+            else:
+                os.environ["TEST_PROVIDER_FEED_TOKEN"] = previous
 
     def usage_record(self, cached=True):
         self.server.usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
@@ -55,6 +121,64 @@ streaming = true
         status, _, raw = self.request("GET", BASE + "/" + bill_id, key=key)
         self.assertEqual(status, 200, raw)
         return json.loads(raw)
+
+    def feed_status(self):
+        status, _, raw = self.request("GET", BASE + "/feeds", key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(FEED_TOKEN, raw.decode())
+        self.assertNotIn(f"127.0.0.1:{self.feed.server_address[1]}", raw.decode())
+        rows = json.loads(raw)["data"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["id"], rows[0]["upstream"]), ("local", "provider"))
+        return rows[0]
+
+    def wait_feed(self, predicate):
+        deadline = time.monotonic() + 10
+        while True:
+            row = self.feed_status()
+            if predicate(row):
+                return row
+            if time.monotonic() >= deadline:
+                self.fail("feed state did not converge: " + json.dumps(row))
+            time.sleep(0.05)
+
+    def feed_bills(self):
+        status, _, raw = self.request("GET", BASE, key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        return json.loads(raw)["data"]
+
+    def test_feed_auto_import_replay_and_viewer_redaction(self):
+        self.assertEqual(self.request("GET", BASE + "/feeds", key=None)[0], 401)
+        self.assertEqual(self.request("GET", BASE + "/feeds", key=CALLER)[0], 401)
+        status = self.wait_feed(lambda row: row["created"] == 2 and row["replayed"] >= 2 and row["last_error"] is None)
+        self.assertIsNotNone(status["last_attempt"])
+        self.assertIsNotNone(status["last_success"])
+        bills = self.feed_bills()
+        self.assertEqual({bill["reference"] for bill in bills}, {"feed-one", "feed-two"})
+        self.assertEqual(len(bills), 2)
+        with self.feed.lock:
+            calls = list(self.feed.calls)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(all(call == ("/feed", "Bearer " + FEED_TOKEN) for call in calls))
+
+    def test_feed_wrong_upstream_partial_import_and_recovery(self):
+        failed = self.wait_feed(lambda row: row["last_error"] == "invalid_payload")
+        self.assertEqual(failed["created"], 0)
+        self.assertEqual(self.feed_bills(), [])
+        with self.feed.lock:
+            self.feed.mode = "partial"
+        partial = self.wait_feed(lambda row: row["last_error"] == "import_failed" and row["created"] == 1)
+        self.assertIsNone(partial["last_success"])
+        self.assertEqual([bill["reference"] for bill in self.feed_bills()], ["feed-one"])
+        with self.feed.lock:
+            self.feed.mode = "invalid"
+        self.wait_feed(lambda row: row["last_error"] == "invalid_payload" and row["created"] == 1)
+        with self.feed.lock:
+            self.feed.mode = "valid"
+        recovered = self.wait_feed(lambda row: row["last_error"] is None and row["last_success"] is not None and
+                                   row["created"] == 2 and row["replayed"] >= 1)
+        self.assertIsNotNone(recovered["last_attempt"])
+        self.assertEqual({bill["reference"] for bill in self.feed_bills()}, {"feed-one", "feed-two"})
 
     def test_import_reconciliation_idempotency_and_no_double_count(self):
         equal, changed, unknown = self.usage_record(), self.usage_record(), self.usage_record(cached=False)

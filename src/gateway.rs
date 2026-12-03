@@ -50,6 +50,7 @@ pub struct Gateway {
     pub(crate) config: Config,
     pub(crate) auth: Auth,
     pub(crate) usage: Option<crate::usage_store::Store>,
+    pub(crate) bill_feeds: crate::provider_bill_feeds::ProviderBillFeeds,
     pub(crate) budget_admin: Option<String>,
     pub(crate) management: Option<crate::admin_http::AdminAuth>,
     pub(crate) admin_state: Option<crate::admin_state::AdminState>,
@@ -153,10 +154,13 @@ impl Gateway {
             .as_ref()
             .map(crate::oidc::Oidc::load)
             .transpose()?;
+        let bill_feeds =
+            crate::provider_bill_feeds::ProviderBillFeeds::load(&config.provider_bill_feeds)?;
         Ok(Self {
             config,
             auth,
             usage,
+            bill_feeds,
             budget_admin,
             management,
             admin_state: None,

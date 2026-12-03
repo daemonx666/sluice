@@ -33,6 +33,7 @@ mod pricing;
 mod probe;
 mod prompt_cache;
 mod protocol;
+mod provider_bill_feeds;
 mod provider_bills_http;
 mod realtime_transport;
 mod referral_http;
@@ -103,6 +104,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         desktop::launch(mode, address);
     }
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
+    let bill_feeds = tokio::spawn(provider_bill_feeds::run(Arc::clone(&state)));
     let usage = state.usage.clone();
     let distributed = state.distributed_traffic.clone();
     let realtime_tasks = state.realtime_tasks.clone();
@@ -264,6 +266,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             realtime_shutdown.cancel();
             shutdown_tasks.close();
             probes.abort();
+            bill_feeds.abort();
             #[cfg(unix)]
             reload.abort();
         })

@@ -217,6 +217,8 @@ Operator 可自动化调用 `POST /admin/v1/provider-bills` 导入标准化的�
 
 匹配使用存档的请求 ID、尝试编号及上游标识；缺少关联时保留账单行供复核。对账区分金额一致、金额差异、缺少估算、上游不符、币种不符和未匹配。相同上游、账单引用及内容可重复提交；每次尝试在同一上游只计入一个归一化账单行。调用方扣款继续使用现有销售账本。
 
+配置 `[provider_bill_feeds.<源 ID>]` 后，网关按 `interval_seconds` 拉取返回 `{"bills":[]}` 的 HTTPS 账单源。每个元素采用上述标准化格式，且上游标识须与源配置一致。账单源共用出网白名单与幂等导入，Viewer 可通过 `GET /admin/v1/provider-bills/feeds` 查询最近尝试、成功、失败以及本次运行中的导入和重放累计次数。[完整配置](examples/provider-bill-feeds.toml)
+
 ### 日预算与对账
 
 日预算按调用方、币种和 UTC 日期维护。启用预算的调用方可访问 `GET /v1/usage/budget`，查看当日已结金额、跨日未结占用以及当前上限。
