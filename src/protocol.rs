@@ -30,6 +30,7 @@ pub enum Operation {
     BedrockConverseStream,
     BedrockCountTokens,
     BedrockInvoke,
+    BedrockInvokeStream,
     GeminiCacheCreate,
     GeminiCacheGet,
     GeminiCacheUpdate,
@@ -57,6 +58,7 @@ impl Operation {
                 | Self::BedrockConverse
                 | Self::BedrockConverseStream
                 | Self::BedrockInvoke
+                | Self::BedrockInvokeStream
                 | Self::GeminiCacheCreate
                 | Self::GeminiCacheUpdate
         )
@@ -120,7 +122,7 @@ impl Operation {
     pub fn protocol(self) -> Protocol {
         match self {
             Self::Chat => Protocol::ChatCompletions,
-            Self::BedrockInvoke => Protocol::BedrockInvoke,
+            Self::BedrockInvoke | Self::BedrockInvokeStream => Protocol::BedrockInvoke,
             Self::Realtime => Protocol::Realtime,
             Self::BedrockConverse | Self::BedrockConverseStream | Self::BedrockCountTokens => {
                 Protocol::BedrockConverse
@@ -162,7 +164,8 @@ impl Operation {
                 Self::BedrockConverse
                 | Self::BedrockConverseStream
                 | Self::BedrockCountTokens
-                | Self::BedrockInvoke => {
+                | Self::BedrockInvoke
+                | Self::BedrockInvokeStream => {
                     if model.is_empty()
                         || model.trim() != model
                         || matches!(model, "." | "..")
@@ -175,6 +178,7 @@ impl Operation {
                         Self::BedrockConverseStream => "converse-stream",
                         Self::BedrockCountTokens => "count-tokens",
                         Self::BedrockInvoke => "invoke",
+                        Self::BedrockInvokeStream => "invoke-with-response-stream",
                         _ => unreachable!(),
                     };
                     segments.extend(["model", model, action]);
@@ -310,7 +314,10 @@ impl Operation {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
                 _ => None,
             },
-            Self::GeminiStream | Self::Realtime | Self::BedrockConverseStream => Some(true),
+            Self::GeminiStream
+            | Self::Realtime
+            | Self::BedrockConverseStream
+            | Self::BedrockInvokeStream => Some(true),
             Self::BedrockConverse | Self::BedrockCountTokens | Self::BedrockInvoke => Some(false),
             Self::GeminiGenerate
             | Self::GeminiCount
@@ -585,7 +592,7 @@ impl Operation {
         }
         match self {
             Self::BedrockConverse | Self::BedrockConverseStream => bedrock_conversation(body),
-            Self::BedrockInvoke => {
+            Self::BedrockInvoke | Self::BedrockInvokeStream => {
                 body.is_object() && no_external_reference(body) && bedrock_invoke_inline(body)
             }
             Self::BedrockCountTokens => {
@@ -699,7 +706,7 @@ impl Operation {
             return false;
         }
         match self {
-            Self::Realtime | Self::BedrockConverseStream => false,
+            Self::Realtime | Self::BedrockConverseStream | Self::BedrockInvokeStream => false,
             Self::BedrockConverse => {
                 object
                     .get("output")
@@ -824,7 +831,7 @@ impl Operation {
     }
 
     pub fn rewrite_reply(self, value: &mut Value, alias: &str) {
-        if self == Self::BedrockInvoke {
+        if matches!(self, Self::BedrockInvoke | Self::BedrockInvokeStream) {
             return;
         }
         fn replace(object: &mut Map<String, Value>, key: &str, alias: &str) {
@@ -913,6 +920,40 @@ impl Operation {
         Some(Value::Object(result))
     }
 
+    pub(crate) fn bedrock_invoke_chunk_usage(value: &Value) -> Option<Value> {
+        match value.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                let mut usage = Self::bedrock_invoke_usage(value.get("message")?)?;
+                let fields = usage.as_object_mut()?;
+                fields.remove("completion_tokens");
+                fields.remove("total_tokens");
+                return Some(usage);
+            }
+            Some("message_delta")
+                if value
+                    .pointer("/delta/stop_reason")
+                    .is_some_and(Value::is_string) =>
+            {
+                let completion = value.pointer("/usage/output_tokens")?.as_u64()?;
+                return Some(serde_json::json!({"completion_tokens": completion}));
+            }
+            _ => {}
+        }
+        if value.get("completionReason").is_some_and(Value::is_string) {
+            let prompt = value.get("inputTextTokenCount")?.as_u64()?;
+            let completion = value.get("totalOutputTextTokenCount")?.as_u64()?;
+            return Some(serde_json::json!({
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "cached_input_tokens": 0,
+            }));
+        }
+        if value.get("stop_reason").is_some_and(Value::is_string) {
+            return Self::bedrock_invoke_usage(value);
+        }
+        None
+    }
+
     pub fn usage(self, value: &Value) -> Option<Value> {
         if self == Self::BedrockInvoke {
             return Self::bedrock_invoke_usage(value);
@@ -956,7 +997,8 @@ impl Operation {
             Self::BedrockConverse
             | Self::BedrockConverseStream
             | Self::BedrockCountTokens
-            | Self::BedrockInvoke => None,
+            | Self::BedrockInvoke
+            | Self::BedrockInvokeStream => None,
             Self::Moderations => None,
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
@@ -992,7 +1034,8 @@ impl Operation {
             Self::BedrockConverse
             | Self::BedrockConverseStream
             | Self::BedrockCountTokens
-            | Self::BedrockInvoke => {
+            | Self::BedrockInvoke
+            | Self::BedrockInvokeStream => {
                 return None;
             }
             Self::Moderations => return None,
@@ -1181,6 +1224,7 @@ impl Operation {
             | Self::BedrockConverseStream
             | Self::BedrockCountTokens
             | Self::BedrockInvoke
+            | Self::BedrockInvokeStream
             | Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -1512,6 +1556,22 @@ mod tests {
         assert_eq!(usage["prompt_tokens"], 8);
         assert_eq!(usage["cache_write_input_tokens"], 1);
         assert!(op.usage(&json!({"unrecognizedUsage":123})).is_none());
+    }
+
+    #[test]
+    fn bedrock_invoke_stream_uses_authoritative_chunk_usage_without_stale_totals() {
+        let op = Operation::bedrock_invoke_chunk_usage;
+        let start = json!({"type":"message_start","message":{"type":"message","usage":{
+            "input_tokens":2,"cache_read_input_tokens":1,"cache_creation_input_tokens":3,"output_tokens":1
+        }}});
+        let usage = op(&start).unwrap();
+        assert_eq!(usage["prompt_tokens"], 6);
+        assert_eq!(usage["cache_write_input_tokens"], 3);
+        assert!(usage.get("total_tokens").is_none());
+        assert!(usage.get("completion_tokens").is_none());
+        let end = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}});
+        assert_eq!(op(&end).unwrap()["completion_tokens"], 7);
+        assert!(op(&json!({"outputText":"ongoing","totalOutputTextTokenCount":8})).is_none());
     }
 
     #[test]

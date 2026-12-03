@@ -42,6 +42,8 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 `POST /v1/bedrock/model/{别名}/invoke` 接受模型原生 JSON。别名使用 `bedrock_invoke` 能力，网关沿用调用方权限、账号池、SigV4、用量与流控。启用图片输入时使用内联内容。Titan Text、Titan Embeddings、Meta Llama 与 Claude Messages 的已知用量字段进入账本，缺少可识别用量时保留待对账状态。[InvokeModel 接口](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html)
 
+流式调用使用 `POST /v1/bedrock/model/{别名}/invoke-with-response-stream`。模型同时声明 `bedrock_invoke` 和 `streaming = true` 时可用。网关向上游请求 AWS EventStream，在验证 CRC 后原样转发事件帧，连接取消会归还并发名额。已知最终分块中的 Token 数据用于结算。[InvokeModelWithResponseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModelWithResponseStream.html)
+
 ```bash
 curl --fail-with-body --silent --show-error \
   -H "Authorization: Bearer ${SLUICE_CALLER_KEY}" \

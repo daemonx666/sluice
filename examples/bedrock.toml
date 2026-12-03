@@ -20,4 +20,5 @@ inputs = ["text", "image", "file"]
 
 [upstreams.bedrock.models."amazon.titan-text-express-v1"]
 protocols = ["bedrock_invoke"]
+streaming = true
 inputs = ["text"]

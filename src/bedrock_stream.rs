@@ -17,6 +17,8 @@ struct Reader {
     limit: usize,
     stopped: bool,
     metadata_seen: bool,
+    invoke: bool,
+    invoke_chunk_seen: bool,
 }
 struct Event {
     bytes: Bytes,
@@ -37,7 +39,7 @@ fn status(error: &io::Error) -> u16 {
     }
 }
 
-fn parse_frame(frame: Bytes) -> io::Result<Event> {
+fn parse_frame(frame: Bytes, invoke: bool) -> io::Result<Event> {
     if frame.len() < 16 {
         return Err(invalid());
     }
@@ -80,6 +82,18 @@ fn parse_frame(frame: Bytes) -> io::Result<Event> {
                 serde_json::from_slice(message.payload()).map_err(|_| invalid())?;
             if !payload.is_object() {
                 return Err(invalid());
+            }
+            if invoke {
+                if event_type != "chunk" {
+                    return Err(invalid());
+                }
+                return Ok(Event {
+                    bytes: frame,
+                    stop: false,
+                    metadata: false,
+                    exception: None,
+                    usage: Operation::bedrock_invoke_chunk_usage(&payload),
+                });
             }
             let usage = if event_type == "metadata" {
                 Operation::BedrockConverseStream.usage(&payload)
@@ -129,7 +143,7 @@ fn parse_frame(frame: Bytes) -> io::Result<Event> {
 }
 
 impl Reader {
-    fn new(response: reqwest::Response, limit: usize) -> Self {
+    fn new(response: reqwest::Response, limit: usize, invoke: bool) -> Self {
         Self {
             response,
             pending: Bytes::new(),
@@ -137,6 +151,8 @@ impl Reader {
             limit,
             stopped: false,
             metadata_seen: false,
+            invoke,
+            invoke_chunk_seen: false,
         }
     }
     async fn fill(
@@ -184,7 +200,7 @@ impl Reader {
     async fn next(&mut self, deadline: Instant) -> io::Result<Option<Event>> {
         let mut frame = BytesMut::with_capacity(12);
         if !self.fill(&mut frame, 12, deadline).await? {
-            return if self.stopped {
+            return if self.stopped || self.invoke_chunk_seen {
                 Ok(None)
             } else {
                 Err(invalid())
@@ -198,7 +214,10 @@ impl Reader {
         if !self.fill(&mut frame, total, deadline).await? {
             return Err(invalid());
         }
-        let event = parse_frame(frame.freeze())?;
+        let event = parse_frame(frame.freeze(), self.invoke)?;
+        if self.invoke && event.exception.is_none() {
+            self.invoke_chunk_seen = true;
+        }
         if self.stopped && !event.metadata && event.exception.is_none() {
             return Err(invalid());
         }
@@ -221,11 +240,12 @@ pub async fn relay(
     deadline: Instant,
     first_deadline: Instant,
     limit: usize,
+    invoke: bool,
 ) -> Result<Body, (Box<Audit>, u16)> {
     if limit < 16 || response.content_length().is_some_and(|n| n > limit as u64) {
         return Err((Box::new(audit), 502));
     }
-    let mut reader = Reader::new(response, limit);
+    let mut reader = Reader::new(response, limit, invoke);
     let first = match reader.next(first_deadline.min(deadline)).await {
         Ok(Some(event)) => event,
         Ok(None) => return Err((Box::new(audit), 502)),
@@ -271,13 +291,14 @@ mod tests {
     #[test]
     fn validates_crc_before_forwarding() {
         let frame = sample();
-        assert!(parse_frame(frame.clone()).unwrap().stop);
+        assert!(parse_frame(frame.clone(), false).unwrap().stop);
+        assert!(parse_frame(frame.clone(), true).is_err());
         let mut bad_prelude = frame.to_vec();
         bad_prelude[8] ^= 1;
-        assert!(parse_frame(Bytes::from(bad_prelude)).is_err());
+        assert!(parse_frame(Bytes::from(bad_prelude), false).is_err());
         let mut bad_message = frame.to_vec();
         *bad_message.last_mut().unwrap() ^= 1;
-        assert!(parse_frame(Bytes::from(bad_message)).is_err());
-        assert!(parse_frame(frame.slice(..frame.len() - 1)).is_err());
+        assert!(parse_frame(Bytes::from(bad_message), false).is_err());
+        assert!(parse_frame(frame.slice(..frame.len() - 1), false).is_err());
     }
 }

@@ -47,6 +47,11 @@ STOP = event_frame("messageStop", {"stopReason": "end_turn"})
 META = event_frame("metadata", {"usage": {"inputTokens": 3, "cacheReadInputTokens": 1, "cacheWriteInputTokens": 1, "outputTokens": 2, "totalTokens": 7}, "metrics": {"latencyMs": 7}})
 
 
+INVOKE_START = event_frame("chunk", {"index": 0, "outputText": "hel"})
+INVOKE_FINAL = event_frame("chunk", {"index": 1, "outputText": "lo", "inputTextTokenCount": 3,
+                                     "totalOutputTextTokenCount": 2, "completionReason": "FINISHED"})
+
+
 class BedrockMock(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -60,17 +65,19 @@ class BedrockMock(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.calls.append((self.path, headers, body, raw))
             mode = self.server.mode
-        if self.path.endswith("/converse-stream"):
-            data = START + DELTA + STOP + META
+        invoke = self.path.endswith("/invoke-with-response-stream")
+        if invoke or self.path.endswith("/converse-stream"):
+            first = INVOKE_START if invoke else START
+            data = first + (INVOKE_FINAL if invoke else DELTA + STOP + META)
             if mode == "bad_crc":
-                data = START[:-1] + bytes([START[-1] ^ 1])
+                data = first[:-1] + bytes([first[-1] ^ 1])
             self.send_response(200)
             self.send_header("Content-Type", "application/json" if mode == "bad_mime" else MIME)
             if mode == "hold":
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
-                    self.wfile.write(START)
+                    self.wfile.write(first)
                     self.wfile.flush()
                     self.server.first_sent.set()
                     readable, _, _ = select.select([self.connection], [], [], 8)
@@ -398,16 +405,47 @@ tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, cached_inp
                 status, _, _ = self.request("POST", "/v1/bedrock/converse-stream", {"model": "main", "messages": self.message()}, accept=MIME)
                 self.assertEqual(status, 502)
 
+    def test_invoke_response_stream_relays_payload_chunks_and_meters_final_usage(self):
+        endpoint = "/v1/bedrock/model/main/invoke-with-response-stream"
+        body = {"inputText": "native stream"}
+        status, headers, raw = self.request("POST", endpoint, body, accept=MIME)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers["content-type"].split(";")[0], MIME)
+        self.assertEqual(headers["x-amzn-bedrock-content-type"], "application/json")
+        self.assertEqual(raw, INVOKE_START + INVOKE_FINAL)
+        call = self.calls()[-1]
+        self.verify_signature(call, ARN, "invoke-with-response-stream", MIME)
+        self.assertEqual(call[1]["x-amzn-bedrock-accept"], "application/json")
+        self.assertIn("x-amzn-bedrock-accept", call[1]["authorization"].split("SignedHeaders=", 1)[-1])
+        self.assertEqual(call[2], body)
+        row = self.row(headers["x-request-id"])
+        self.assertEqual((row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]), (3, 2, 5))
+        self.assertEqual(row["charge"]["amount_micros"], 5)
+
+    def test_invoke_stream_rejects_wrong_event_mime_and_crc(self):
+        endpoint = "/v1/bedrock/model/main/invoke-with-response-stream"
+        for mode in ("bad_mime", "bad_crc"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                status, _, raw = self.request("POST", endpoint, {"inputText": "hello"})
+                self.assertEqual(status, 502, raw)
+
     def test_cancel_stream_releases_upstream_and_concurrency(self):
+        self.cancel_stream("/v1/bedrock/converse-stream", {"model": "main", "messages": self.message()}, START)
+
+    def test_cancel_invoke_stream_releases_upstream_and_concurrency(self):
+        self.cancel_stream("/v1/bedrock/model/main/invoke-with-response-stream", {"inputText": "hello"}, INVOKE_START)
+
+    def cancel_stream(self, endpoint, payload, first_frame):
         self.server.mode = "hold"
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         self.addCleanup(conn.close)
-        body = json.dumps({"model": "main", "messages": self.message()})
-        conn.request("POST", "/v1/bedrock/converse-stream", body,
+        body = json.dumps(payload)
+        conn.request("POST", endpoint, body,
                      {"Authorization": "Bearer " + CALLER, "Content-Type": "application/json", "Accept": MIME})
         response = conn.getresponse()
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.read(len(START)), START)
+        self.assertEqual(response.read(len(first_frame)), first_frame)
         self.assertTrue(self.server.first_sent.wait(1))
         before = len(self.calls())
         status, _, raw = self.request("POST", "/v1/bedrock/converse", {"model": "main", "messages": self.message()})

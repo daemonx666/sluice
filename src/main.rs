@@ -243,6 +243,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             post(gateway::bedrock_invoke),
         )
         .route(
+            "/v1/bedrock/model/{model}/invoke-with-response-stream",
+            post(gateway::bedrock_invoke_stream),
+        )
+        .route(
             "/v1/bedrock/converse-stream",
             post(gateway::bedrock_converse_stream),
         )

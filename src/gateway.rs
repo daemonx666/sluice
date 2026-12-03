@@ -539,6 +539,14 @@ pub async fn bedrock_invoke(
     forward(&g, req, Operation::BedrockInvoke, Some(&model)).await
 }
 
+pub async fn bedrock_invoke_stream(
+    State(g): State<Arc<Gateway>>,
+    Path(model): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::BedrockInvokeStream, Some(&model)).await
+}
+
 pub async fn bedrock_count_tokens(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::BedrockCountTokens, None).await
 }
@@ -1146,7 +1154,9 @@ async fn forward(
         };
         let mut outbound = outbound.header(
             header::ACCEPT,
-            if streaming && operation != Operation::BedrockConverseStream {
+            if operation == Operation::BedrockInvokeStream {
+                crate::bedrock_stream::CONTENT_TYPE
+            } else if streaming && operation != Operation::BedrockConverseStream {
                 "text/event-stream"
             } else if operation == Operation::Speech {
                 "audio/*, application/octet-stream"
@@ -1156,6 +1166,9 @@ async fn forward(
                 "application/json"
             },
         );
+        if operation == Operation::BedrockInvokeStream {
+            outbound = outbound.header("x-amzn-bedrock-accept", "application/json");
+        }
         if let Some((version, beta)) = &anthropic_headers {
             let version = version
                 .clone()
@@ -1766,7 +1779,10 @@ async fn complete(
         cache_reply,
         include_usage,
     } = timing;
-    if operation == Operation::BedrockConverseStream {
+    if matches!(
+        operation,
+        Operation::BedrockConverseStream | Operation::BedrockInvokeStream
+    ) {
         let valid = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -1790,11 +1806,12 @@ async fn complete(
             deadline,
             first_deadline,
             MAX_RESPONSE_BYTES,
+            operation == Operation::BedrockInvokeStream,
         )
         .await
         {
-            Ok(body) => tagged(
-                (
+            Ok(body) => {
+                let mut response = (
                     [
                         (header::CONTENT_TYPE, crate::bedrock_stream::CONTENT_TYPE),
                         (header::CACHE_CONTROL, "no-store"),
@@ -1802,9 +1819,15 @@ async fn complete(
                     ],
                     body,
                 )
-                    .into_response(),
-                &id,
-            ),
+                    .into_response();
+                if operation == Operation::BedrockInvokeStream {
+                    response.headers_mut().insert(
+                        "x-amzn-bedrock-content-type",
+                        header::HeaderValue::from_static("application/json"),
+                    );
+                }
+                tagged(response, &id)
+            }
             Err((mut audit, status)) => reject(
                 &mut audit,
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
