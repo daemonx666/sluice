@@ -1,0 +1,27 @@
+listen = "127.0.0.1:8080"
+extensions = true
+
+[usage]
+path = "usage.sqlite"
+
+[management.admins.viewer]
+key_env = "SLUICE_VIEWER_KEY"
+role = "viewer"
+
+[management.admins.operator]
+key_env = "SLUICE_OPERATOR_KEY"
+role = "operator"
+
+[egress]
+allowed_hosts = ["api.openai.com", "extensions.example.com"]
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["chat"]
+
+[models]
+chat = [{ upstream = "provider", model = "example-chat" }]
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+accounts = { primary = "SLUICE_UPSTREAM_KEY" }

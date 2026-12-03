@@ -11,6 +11,7 @@ mod config;
 mod credential;
 mod distributed_traffic;
 mod egress;
+mod extension_http;
 mod gateway;
 mod gemini_cache;
 mod marketplace_http;
@@ -44,7 +45,7 @@ mod wallet_http;
 use axum::{
     Router,
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use config::Config;
 use std::{env, error::Error, fs, sync::Arc};
@@ -113,6 +114,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
+        .route("/admin/v1/extensions", get(extension_http::list))
+        .route("/admin/v1/extensions/{id}", get(extension_http::view))
+        .route(
+            "/admin/v1/extensions/{id}/versions/{version}",
+            put(extension_http::install),
+        )
+        .route(
+            "/admin/v1/extensions/{id}/activate",
+            post(extension_http::activate),
+        )
+        .route(
+            "/admin/v1/extensions/{id}/rollback",
+            post(extension_http::rollback),
+        )
+        .route(
+            "/admin/v1/extensions/{id}/invoke",
+            post(extension_http::invoke),
+        )
         .route("/admin/v1/wallet", get(wallet_http::admin_wallet))
         .route("/admin/v1/wallet/vouchers", post(voucher_http::create))
         .route("/admin/v1/wallet/vouchers/{id}", get(voucher_http::view))

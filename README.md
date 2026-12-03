@@ -381,6 +381,26 @@ curl --fail-with-body --silent --show-error \
 
 配置用量 SQLite 后，显示名称、默认对话模型、流式偏好和主题可按调用方持久保存。自动化客户端可以通过 `GET /v1/marketplace` 获取目录，通过 `GET` 或 `PUT /v1/settings` 读取和保存设置。
 
+## HTTP 扩展
+
+开启 `extensions = true` 时，SQLite 持久化扩展版本及其激活记录。Operator 登记每个版本对应的 HTTP 服务和调用角色，再按代次激活或回滚。网关使用已有出网策略检查目标和解析结果，扩展仅接收 JSON 和请求标识。[完整配置](examples/extensions.toml)
+
+```bash
+curl --fail-with-body --silent --show-error -X PUT \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"endpoint":"https://extensions.example.com/format","role":"viewer"}' \
+  http://127.0.0.1:8080/admin/v1/extensions/formatter/versions/v1
+
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"expected_generation":0,"version":"v1"}' \
+  http://127.0.0.1:8080/admin/v1/extensions/formatter/activate
+```
+
+通过 `GET /admin/v1/extensions` 查询扩展和激活代次，通过 `GET /admin/v1/extensions/{id}` 查看完整版本记录。登记上限为 4096 个扩展，每个扩展最多 1024 个版本。回滚对 `POST /admin/v1/extensions/{id}/rollback` 提交当前 `expected_generation`。调用方携带扩展版本允许的管理员角色，向 `POST /admin/v1/extensions/{id}/invoke` 提交 JSON。扩展服务使用 HTTP POST 接收请求，返回最多 256 KiB 的 JSON。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -418,6 +438,7 @@ python3 -B tests/stripe_refunds.py
 python3 -B tests/subscriptions.py
 python3 -B tests/vouchers.py
 python3 -B tests/referrals.py
+python3 -B tests/extensions.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv

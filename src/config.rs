@@ -21,6 +21,8 @@ pub struct Config {
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
     pub egress: Option<crate::egress::Config>,
+    #[serde(default)]
+    pub extensions: bool,
     pub stripe: Option<crate::stripe::StripeConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
@@ -86,6 +88,7 @@ impl Config {
             && self.gemini_cache == other.gemini_cache
             && self.distributed_traffic == other.distributed_traffic
             && self.egress == other.egress
+            && self.extensions == other.extensions
             && self.stripe == other.stripe
             && self.traffic == other.traffic
             && self.models == other.models
@@ -105,6 +108,11 @@ impl Config {
             if !has_secret(&distributed.url_env) {
                 return Err("missing distributed traffic Redis URL".into());
             }
+        }
+        if self.extensions
+            && (self.egress.is_none() || self.usage.is_none() || self.management.is_none())
+        {
+            return Err("extensions require egress, usage storage and management".into());
         }
         if let Some(egress) = &self.egress {
             egress.validate()?;
