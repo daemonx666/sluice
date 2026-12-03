@@ -4,6 +4,7 @@ mod admin_state;
 mod audit;
 mod auth;
 mod backup;
+mod bedrock_stream;
 mod bridge;
 mod budget_http;
 mod capabilities;
@@ -226,6 +227,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/v1/messages", post(gateway::messages))
         .route("/v1/messages/count_tokens", post(gateway::messages_count))
+        .route("/v1/bedrock/converse", post(gateway::bedrock_converse))
+        .route(
+            "/v1/bedrock/converse-stream",
+            post(gateway::bedrock_converse_stream),
+        )
+        .route(
+            "/v1/bedrock/count-tokens",
+            post(gateway::bedrock_count_tokens),
+        )
         .route("/v1beta/models/{model_action}", post(gateway::gemini))
         .route(
             "/v1beta/cachedContents",

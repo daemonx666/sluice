@@ -30,6 +30,7 @@ pub struct Audit {
     prompt: Option<u64>,
     completion: Option<u64>,
     cached: Option<u64>,
+    unpriced_cache_write: bool,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     total: Option<u64>,
     finished: bool,
@@ -61,6 +62,7 @@ impl Audit {
             prompt: None,
             completion: None,
             cached: None,
+            unpriced_cache_write: false,
             pricing: None,
             total: None,
             finished: false,
@@ -75,6 +77,10 @@ impl Audit {
 
     pub fn usage(&mut self, usage: &Value) {
         if usage.is_object() {
+            self.unpriced_cache_write |= usage
+                .get("cache_write_input_tokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|tokens| tokens > 0);
             self.prompt = usage
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
@@ -165,21 +171,39 @@ impl Audit {
             .or_else(|| self.prompt?.checked_add(self.completion?))
             .filter(|tokens| *tokens <= i64::MAX as u64);
         let (currency, charge, upstream_cost_micros) = if let Some(pricing) = &self.pricing {
+            // The price table has a cache-read rate. AWS cache writes can have a separate rate.
+            let quote_for_success = |mut quote: crate::pricing::Quote| {
+                if self.unpriced_cache_write {
+                    quote.amount_micros = None;
+                    quote.reason = Some("unpriced_cache_write_tokens".into());
+                }
+                quote
+            };
             let charge = if status == 200 {
-                pricing.sale(&self.alias, self.prompt, self.completion, self.cached)
+                pricing
+                    .sale(&self.alias, self.prompt, self.completion, self.cached)
+                    .map(quote_for_success)
             } else {
                 None
             };
             let last = self.attempt_rows.len();
             for (index, attempt) in self.attempt_rows.iter_mut().enumerate() {
                 if attempt.dispatched {
-                    let (prompt, output, cached) = if index + 1 == last && status == 200 {
+                    let final_success = index + 1 == last && status == 200;
+                    let (prompt, output, cached) = if final_success {
                         (self.prompt, self.completion, self.cached)
                     } else {
                         (None, None, None)
                     };
-                    attempt.cost =
-                        pricing.cost(&attempt.upstream, &attempt.model, prompt, output, cached);
+                    attempt.cost = pricing
+                        .cost(&attempt.upstream, &attempt.model, prompt, output, cached)
+                        .map(|quote| {
+                            if final_success {
+                                quote_for_success(quote)
+                            } else {
+                                quote
+                            }
+                        });
                 }
             }
             let cost = self

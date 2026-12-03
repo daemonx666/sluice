@@ -1,0 +1,347 @@
+"""Local Bedrock native HTTP/EventStream acceptance with synthetic AWS credentials."""
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlencode, urlsplit
+import zlib
+
+from gateway_e2e import BINARY, ROOT, free_port
+
+CALLER = "bedrock-private-caller"
+ACCESS = "AKIDEXAMPLELOCAL"
+SECRET = "bedrock-local-secret-key"
+SESSION = "bedrock-local-session-token"
+ARN = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.example-model"
+TEXT_MODEL = "text-only-model"
+MIME = "application/vnd.amazon.eventstream"
+
+
+def event_frame(kind, payload):
+    headers = b""
+    for key, value in ((":message-type", "event"), (":event-type", kind), (":content-type", "application/json")):
+        name, value = key.encode(), value.encode()
+        headers += bytes([len(name)]) + name + bytes([7]) + struct.pack(">H", len(value)) + value
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    prelude = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    message = prelude + struct.pack(">I", zlib.crc32(prelude) & 0xffffffff) + headers + body
+    return message + struct.pack(">I", zlib.crc32(message) & 0xffffffff)
+
+
+START = event_frame("messageStart", {"role": "assistant"})
+DELTA = event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hello"}})
+STOP = event_frame("messageStop", {"stopReason": "end_turn"})
+META = event_frame("metadata", {"usage": {"inputTokens": 3, "cacheReadInputTokens": 1, "cacheWriteInputTokens": 1, "outputTokens": 2, "totalTokens": 7}, "metrics": {"latencyMs": 7}})
+
+
+class BedrockMock(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        with self.server.lock:
+            self.server.calls.append((self.path, headers, body, raw))
+            mode = self.server.mode
+        if self.path.endswith("/converse-stream"):
+            data = START + DELTA + STOP + META
+            if mode == "bad_crc":
+                data = START[:-1] + bytes([START[-1] ^ 1])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json" if mode == "bad_mime" else MIME)
+            if mode == "hold":
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(START)
+                    self.wfile.flush()
+                    self.server.first_sent.set()
+                    readable, _, _ = select.select([self.connection], [], [], 8)
+                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                        self.server.disconnected.set()
+                except (BrokenPipeError, ConnectionResetError):
+                    self.server.disconnected.set()
+                self.close_connection = True
+                return
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if self.path.endswith("/count-tokens"):
+            response = {"inputTokens": 3}
+        else:
+            response = {"output": {"message": {"role": "assistant", "content": [{"text": "hello"}]}},
+                        "stopReason": "end_turn", "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
+                        "metrics": {"latencyMs": 7}}
+        data = json.dumps(response).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Bedrock(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), BedrockMock)
+        self.server.daemon_threads = True
+        self.server.lock = threading.Lock()
+        self.server.calls = []
+        self.server.mode = "ok"
+        self.server.first_sent = threading.Event()
+        self.server.disconnected = threading.Event()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop_server)
+        self.port = free_port()
+        upstream = self.server.server_address[1]
+        path = Path(self.temp.name) / "config.toml"
+        path.write_text(f'''listen = "127.0.0.1:{self.port}"
+[models]
+main = [{{ upstream = "provider", model = {json.dumps(ARN)} }}]
+choice = [{{ upstream = "provider", model = "{TEXT_MODEL}" }}, {{ upstream = "provider", model = {json.dumps(ARN)} }}]
+text-only = [{{ upstream = "provider", model = "{TEXT_MODEL}" }}]
+[upstreams.provider]
+base_url = "http://127.0.0.1:{upstream}"
+[upstreams.provider.accounts]
+a = {{ type = "aws_sigv4", region = "us-east-1", service = "bedrock", access_key_env = "BEDROCK_ACCESS", secret_key_env = "BEDROCK_SECRET", session_token_env = "BEDROCK_SESSION" }}
+[upstreams.provider.models.{json.dumps(ARN)}]
+protocols = ["bedrock_converse"]
+inputs = ["text", "image"]
+tools = true
+streaming = true
+[upstreams.provider.models.{json.dumps(TEXT_MODEL)}]
+protocols = ["bedrock_converse"]
+inputs = ["text"]
+tools = false
+streaming = false
+[callers.team]
+key_env = "BEDROCK_CALLER"
+models = ["main", "choice", "text-only"]
+[traffic.models.main]
+max_concurrent = 1
+[usage]
+path = {json.dumps(str(Path(self.temp.name) / 'usage.sqlite'))}
+[usage.pricing]
+currency = "USD"
+[usage.pricing.sales.main]
+version = "local-price"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 1000000 }}]
+''')
+        self.log = open(Path(self.temp.name) / "gateway.log", "w+")
+        self.addCleanup(self.log.close)
+        env = dict(os.environ, SLUICE_CONFIG=str(path), BEDROCK_ACCESS=ACCESS, BEDROCK_SECRET=SECRET,
+                   BEDROCK_SESSION=SESSION, BEDROCK_CALLER=CALLER)
+        self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
+        self.addCleanup(self.stop_process)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                self.log.flush()
+                self.log.seek(0)
+                self.fail("gateway exited: " + self.log.read())
+            try:
+                if self.request("GET", "/healthz", key=None)[0] == 200:
+                    return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("gateway startup timed out")
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def stop_process(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+
+    def request(self, method, path, body=None, *, key=CALLER, accept=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {} if key is None else {"Authorization": "Bearer " + key}
+        if accept:
+            headers["Accept"] = accept
+        payload = None if body is None else json.dumps(body).encode()
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, payload, headers)
+            response = conn.getresponse()
+            return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
+        finally:
+            conn.close()
+
+    def calls(self):
+        with self.server.lock:
+            return list(self.server.calls)
+
+    def row(self, request_id):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, _, raw = self.request("GET", "/v1/usage?" + urlencode({"request_id": request_id}))
+            self.assertEqual(status, 200, raw)
+            rows = json.loads(raw)["data"]
+            if rows:
+                return rows[0]
+            time.sleep(0.02)
+        self.fail("Bedrock usage record not persisted")
+
+    def verify_signature(self, call, model, operation, accept):
+        path, headers, body, raw = call
+        prefix, suffix = "/model/", "/" + operation
+        self.assertTrue(path.startswith(prefix) and path.endswith(suffix), path)
+        model_segment = path[len(prefix):-len(suffix)]
+        self.assertEqual(unquote(model_segment), model)
+        if "/" in model:
+            self.assertIn("%2f", model_segment.lower())
+            self.assertNotIn("/", model_segment)
+        self.assertNotIn("model", body)
+        auth = headers["authorization"]
+        self.assertTrue(auth.startswith("AWS4-HMAC-SHA256 Credential=" + ACCESS + "/"), auth)
+        parts = dict(item.strip().split("=", 1) for item in auth[len("AWS4-HMAC-SHA256 "):].split(","))
+        credential = parts["Credential"].split("/")
+        self.assertEqual(credential[2:], ["us-east-1", "bedrock", "aws4_request"])
+        signed = parts["SignedHeaders"].split(";")
+        self.assertIn("accept", signed)
+        self.assertEqual(headers["accept"], accept)
+        self.assertEqual(headers["x-amz-security-token"], SESSION)
+        self.assertNotIn(CALLER, json.dumps(headers))
+        self.assertNotIn(SECRET, json.dumps(headers))
+        canonical_headers = "".join(name + ":" + " ".join(headers[name].split()) + "\n" for name in signed)
+        # AWS SigV4 double-encodes percent escapes in the canonical URI for Bedrock.
+        canonical_path = quote(urlsplit(path).path, safe="/-_.~")
+        request = "\n".join(("POST", canonical_path, "", canonical_headers, parts["SignedHeaders"], hashlib.sha256(raw).hexdigest()))
+        scope = "/".join(credential[1:])
+        sign_string = "\n".join(("AWS4-HMAC-SHA256", headers["x-amz-date"], scope, hashlib.sha256(request.encode()).hexdigest()))
+        def sign(key, data):
+            return hmac.new(key, data.encode(), hashlib.sha256).digest()
+        key = sign(("AWS4" + SECRET).encode(), credential[1])
+        key = sign(sign(sign(key, "us-east-1"), "bedrock"), "aws4_request")
+        self.assertEqual(parts["Signature"], hmac.new(key, sign_string.encode(), hashlib.sha256).hexdigest())
+
+    @staticmethod
+    def message():
+        return [{"role": "user", "content": [{"text": "hello"}]}]
+
+    def test_converse_and_count_native_bodies_and_sigv4(self):
+        cases = [("converse", {"model": "main", "messages": self.message(), "inferenceConfig": {"maxTokens": 20}},
+                  {"output": {"message": {"role": "assistant", "content": [{"text": "hello"}]}}, "stopReason": "end_turn",
+                   "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}, "metrics": {"latencyMs": 7}}),
+                 ("count-tokens", {"model": "main", "input": {"converse": {"messages": self.message()}}}, {"inputTokens": 3})]
+        for operation, body, expected in cases:
+            with self.subTest(operation=operation):
+                status, _, raw = self.request("POST", "/v1/bedrock/" + operation, body, accept="application/json")
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(json.loads(raw), expected)
+                self.verify_signature(self.calls()[-1], ARN, operation, "application/json")
+                self.assertEqual(self.calls()[-1][2], {key: value for key, value in body.items() if key != "model"})
+
+    def test_image_and_tools_select_capable_profile(self):
+        body = {"model": "choice", "messages": [{"role": "user", "content": [
+                    {"text": "describe"}, {"image": {"format": "png", "source": {"bytes": "AQID"}}}]}],
+                "toolConfig": {"tools": [{"toolSpec": {"name": "lookup", "inputSchema": {"json": {"type": "object"}}}}]}}
+        status, _, raw = self.request("POST", "/v1/bedrock/converse", body, accept="application/json")
+        self.assertEqual(status, 200, raw)
+        self.verify_signature(self.calls()[-1], ARN, "converse", "application/json")
+        self.assertEqual(self.calls()[-1][2]["messages"], body["messages"])
+        self.assertEqual(self.calls()[-1][2]["toolConfig"], body["toolConfig"])
+        before = len(self.calls())
+        status, _, _ = self.request("POST", "/v1/bedrock/converse", {**body, "model": "text-only"})
+        self.assertEqual(status, 400)
+        self.assertEqual(len(self.calls()), before)
+
+    def test_external_media_and_nested_capability_bypass_never_dispatch(self):
+        image = {"image": {"format": "png", "source": {"s3Location": {"uri": "s3://private/picture.png"}}}}
+        inline = {"image": {"format": "png", "source": {"bytes": "AQID"}}}
+        cases = [
+            {"model": "main", "messages": [{"role": "user", "content": [image]}]},
+            {"model": "text-only", "messages": [{"role": "user", "content": [inline]}],
+             "input": {"converse": {"messages": self.message()}}},
+        ]
+        for body in cases:
+            with self.subTest(model=body["model"]):
+                before = len(self.calls())
+                status, _, _ = self.request("POST", "/v1/bedrock/converse", body)
+                self.assertEqual(status, 400)
+                self.assertEqual(len(self.calls()), before)
+
+    def test_stream_event_crc_and_usage_metadata(self):
+        body = {"model": "main", "messages": self.message()}
+        status, headers, raw = self.request("POST", "/v1/bedrock/converse-stream", body, accept=MIME)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers["content-type"].split(";")[0], MIME)
+        self.assertEqual(raw, START + DELTA + STOP + META)
+        self.verify_signature(self.calls()[-1], ARN, "converse-stream", "application/json")
+        row = self.row(headers["x-request-id"])
+        self.assertEqual((row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["cached_input_tokens"]), (5, 2, 7, 1))
+        self.assertIsNone(row["charge"]["amount_micros"])
+        self.assertEqual(row["charge"]["reason"], "unpriced_cache_write_tokens")
+
+    def test_invalid_count_and_auth_never_reach_upstream(self):
+        for body, key, expected in (({"model": "main", "input": {"invokeModel": {}}}, CALLER, 400),
+                                    ({"model": "main", "input": {"converse": {"messages": self.message()}}}, None, 401),
+                                    ({"model": "unknown", "input": {"converse": {"messages": self.message()}}}, CALLER, 404)):
+            with self.subTest(body=body):
+                before = len(self.calls())
+                status, _, _ = self.request("POST", "/v1/bedrock/count-tokens", body, key=key)
+                self.assertEqual(status, expected)
+                self.assertEqual(len(self.calls()), before)
+
+    def test_bad_stream_mime_or_checksum_fails(self):
+        for mode in ("bad_mime", "bad_crc"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                status, _, _ = self.request("POST", "/v1/bedrock/converse-stream", {"model": "main", "messages": self.message()}, accept=MIME)
+                self.assertEqual(status, 502)
+
+    def test_cancel_stream_releases_upstream_and_concurrency(self):
+        self.server.mode = "hold"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        body = json.dumps({"model": "main", "messages": self.message()})
+        conn.request("POST", "/v1/bedrock/converse-stream", body,
+                     {"Authorization": "Bearer " + CALLER, "Content-Type": "application/json", "Accept": MIME})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(len(START)), START)
+        self.assertTrue(self.server.first_sent.wait(1))
+        before = len(self.calls())
+        status, _, raw = self.request("POST", "/v1/bedrock/converse", {"model": "main", "messages": self.message()})
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(len(self.calls()), before)
+        response.close()
+        conn.close()
+        self.assertTrue(self.server.disconnected.wait(5))
+        self.server.mode = "ok"
+        deadline = time.monotonic() + 3
+        while True:
+            status, _, raw = self.request("POST", "/v1/bedrock/converse", {"model": "main", "messages": self.message()})
+            if status != 429 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(len(self.calls()), before + 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

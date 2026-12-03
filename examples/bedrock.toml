@@ -1,0 +1,18 @@
+listen = "127.0.0.1:8080"
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["bedrock-chat"]
+
+[models]
+bedrock-chat = [{ upstream = "bedrock", model = "amazon.nova-lite-v1:0" }]
+
+[upstreams.bedrock]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
+accounts = { primary = { type = "aws_sigv4", region = "us-east-1", service = "bedrock", access_key_env = "SLUICE_AWS_ACCESS_KEY_ID", secret_key_env = "SLUICE_AWS_SECRET_ACCESS_KEY" } }
+
+[upstreams.bedrock.models."amazon.nova-lite-v1:0"]
+protocols = ["bedrock_converse"]
+tools = true
+streaming = true
+inputs = ["text", "image", "file"]

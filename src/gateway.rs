@@ -445,6 +445,18 @@ pub async fn messages_count(State(g): State<Arc<Gateway>>, req: Request) -> Resp
     forward(&g, req, Operation::MessagesCount, None).await
 }
 
+pub async fn bedrock_converse(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::BedrockConverse, None).await
+}
+
+pub async fn bedrock_converse_stream(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::BedrockConverseStream, None).await
+}
+
+pub async fn bedrock_count_tokens(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::BedrockCountTokens, None).await
+}
+
 pub async fn gemini(
     State(g): State<Arc<Gateway>>,
     Path(action): Path<String>,
@@ -869,6 +881,10 @@ async fn forward(
         });
     let requirements_body = if resource {
         &resource_requirements
+    } else if operation == Operation::BedrockCountTokens {
+        input
+            .pointer("/input/converse")
+            .expect("validated Bedrock conversation")
     } else if operation == Operation::GeminiCount {
         input
             .get("generateContentRequest")
@@ -1031,7 +1047,7 @@ async fn forward(
         };
         let mut outbound = outbound.header(
             header::ACCEPT,
-            if streaming {
+            if streaming && operation != Operation::BedrockConverseStream {
                 "text/event-stream"
             } else if operation == Operation::Speech {
                 "audio/*, application/octet-stream"
@@ -1626,6 +1642,52 @@ async fn complete(
         cache_reply,
         include_usage,
     } = timing;
+    if operation == Operation::BedrockConverseStream {
+        let valid = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| {
+                v.trim()
+                    .eq_ignore_ascii_case(crate::bedrock_stream::CONTENT_TYPE)
+            });
+        if !valid {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "expected_bedrock_event_stream",
+            );
+        }
+        let id = audit.id.clone();
+        return match crate::bedrock_stream::relay(
+            response,
+            audit,
+            deadline,
+            first_deadline,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(body) => tagged(
+                (
+                    [
+                        (header::CONTENT_TYPE, crate::bedrock_stream::CONTENT_TYPE),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    body,
+                )
+                    .into_response(),
+                &id,
+            ),
+            Err((mut audit, status)) => reject(
+                &mut audit,
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                "upstream_bedrock_stream_failed",
+            ),
+        };
+    }
     if streaming {
         let valid = response
             .headers()

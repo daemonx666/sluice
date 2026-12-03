@@ -21,6 +21,7 @@ pub enum Protocol {
     ResponsesWebSocket,
     Messages,
     Gemini,
+    BedrockConverse,
 }
 
 impl Protocol {
@@ -41,6 +42,7 @@ impl Protocol {
             Self::ResponsesWebSocket => "responses_websocket",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
+            Self::BedrockConverse => "bedrock_converse",
         }
     }
 }
@@ -161,7 +163,8 @@ impl Requirements {
                             | Protocol::AudioTranslations
                             | Protocol::VideoJobs
                             | Protocol::Realtime
-                            | Protocol::Moderations => false,
+                            | Protocol::Moderations
+                            | Protocol::BedrockConverse => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -189,6 +192,7 @@ impl Requirements {
                     result.inputs.insert(Input::Text);
                 }
             }
+            Protocol::BedrockConverse => result.bedrock_request(body),
             Protocol::Moderations => match crate::protocol::Operation::moderation_inputs(body) {
                 Some((text, image)) => {
                     if text {
@@ -278,6 +282,105 @@ impl Requirements {
             Protocol::ChatCompletions => unreachable!(),
         }
         result
+    }
+
+    fn bedrock_request(&mut self, body: &Value) {
+        if body.get("toolConfig").is_some_and(|v| !v.is_null()) {
+            self.tools = true;
+        }
+        if let Some(system) = body.get("system") {
+            match system.as_array() {
+                Some(blocks) => {
+                    for block in blocks {
+                        self.bedrock_block(block);
+                    }
+                }
+                None => self.unknown_input = true,
+            }
+        }
+        if let Some(messages) = body.get("messages") {
+            match messages.as_array() {
+                Some(messages) => {
+                    for message in messages {
+                        match message.get("content").and_then(Value::as_array) {
+                            Some(blocks) => {
+                                for block in blocks {
+                                    self.bedrock_block(block);
+                                }
+                            }
+                            None => self.unknown_input = true,
+                        }
+                    }
+                }
+                None => self.unknown_input = true,
+            }
+        }
+    }
+
+    fn bedrock_block(&mut self, block: &Value) {
+        let Some(object) = block.as_object().filter(|o| o.len() == 1) else {
+            self.unknown_input = true;
+            return;
+        };
+        let Some((key, value)) = object.iter().next() else {
+            self.unknown_input = true;
+            return;
+        };
+        let inline_media =
+            |media: &Value| media.is_object() && media.pointer("/source/s3Location").is_none();
+        match key.as_str() {
+            "text" if value.is_string() => {
+                self.inputs.insert(Input::Text);
+            }
+            "json" if !value.is_null() => {
+                self.inputs.insert(Input::Text);
+            }
+            "image" if inline_media(value) => {
+                self.inputs.insert(Input::Image);
+            }
+            "audio" if inline_media(value) => {
+                self.inputs.insert(Input::Audio);
+            }
+            "document" | "video" if inline_media(value) => {
+                self.inputs.insert(Input::File);
+            }
+            "cachePoint" if value.is_object() => {}
+            "reasoningContent" if value.is_object() => {
+                self.inputs.insert(Input::Text);
+            }
+            "toolUse" | "toolAddition" | "toolRemoval" if value.is_object() => {
+                self.tools = true;
+            }
+            "guardContent" if value.is_object() => {
+                let Some(guard) = value.as_object().filter(|o| o.len() == 1) else {
+                    self.unknown_input = true;
+                    return;
+                };
+                if guard
+                    .get("text")
+                    .and_then(|v| v.get("text"))
+                    .is_some_and(Value::is_string)
+                {
+                    self.inputs.insert(Input::Text);
+                } else if guard.get("image").is_some_and(inline_media) {
+                    self.inputs.insert(Input::Image);
+                } else {
+                    self.unknown_input = true;
+                }
+            }
+            "toolResult" if value.is_object() => {
+                self.tools = true;
+                match value.get("content").and_then(Value::as_array) {
+                    Some(blocks) => {
+                        for block in blocks {
+                            self.bedrock_block(block);
+                        }
+                    }
+                    None => self.unknown_input = true,
+                }
+            }
+            _ => self.unknown_input = true,
+        }
     }
 
     fn text_value(&mut self, value: &Value) {
@@ -683,6 +786,23 @@ mod tests {
         let mut profile = full_profile(Protocol::Moderations);
         assert_eq!(req.mismatch(&profile), None);
         profile.inputs.remove(&Input::Image);
+        assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
+    }
+    #[test]
+    fn bedrock_classifies_content_and_tools() {
+        let body = json!({"messages":[{"role":"user","content":[{"text":"hi"},{"image":{"format":"png","source":{"bytes":"AA=="}}},{"toolResult":{"toolUseId":"x","content":[{"text":"ok"}]}}]}]});
+        let req = Requirements::native(Protocol::BedrockConverse, &body, true);
+        let mut profile = full_profile(Protocol::BedrockConverse);
+        assert_eq!(req.mismatch(&profile), None);
+        profile.inputs.remove(&Input::Image);
+        assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
+        profile.inputs.insert(Input::Image);
+        profile.tools = false;
+        assert_eq!(req.mismatch(&profile), Some("unsupported_tools"));
+        let count = json!({"messages":[{"role":"user","content":[{"audio":{}}]}]});
+        let req = Requirements::native(Protocol::BedrockConverse, &count, false);
+        let mut profile = full_profile(Protocol::BedrockConverse);
+        profile.inputs.remove(&Input::Audio);
         assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
     }
 }

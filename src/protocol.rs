@@ -26,6 +26,9 @@ pub enum Operation {
     GeminiGenerate,
     GeminiStream,
     GeminiCount,
+    BedrockConverse,
+    BedrockConverseStream,
+    BedrockCountTokens,
     GeminiCacheCreate,
     GeminiCacheGet,
     GeminiCacheUpdate,
@@ -50,6 +53,8 @@ impl Operation {
                 | Self::Messages
                 | Self::GeminiGenerate
                 | Self::GeminiStream
+                | Self::BedrockConverse
+                | Self::BedrockConverseStream
                 | Self::GeminiCacheCreate
                 | Self::GeminiCacheUpdate
         )
@@ -114,6 +119,9 @@ impl Operation {
         match self {
             Self::Chat => Protocol::ChatCompletions,
             Self::Realtime => Protocol::Realtime,
+            Self::BedrockConverse | Self::BedrockConverseStream | Self::BedrockCountTokens => {
+                Protocol::BedrockConverse
+            }
             Self::Embeddings => Protocol::Embeddings,
             Self::Rerank => Protocol::Rerank,
             Self::Moderations => Protocol::Moderations,
@@ -147,6 +155,22 @@ impl Operation {
             match self {
                 Self::Chat => {
                     segments.extend(["chat", "completions"]);
+                }
+                Self::BedrockConverse | Self::BedrockConverseStream | Self::BedrockCountTokens => {
+                    if model.is_empty()
+                        || model.trim() != model
+                        || matches!(model, "." | "..")
+                        || model.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    let action = match self {
+                        Self::BedrockConverse => "converse",
+                        Self::BedrockConverseStream => "converse-stream",
+                        Self::BedrockCountTokens => "count-tokens",
+                        _ => unreachable!(),
+                    };
+                    segments.extend(["model", model, action]);
                 }
                 Self::Realtime => {
                     if model.is_empty()
@@ -279,7 +303,8 @@ impl Operation {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
                 _ => None,
             },
-            Self::GeminiStream | Self::Realtime => Some(true),
+            Self::GeminiStream | Self::Realtime | Self::BedrockConverseStream => Some(true),
+            Self::BedrockConverse | Self::BedrockCountTokens => Some(false),
             Self::GeminiGenerate
             | Self::GeminiCount
             | Self::ResponsesCount
@@ -523,7 +548,26 @@ impl Operation {
                 })
             })
         }
+        fn bedrock_conversation(value: &Value) -> bool {
+            value.as_object().is_some_and(|obj| {
+                obj.get("messages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| !v.is_empty())
+                    || obj
+                        .get("system")
+                        .and_then(Value::as_array)
+                        .is_some_and(|v| !v.is_empty())
+            })
+        }
         match self {
+            Self::BedrockConverse | Self::BedrockConverseStream => bedrock_conversation(body),
+            Self::BedrockCountTokens => {
+                body.get("input")
+                    .and_then(Value::as_object)
+                    .is_some_and(|input| {
+                        input.len() == 1 && input.get("converse").is_some_and(bedrock_conversation)
+                    })
+            }
             Self::Moderations => Self::moderation_inputs(body).is_some(),
             Self::GeminiCacheCreate => body.as_object().is_some_and(|object| {
                 !object.contains_key("name")
@@ -586,6 +630,11 @@ impl Operation {
 
     pub fn rewrite_request(self, body: &mut Value, model: &str) {
         match self.protocol() {
+            Protocol::BedrockConverse => {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("model");
+                }
+            }
             Protocol::Moderations => {
                 if let Some(object) = body.as_object_mut() {
                     object.remove("stream");
@@ -622,7 +671,21 @@ impl Operation {
             return false;
         }
         match self {
-            Self::Realtime => false,
+            Self::Realtime | Self::BedrockConverseStream => false,
+            Self::BedrockConverse => {
+                object
+                    .get("output")
+                    .and_then(|o| o.get("message"))
+                    .is_some_and(|message| {
+                        message.get("role").and_then(Value::as_str) == Some("assistant")
+                            && message.get("content").is_some_and(Value::is_array)
+                    })
+                    && object
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+            }
+            Self::BedrockCountTokens => object.get("inputTokens").and_then(Value::as_u64).is_some(),
             Self::Moderations => {
                 object
                     .get("results")
@@ -761,7 +824,43 @@ impl Operation {
     }
 
     pub fn usage(self, value: &Value) -> Option<Value> {
+        if matches!(self, Self::BedrockConverse | Self::BedrockConverseStream) {
+            let source = value
+                .get("usage")
+                .or_else(|| value.pointer("/metadata/usage"))?;
+            let input = source.get("inputTokens").and_then(Value::as_u64);
+            let read = match source.get("cacheReadInputTokens") {
+                Some(v) => Some(v.as_u64()?),
+                None => None,
+            };
+            let write = match source.get("cacheWriteInputTokens") {
+                Some(v) => Some(v.as_u64()?),
+                None => None,
+            };
+            let prompt = input
+                .and_then(|n| n.checked_add(read.unwrap_or(0)))
+                .and_then(|n| n.checked_add(write.unwrap_or(0)));
+            let output = source.get("outputTokens").and_then(Value::as_u64);
+            let mut usage = Map::new();
+            if let Some(value) = prompt {
+                usage.insert("prompt_tokens".into(), value.into());
+            }
+            if let Some(value) = output {
+                usage.insert("completion_tokens".into(), value.into());
+            }
+            if let Some(value) = prompt.zip(output).and_then(|(a, b)| a.checked_add(b)) {
+                usage.insert("total_tokens".into(), value.into());
+            }
+            if let Some(value) = read.or(prompt.map(|_| 0)) {
+                usage.insert("cached_input_tokens".into(), value.into());
+            }
+            if let Some(value) = write.filter(|v| *v > 0) {
+                usage.insert("cache_write_input_tokens".into(), value.into());
+            }
+            return (!usage.is_empty()).then_some(Value::Object(usage));
+        }
         let source = match self {
+            Self::BedrockConverse | Self::BedrockConverseStream | Self::BedrockCountTokens => None,
             Self::Moderations => None,
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
@@ -794,6 +893,9 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
+            Self::BedrockConverse | Self::BedrockConverseStream | Self::BedrockCountTokens => {
+                return None;
+            }
             Self::Moderations => return None,
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
@@ -876,7 +978,8 @@ impl Operation {
             | Protocol::AudioTranslations
             | Protocol::VideoJobs
             | Protocol::Realtime
-            | Protocol::Moderations => None,
+            | Protocol::Moderations
+            | Protocol::BedrockConverse => None,
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -974,6 +1077,9 @@ impl Operation {
             | Self::JobArtifact
             | Self::Realtime
             | Self::Moderations
+            | Self::BedrockConverse
+            | Self::BedrockConverseStream
+            | Self::BedrockCountTokens
             | Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -1272,5 +1378,41 @@ mod tests {
             )
         );
         assert!(!Operation::Moderations.valid_reply(&json!({"results":[{"flagged":"false"}]})));
+    }
+    #[test]
+    fn bedrock_operations_preserve_native_body_and_usage() {
+        let url = Operation::BedrockConverse
+            .path(
+                "https://example.test/",
+                "arn:aws:bedrock:region:acct:inference-profile/vendor/model",
+            )
+            .unwrap();
+        assert!(url.path().starts_with("/model/arn:aws:bedrock:"));
+        assert!(url.path().ends_with("/converse"));
+        assert!(url.path().contains("%2F"));
+        let mut request =
+            json!({"model":"alias","messages":[{"role":"user","content":[{"text":"hi"}]}]});
+        assert!(Operation::BedrockConverse.valid_request(&request));
+        Operation::BedrockConverse.rewrite_request(&mut request, "real");
+        assert!(request.get("model").is_none());
+        assert_eq!(
+            Operation::BedrockConverseStream.streaming(&request),
+            Some(true)
+        );
+        assert!(!Operation::BedrockCountTokens.is_billable());
+        assert!(Operation::BedrockCountTokens.valid_request(
+            &json!({"input":{"converse":{"messages":[{"role":"user","content":[{"text":"hi"}]}]}}})
+        ));
+        assert!(
+            !Operation::BedrockCountTokens
+                .valid_request(&json!({"input":{"invokeModel":{"body":"x"}}}))
+        );
+        let usage = json!({"usage":{"inputTokens":5,"cacheReadInputTokens":3,"cacheWriteInputTokens":2,"outputTokens":4,"totalTokens":9}});
+        assert_eq!(
+            Operation::BedrockConverse.usage(&usage),
+            Some(
+                json!({"prompt_tokens":10,"cached_input_tokens":3,"cache_write_input_tokens":2,"completion_tokens":4,"total_tokens":14})
+            )
+        );
     }
 }

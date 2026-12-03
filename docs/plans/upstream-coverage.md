@@ -1,18 +1,18 @@
 # New API 与 Sub2API 功能对照
 
-基线为 [New API 5911c8cca](https://github.com/QuantumNous/new-api/tree/5911c8cca) 和 [Sub2API 667902572](https://github.com/Wei-Shaw/sub2api/tree/667902572)。本表按调用方和管理员要完成的工作合并功能。首版覆盖两者的部分团队网关能力；协议兼容、供应商覆盖和完整平台运营均有缺口。下表的「首版」是交付目标，实际验证以七阶段验收为准。
+基线为 [New API 5911c8cca](https://github.com/QuantumNous/new-api/tree/5911c8cca) 和 [Sub2API 667902572](https://github.com/Wei-Shaw/sub2api/tree/667902572)。本表按调用方和管理员要完成的工作合并功能。本表同时记录已交付行为及其覆盖边界。[实施路线图](2026-12-03-roadmap.md)记录各批验收。
 
-| 统一能力 | New API 的入口或实现 | Sub2API 的入口或实现 | Sluice 首版覆盖及后续边界 |
+| 统一能力 | New API 的入口或实现 | Sub2API 的入口或实现 | Sluice 已交付范围及边界 |
 | --- | --- | --- | --- |
 | 发现模型、选择模型 | 模型列表、映射、模型供应商管理 | 模型列表、模型广场、复合分组白名单 | 部分。模型广场共用别名、能力和调用方权限，可查看销售费率；在线编辑后续。 |
-| 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat、Responses、Messages、Gemini 原生 JSON 与 SSE 共用转发管线。Chat ↔ Responses 支持文本和自定义函数的 JSON 与 SSE 转换；可管理显式保存的 Responses 标识。其他跨供应商转换和资源类型留待各自适配。路径别名沿用相同处理器。 |
+| 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat、Responses、Messages、Gemini 原生 JSON 与 SSE 共用转发管线。Bedrock Converse 使用原生 JSON 和 AWS 事件流。Chat ↔ Responses 支持文本和自定义函数的 JSON 与 SSE 转换；可管理显式保存的 Responses 标识。其他跨供应商转换和资源类型留待各自适配。路径别名沿用相同处理器。 |
 | 实时长连接和上下文 | Realtime、Responses WebSocket | Realtime、Responses WebSocket、Gemini cachedContents、count_tokens 等 | 部分。已支持 OpenAI 兼容 Realtime 与原生 Responses WebSocket、会话内媒体、函数工具及连接内续接。Gemini 显式缓存支持创建、分页、续期、删除及生成引用。其他供应商实时协议按接口另行适配。 |
 | 多模态、向量及任务 | 图像、音频、向量、重排、视频和第三方异步任务插件 | 图片、视频、向量、异步生成与制品、厂商专用接口 | 部分。支持 OpenAI 向量、Cohere V2 重排、同步图片生成和二进制语音合成，复用准入、账号池和预算。图片编辑、音频转写与翻译共用 multipart 上传。Seedance 作业支持提交、查询、取消或删除与产物访问。其他视频供应商和临时产物转存后续。 |
-| 供应商和认证适配 | 渠道适配器、多密钥、凭证刷新 | OAuth/API Key、各类订阅账号、账号导入和令牌生命周期 | 部分。支持 Bearer、授权 OAuth 刷新和 AWS SigV4。供应商专属导入及订阅账号适配后续。 |
-| 路由、调度与容错 | 渠道组、优先级、权重、亲和与重试 | 复合组、粘性会话、账号调度、平台准入 | 部分。支持优先级、权重与会话亲和，沿用单实例账号轮询、冷却与故障切换。多副本状态协调后续。 |
-| 访问控制、资源配额 | API Token、用户组、令牌权限、限额 | API Key、用户组、模型白名单、并发/速率限制 | 部分。独立调用方 Key、模型权限；P0 已增加调用方、模型别名与上游账号的速率和并发控制；日预算在出站前预留。跨副本协调与套餐配额后续。上游返回 429 的冷却独立于主动限流。 |
+| 供应商和认证适配 | 渠道适配器、多密钥、凭证刷新 | OAuth/API Key、各类订阅账号、账号导入和令牌生命周期 | 部分。支持 Bearer、授权 OAuth 刷新和 AWS SigV4。Bedrock 已接入 Converse、ConverseStream 和 Converse 形式的 CountTokens。Bedrock InvokeModel、供应商专属导入及订阅账号适配仍待覆盖。 |
+| 路由、调度与容错 | 渠道组、优先级、权重、亲和与重试 | 复合组、粘性会话、账号调度、平台准入 | 部分。支持优先级、权重、会话亲和与故障切换。部署共享 Redis 时，跨副本同步轮询、冷却和探测状态。 |
+| 访问控制、资源配额 | API Token、用户组、令牌权限、限额 | API Key、用户组、模型白名单、并发/速率限制 | 部分。独立调用方 Key、模型权限；P0 已增加调用方、模型别名与上游账号的速率和并发控制；日预算在出站前预留。可用 Redis 跨副本实施速率与并发准入。套餐按周期限制请求量和可用模型。上游返回 429 的冷却独立于主动限流。 |
 | 用户身份与后台权限 | 注册登录、OAuth/OIDC、通行密钥、2FA、会话、RBAC | 注册登录、外部身份、TOTP、通行密钥、自定义管理 Key 和权限 | 部分。管理 Key 独立于网关调用方和对账 Key，支持 viewer / operator。终端用户门户使用调用方 Key；独立账号登录、OIDC 和 2FA 后续。 |
-| 用量和定价 | 调用日志、消费统计、缓存/阶梯/倍率定价 | 用量明细、缓存计价、组价、成本和利润 | 部分。支持请求和尝试持久化、查询/CSV、版本化费率、成本估算、日预算与手工对账。可选整数金额钱包复用用量结算和预算预留；供应商账单自动导入、支付与权益账本后续。 |
+| 用量和定价 | 调用日志、消费统计、缓存/阶梯/倍率定价 | 用量明细、缓存计价、组价、成本和利润 | 部分。支持请求和尝试持久化、查询/CSV、版本化费率、成本估算、日预算与手工对账。可选整数金额钱包复用用量结算和预算预留；支付与订阅沿用钱包账本。供应商账单自动导入及 Bedrock 缓存写入自动计价仍待覆盖。 |
 | 钱包、支付及订阅 | 充值、支付渠道、兑换、套餐、订阅额度重置 | 订单、支付和 webhook、退款、套餐订阅、兑换与促销 | 部分。钱包支持人工入账、余额准入、使用扣费和对账。Stripe Checkout 支持 USD 订单及签名付款通知；支持关联 Stripe 订单的部分退款、退款余额保护及失败返还。支持钱包购买及提前续期，按套餐限制模型和周期请求数。可签发限次、限时兑换码并幂等入账。邀请返佣复用支付与退款事务，按净充值核对奖励。其他支付渠道后续。 |
 | 邀请、运营及用户自助 | 邀请返利、签到、公告、个人设置、钱包 | 邀请返利、推广、公告、通知、用户设置 | 部分。已支持邀请返佣、钱包和持久化个人设置，签到和运营内容后续。 |
 | 管理台、门户与交互 | Web 控制台、Playground、模型目录、设置 | 用户/运维控制台、模型广场、嵌入外部系统、设置 | 部分。运维台共用管理 API，读模型、上游账号健康、调用方授权和用量，支持账号配置校验及回滚。调用方门户提供模型广场、流式或普通 Playground、钱包兑换和设置。 |
@@ -23,11 +23,11 @@
 
 ### P0 路由增量
 
-模型目录已支持按实际模型声明能力组合。候选选择支持协议、工具、流式和输入过滤、按优先级加权、按调用方和别名的会话亲和，以及显式声明上下文兼容的迁移。实现沿用现有上游账号池。服务端上下文、跨协议转换和多节点调度仍在[后续计划](2026-12-03-roadmap.md)中。
+模型目录已支持按实际模型声明能力组合。候选选择支持协议、工具、流式和输入过滤、按优先级加权、按调用方和别名的会话亲和，以及显式声明上下文兼容的迁移。实现沿用现有上游账号池。服务端 Responses 上下文、双向 Chat/Responses 转换与多节点调度见[交付记录](2026-12-03-roadmap.md)。
 
 ### P0 账号生命周期与探测增量
 
-同一账号池支持 Unix 热增删、启停和换证，Bearer、授权 OAuth 刷新、AWS SigV4 共用已有的路由与故障处理。可选探测记录模型及配额变化，支持结构化告警。供应商专有的订阅导入、交互登录、专用余额解析、告警投递渠道和跨副本状态协调仍需单独适配。[运行规则](../../README.md#上游账号管理与探测)
+同一账号池支持 Unix 热增删、启停和换证，Bearer、授权 OAuth 刷新、AWS SigV4 共用已有的路由与故障处理。可选探测记录模型及配额变化。共享 Redis 时通过租约避免重复探测，节点告警由 Prometheus 和 Alertmanager 投递。供应商专有的订阅导入、交互登录与专用余额解析仍需单独适配。[运行规则](../../README.md#上游账号管理与探测)
 
 ### P0 团队流量控制增量
 
@@ -43,6 +43,7 @@
 
 | 能力 | 差异及去重规则 |
 | --- | --- |
+| AWS 原生推理 | Sluice 接入 Bedrock Converse、ConverseStream 和 Converse 输入计数。上游项目另外实现了 InvokeModel 的供应商特定请求语义及流式转换。[New API AWS 适配](https://github.com/QuantumNous/new-api/blob/5911c8cca/relay/channel/aws/relay-aws.go) · [Sub2API Bedrock 请求](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/service/bedrock_request.go) |
 | 实时会话与平台边界 | Sub2API 的通用路径 `/v1/realtime` 有 Grok 平台限制，Codex Live 和 Responses WebSocket 各有协议。媒体能力还可能取决于账号资格。协议识别、能力准入和底层传输分别验收。[网关](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/gateway.go) |
 | 组和会话连续性 | Sub2API 的复合组按实际平台归属计价和检查权限，Claude 与 Antigravity 会话上下文存在互操作限制。共用候选选择器时，平台兼容性必须先于调度。TypeSafe 的 System One 有独立请求语义。[复合组](https://github.com/Wei-Shaw/sub2api/blob/667902572/docs/COMPOSITE_GROUPS.md) · [平台说明](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md) |
 | 缓存 | Gemini 显式缓存有资源 ID 和生命周期；Grok 客户端工具缓存有单独的选择策略；OpenAI 兼容提示词缓存键按调用方、模型、账号、出站协议和工具定义隔离；缓存 Token 共用现有统计与计价。[Grok 缓存](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/service/openai_gateway_grok_cache.go) |

@@ -1,6 +1,6 @@
 # Sluice
 
-Sluice 是一个单实例、团队自托管的 Rust AI 网关。调用方使用独立 Bearer Key 和公开模型别名访问 OpenAI 兼容的对话服务。管理员维护别名对应的上游和账号，客户端可以继续使用原来的模型名。
+Sluice 是一个团队自托管的 Rust AI 网关，支持单实例运行和由 Redis 协调的多实例部署。调用方使用独立 Key 和公开模型别名访问 OpenAI 兼容接口及厂商原生接口。管理员维护别名对应的上游和账号，客户端可以继续使用原来的模型名。
 
 ## 启动
 
@@ -31,6 +31,12 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 为对应上游模型显式声明 `responses`、`messages` 或 `gemini` 能力，并把上游 `base_url` 配到相应版本根路径。客户端传调用方 Bearer Key；Anthropic 和 Gemini SDK 也可使用各自的原生 Key 请求头。请求头携带一个鉴权方式即可。Anthropic Messages 默认 API 版本为 `2023-06-01`，也可通过 `anthropic-version` 指定。Gemini 的流式响应通过 SSE 返回。
 
 原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。Responses 可通过可选的持久化服务端上下文续聊。当前网关只接受经授权的 Sluice 资源引用，Responses 和 Gemini 显式缓存分别绑定调用方与上游账号。其余协议批次见[协议实施计划](docs/plans/2026-12-03-client-protocols.md)。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
+
+### Amazon Bedrock Converse
+
+通过 `POST /v1/bedrock/converse`、`POST /v1/bedrock/converse-stream` 或 `POST /v1/bedrock/count-tokens` 调用。客户端使用 Sluice Bearer Key，在 AWS JSON 请求体中加上 `model` 别名。计数使用 `input.converse`。网关使用映射后的模型 ID 或推理配置 ARN 构造路径，并用上游账号执行 SigV4 签名。能力声明为 `bedrock_converse`，按模型选择工具、流式和内联媒体类型。上游 IAM 角色应仅授予所需的模型调用权限。[配置示例](examples/bedrock.toml) · [AWS Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) · [AWS CountTokens](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html)
+
+流式端点返回原生 `application/vnd.amazon.eventstream` 二进制帧。并发名额在流结束、失败或取消时释放。JSON 用量和流式 metadata 进入用量账本，常规输入及缓存读写计入总输入。含缓存写入的请求保留用量和对账记录，费用需要按供应商账单确认。调用方媒体使用内联内容。[AWS ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html) · [AWS 提示词缓存](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
 
 ### OpenAI 协议转换
 
