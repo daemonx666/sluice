@@ -26,7 +26,7 @@ impl SessionKey {
 #[derive(Clone)]
 pub struct Binding {
     pub target: usize,
-    pub account: usize,
+    pub account: String,
     seen: Instant,
 }
 
@@ -59,12 +59,12 @@ impl Sessions {
         Ok(None)
     }
 
-    pub fn bind(&mut self, key: &SessionKey, target: usize, account: usize, now: Instant) {
+    pub fn bind(&mut self, key: &SessionKey, target: usize, account: &str, now: Instant) {
         self.bindings.insert(
             key.clone(),
             Binding {
                 target,
-                account,
+                account: account.to_owned(),
                 seen: now,
             },
         );
@@ -131,7 +131,7 @@ mod tests {
         let now = Instant::now();
         let key = SessionKey::new("team", "chat", "one");
         let mut sessions = Sessions::default();
-        sessions.bind(&key, 2, 1, now);
+        sessions.bind(&key, 2, "account-b", now);
         assert_eq!(sessions.lookup(&key, now).unwrap().unwrap().target, 2);
         assert!(
             sessions

@@ -2,7 +2,9 @@ mod audit;
 mod auth;
 mod capabilities;
 mod config;
+mod credential;
 mod gateway;
+mod probe;
 mod routing;
 mod routing_policy;
 mod stream;
@@ -25,25 +27,67 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_writer(std::io::stderr)
         .init();
     let path = env::var_os("SLUICE_CONFIG").unwrap_or_else(|| "sluice.toml".into());
-    let input = fs::read_to_string(&path)
-        .map_err(|err| format!("could not read configuration {path:?}: {err}"))?;
-    let config: Config = toml::from_str(&input).map_err(|err: toml::de::Error| {
-        format!("invalid TOML configuration at bytes {:?}", err.span())
-    })?;
-    config.validate(|name| env::var(name).is_ok_and(|value| !value.trim().is_empty()))?;
+    let path = std::path::PathBuf::from(path);
+    let config = read_config(&path)?;
     let addr = config.listen;
     let state = Arc::new(gateway::Gateway::new(config)?);
+    #[cfg(unix)]
+    let reload = start_reload(Arc::clone(&state), path)?;
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(event="listening", address=%listener.local_addr()?);
+    let probes = tokio::spawn(probe::run(Arc::clone(&state)));
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/v1/models", get(gateway::models))
         .route("/v1/chat/completions", post(gateway::chat))
         .with_state(state);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            probes.abort();
+            #[cfg(unix)]
+            reload.abort();
+        })
         .await?;
     Ok(())
+}
+
+fn read_config(path: &std::path::Path) -> Result<Config, String> {
+    let input = fs::read_to_string(path).map_err(|_| "could not read SLUICE_CONFIG".to_owned())?;
+    let config: Config = toml::from_str(&input).map_err(|err: toml::de::Error| {
+        format!("invalid TOML configuration at bytes {:?}", err.span())
+    })?;
+    config.validate(|name| env::var(name).is_ok_and(|value| !value.trim().is_empty()))?;
+    Ok(config)
+}
+
+#[cfg(unix)]
+fn start_reload(
+    g: Arc<gateway::Gateway>,
+    path: std::path::PathBuf,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    Ok(tokio::spawn(async move {
+        while signal.recv().await.is_some() {
+            let g = Arc::clone(&g);
+            let path = path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let config = read_config(&path)?;
+                if !g.config.same_non_account_config(&config) {
+                    return Err("non-account configuration changed; restart required".to_string());
+                }
+                g.routing.reload_accounts(&config)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => tracing::info!(event = "accounts_reloaded"),
+                Ok(Err(reason)) => tracing::warn!(event="accounts_reload_failed",%reason),
+                Err(_) => {
+                    tracing::error!(event = "accounts_reload_failed", reason = "worker failed")
+                }
+            }
+        }
+    }))
 }
 
 async fn shutdown() {

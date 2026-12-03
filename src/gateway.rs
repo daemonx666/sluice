@@ -30,10 +30,10 @@ const TOTAL: Duration = Duration::from_secs(90);
 const FIRST: Duration = Duration::from_secs(10);
 
 pub struct Gateway {
-    config: Config,
+    pub(crate) config: Config,
     auth: Auth,
-    routing: Routing,
-    client: reqwest::Client,
+    pub(crate) routing: Routing,
+    pub(crate) client: reqwest::Client,
 }
 
 impl Gateway {
@@ -197,7 +197,6 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         let request = g
             .client
             .post(&candidate.endpoint)
-            .bearer_auth(&candidate.secret)
             .header(
                 header::ACCEPT,
                 if streaming {
@@ -206,8 +205,40 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
                     "application/json"
                 },
             )
-            .json(&input);
-        let response = match timeout_at(first_deadline, request.send()).await {
+            .json(&input)
+            .build();
+        let Ok(mut request) = request else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_request",
+            );
+        };
+        match timeout_at(
+            first_deadline,
+            candidate.credential.authorize(&g.client, &mut request),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(crate::credential::AuthFailure::Rejected)) => {
+                g.routing.backoff(&candidate, Scope::Account, None);
+                audit.attempt("credential_rejected", 401, None);
+                continue;
+            }
+            Ok(Err(crate::credential::AuthFailure::Temporary)) | Err(_) => {
+                g.routing
+                    .backoff(&candidate, Scope::Account, Some(Duration::from_secs(5)));
+                audit.attempt("credential_temporarily_unavailable", 503, Some(5));
+                continue;
+            }
+        }
+        if !g.routing.dispatchable(&candidate) {
+            audit.attempt("account_changed_before_dispatch", 503, None);
+            continue;
+        }
+        let sent_auth = request.headers().get(header::AUTHORIZATION).cloned();
+        let response = match timeout_at(first_deadline, g.client.execute(request)).await {
             Ok(Ok(response)) => response,
             Ok(Err(e)) if e.is_connect() => {
                 g.routing
@@ -227,8 +258,16 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         let status = response.status();
         match status {
             StatusCode::UNAUTHORIZED => {
-                g.routing.backoff(&candidate, Scope::Account, None);
-                audit.attempt("account_unauthorized", 401, None);
+                if candidate
+                    .credential
+                    .authentication_rejected(sent_auth.as_ref())
+                    .await
+                {
+                    g.routing.backoff(&candidate, Scope::Account, None);
+                    audit.attempt("account_unauthorized", 401, None);
+                } else {
+                    audit.attempt("access_token_rejected", 401, None);
+                }
             }
             StatusCode::TOO_MANY_REQUESTS => {
                 let duration = retry_after(response.headers());
@@ -245,6 +284,10 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
                 audit.attempt(reason, 429, Some(duration.as_secs()));
             }
             StatusCode::OK => {
+                candidate
+                    .credential
+                    .authentication_accepted(sent_auth.as_ref())
+                    .await;
                 audit.attempt("accepted", 200, None);
                 return complete(response, audit, alias, streaming, deadline, first_deadline).await;
             }
@@ -284,7 +327,7 @@ fn session_id(headers: &HeaderMap) -> Result<Option<&str>, ()> {
     Ok(Some(text))
 }
 
-fn retry_after(headers: &HeaderMap) -> Duration {
+pub(crate) fn retry_after(headers: &HeaderMap) -> Duration {
     let Some(text) = headers
         .get(header::RETRY_AFTER)
         .and_then(|h| h.to_str().ok())

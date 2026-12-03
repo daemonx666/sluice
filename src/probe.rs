@@ -1,0 +1,308 @@
+use crate::{
+    credential::AuthFailure,
+    gateway::Gateway,
+    routing::{Candidate, Scope},
+};
+use reqwest::StatusCode;
+use serde::Deserialize;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use tokio::{
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
+
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_MODELS: usize = 4096;
+const MAX_MODEL_ID: usize = 256;
+const MAX_CONCURRENT: usize = 16;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeConfig {
+    pub interval_secs: u64,
+    #[serde(default = "default_models_path")]
+    pub models_path: String,
+    #[serde(default)]
+    pub quota_path: Option<String>,
+}
+
+fn default_models_path() -> String {
+    "models".into()
+}
+
+impl ProbeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=86400).contains(&self.interval_secs) {
+            return Err("probe interval_secs must be between 1 and 86400".into());
+        }
+        if !valid_path(&self.models_path)
+            || self.quota_path.as_deref().is_some_and(|p| !valid_path(p))
+        {
+            return Err("probe paths must be safe relative paths".into());
+        }
+        Ok(())
+    }
+}
+
+fn valid_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        })
+}
+
+pub enum ProbeResult {
+    Healthy {
+        models: Vec<String>,
+        remaining: Option<f64>,
+    },
+    Rejected,
+    QuotaUnavailable {
+        models: Vec<String>,
+    },
+    Exhausted {
+        models: Vec<String>,
+    },
+    Temporary,
+    RateLimited {
+        scope: Scope,
+        duration: Duration,
+    },
+}
+
+/// Each upstream has its own schedule; the semaphore bounds total in-flight work.
+pub async fn run(g: Arc<Gateway>) {
+    let limit = Arc::new(Semaphore::new(MAX_CONCURRENT));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (name, upstream) in &g.config.upstreams {
+        let Some(config) = upstream.probe.clone() else {
+            continue;
+        };
+        let name = name.clone();
+        let base_url = upstream.base_url.clone();
+        let g = Arc::clone(&g);
+        let limit = Arc::clone(&limit);
+        tasks.spawn(async move {
+            loop {
+                for candidate in g.routing.probe_candidates(&name) {
+                    let Ok(_permit) = limit.acquire().await else {
+                        return;
+                    };
+                    if !g.routing.probe_current(&candidate) {
+                        continue;
+                    }
+                    let result = timeout(PROBE_TIMEOUT, probe(&g, &candidate, &base_url, &config))
+                        .await
+                        .unwrap_or(ProbeResult::Temporary);
+                    g.routing.apply_probe(&candidate, result);
+                }
+                sleep(Duration::from_secs(config.interval_secs)).await;
+            }
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn probe(
+    g: &Gateway,
+    candidate: &Candidate,
+    base_url: &str,
+    config: &ProbeConfig,
+) -> ProbeResult {
+    let models = match get(g, candidate, base_url, &config.models_path, true).await {
+        Ok(body) => match parse_models(&body) {
+            Some(models) => models,
+            None => return ProbeResult::Temporary,
+        },
+        Err(result) => return result,
+    };
+    let remaining = if let Some(path) = &config.quota_path {
+        let body = match get(g, candidate, base_url, path, false).await {
+            Ok(body) => body,
+            Err(ProbeResult::Temporary) => return ProbeResult::QuotaUnavailable { models },
+            Err(result) => return result,
+        };
+        match parse_quota(&body) {
+            Some(0.0) => return ProbeResult::Exhausted { models },
+            Some(value) => Some(value),
+            None => return ProbeResult::QuotaUnavailable { models },
+        }
+    } else {
+        None
+    };
+    ProbeResult::Healthy { models, remaining }
+}
+
+async fn get(
+    g: &Gateway,
+    candidate: &Candidate,
+    base_url: &str,
+    path: &str,
+    checks_identity: bool,
+) -> Result<Vec<u8>, ProbeResult> {
+    if !valid_path(path) {
+        return Err(ProbeResult::Temporary);
+    }
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), path);
+    let mut request = g
+        .client
+        .get(url)
+        .build()
+        .map_err(|_| ProbeResult::Temporary)?;
+    match candidate
+        .credential
+        .authorize(&g.client, &mut request)
+        .await
+    {
+        Ok(()) => {}
+        Err(AuthFailure::Rejected) => return Err(ProbeResult::Rejected),
+        Err(AuthFailure::Temporary) => return Err(ProbeResult::Temporary),
+    }
+    if !g.routing.probe_current(candidate) {
+        return Err(ProbeResult::Temporary);
+    }
+    let sent_bearer = request
+        .headers()
+        .get(reqwest::header::AUTHORIZATION)
+        .cloned();
+    let mut response = g
+        .client
+        .execute(request)
+        .await
+        .map_err(|_| ProbeResult::Temporary)?;
+    match response.status() {
+        // A separate billing endpoint may require a different permission even when
+        // the same credential successfully listed models immediately beforehand.
+        StatusCode::UNAUTHORIZED if !checks_identity => return Err(ProbeResult::Temporary),
+        StatusCode::UNAUTHORIZED => {
+            return Err(
+                if candidate
+                    .credential
+                    .authentication_rejected(sent_bearer.as_ref())
+                    .await
+                {
+                    ProbeResult::Rejected
+                } else {
+                    ProbeResult::Temporary
+                },
+            );
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            let scope = if response
+                .headers()
+                .get("x-ratelimit-scope")
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"account"))
+            {
+                Scope::Account
+            } else {
+                Scope::Upstream
+            };
+            return Err(ProbeResult::RateLimited {
+                scope,
+                duration: crate::gateway::retry_after(response.headers()),
+            });
+        }
+        status if !status.is_success() => return Err(ProbeResult::Temporary),
+        _ => {}
+    }
+    candidate
+        .credential
+        .authentication_accepted(sent_bearer.as_ref())
+        .await;
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BODY as u64)
+    {
+        return Err(ProbeResult::Temporary);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ProbeResult::Temporary)? {
+        if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
+            return Err(ProbeResult::Temporary);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[derive(Deserialize)]
+struct ModelList {
+    data: Vec<Model>,
+}
+#[derive(Deserialize)]
+struct Model {
+    id: String,
+}
+fn parse_models(body: &[u8]) -> Option<Vec<String>> {
+    let list: ModelList = serde_json::from_slice(body).ok()?;
+    if list.data.len() > MAX_MODELS {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for model in list.data {
+        if model.id.is_empty()
+            || model.id.len() > MAX_MODEL_ID
+            || model.id.trim() != model.id
+            || model.id.chars().any(char::is_control)
+        {
+            return None;
+        }
+        if seen.insert(model.id.clone()) {
+            result.push(model.id);
+        }
+    }
+    Some(result)
+}
+#[derive(Deserialize)]
+struct Quota {
+    remaining: f64,
+}
+fn parse_quota(body: &[u8]) -> Option<f64> {
+    let value = serde_json::from_slice::<Quota>(body).ok()?.remaining;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paths_are_relative_and_cannot_escape() {
+        for path in ["models", "billing/quota", "v1.2/models"] {
+            assert!(valid_path(path));
+        }
+        for path in [
+            "",
+            "/models",
+            "//host/x",
+            "https://host",
+            "../models",
+            "a/../b",
+            "a/%2e%2e/b",
+            "a?x=1",
+            "a#b",
+            "a\\b",
+            "a//b",
+        ] {
+            assert!(!valid_path(path), "{path}");
+        }
+    }
+    #[test]
+    fn bounded_models_and_quota_are_validated() {
+        assert_eq!(
+            parse_models(br#"{"data":[{"id":"a"},{"id":"a"},{"id":"b"}]}"#),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert!(parse_models(br#"{"data":[{"id":""}]}"#).is_none());
+        assert_eq!(parse_quota(br#"{"remaining":0}"#), Some(0.0));
+        assert!(parse_quota(br#"{"remaining":-1}"#).is_none());
+        assert!(parse_quota(br#"{"remaining":"10"}"#).is_none());
+    }
+}

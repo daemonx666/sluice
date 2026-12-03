@@ -1,4 +1,4 @@
-use crate::capabilities::Profile;
+use crate::{capabilities::Profile, credential::AccountSpec, probe::ProbeConfig};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ pub struct Config {
     pub callers: BTreeMap<String, Caller>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub upstream: String,
@@ -36,12 +36,13 @@ fn default_weight() -> NonZeroU16 {
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     pub base_url: String,
-    pub accounts: BTreeMap<String, String>,
+    pub accounts: BTreeMap<String, AccountSpec>,
+    pub probe: Option<ProbeConfig>,
     #[serde(default)]
     pub models: BTreeMap<String, Profile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Caller {
     pub key_env: String,
@@ -57,6 +58,18 @@ fn valid_env_name(value: &str) -> bool {
 }
 
 impl Config {
+    pub fn same_non_account_config(&self, other: &Self) -> bool {
+        self.listen == other.listen
+            && self.models == other.models
+            && self.callers == other.callers
+            && self.upstreams.len() == other.upstreams.len()
+            && self.upstreams.iter().all(|(name, a)| {
+                other.upstreams.get(name).is_some_and(|b| {
+                    a.base_url == b.base_url && a.models == b.models && a.probe == b.probe
+                })
+            })
+    }
+
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
         if self.models.is_empty() || self.upstreams.is_empty() {
             return Err("models and upstreams must both have entries".into());
@@ -85,12 +98,18 @@ impl Config {
             if upstream.accounts.is_empty() {
                 return Err(format!("upstreams.{name}.accounts is empty"));
             }
-            for (account, variable) in &upstream.accounts {
-                if !valid_id(account) || !valid_env_name(variable) || !has_secret(variable) {
-                    return Err(format!(
-                        "missing or invalid credential for upstreams.{name}.accounts.{account}"
-                    ));
+            if let Some(probe) = &upstream.probe {
+                probe
+                    .validate()
+                    .map_err(|e| format!("upstreams.{name}.probe: {e}"))?;
+            }
+            for (account, spec) in &upstream.accounts {
+                if !valid_id(account) {
+                    return Err(format!("invalid account ID in upstreams.{name}"));
                 }
+                spec.validate(&has_secret).map_err(|_| {
+                    format!("missing or invalid credential for upstreams.{name}.accounts.{account}")
+                })?;
             }
         }
         for (alias, targets) in &self.models {
@@ -254,6 +273,17 @@ mod tests {
                 .validate(|_| true)
                 .unwrap_err()
                 .contains("mixed profiled and legacy")
+        );
+    }
+
+    #[test]
+    fn lifecycle_example_needs_only_enabled_account_secrets() {
+        let config: Config =
+            toml::from_str(include_str!("../examples/account-lifecycle.toml")).unwrap();
+        assert!(
+            config
+                .validate(|key| matches!(key, "SLUICE_PRIMARY_KEY" | "SLUICE_CALLER_KEY"))
+                .is_ok()
         );
     }
 

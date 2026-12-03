@@ -1,0 +1,201 @@
+use super::{Account, Candidate, Cooldown, Routing, Scope};
+use crate::{
+    config::{Config, Upstream as UpstreamConfig},
+    credential::Credential,
+    probe::ProbeResult,
+};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
+
+impl Account {
+    pub(super) fn new(name: &str, credential: Option<Arc<Credential>>) -> Self {
+        Self {
+            name: name.into(),
+            credential,
+            rejected: false,
+            exhausted: false,
+            probe_version: 0,
+            last_probe: None,
+            models: Vec::new(),
+            cooldown: None,
+        }
+    }
+    pub(super) fn candidate(
+        &self,
+        upstream: &str,
+        endpoint: &str,
+        model: &str,
+    ) -> Option<Candidate> {
+        Some(Candidate {
+            upstream: upstream.into(),
+            account: self.name.clone(),
+            endpoint: endpoint.into(),
+            model: model.into(),
+            credential: Arc::clone(self.credential.as_ref()?),
+            probe_version: self.probe_version,
+        })
+    }
+    pub(super) fn matches(&self, c: &Candidate) -> bool {
+        self.name == c.account
+            && self
+                .credential
+                .as_ref()
+                .is_some_and(|v| Arc::ptr_eq(v, &c.credential))
+    }
+}
+
+pub(super) fn load_accounts(name: &str, upstream: &UpstreamConfig) -> Result<Vec<Account>, String> {
+    upstream
+        .accounts
+        .iter()
+        .map(|(id, spec)| {
+            let cred = spec
+                .enabled()
+                .then(|| spec.load())
+                .transpose()
+                .map_err(|_| format!("could not load upstreams.{name}.accounts.{id}"))?
+                .map(Arc::new);
+            Ok(Account::new(id, cred))
+        })
+        .collect()
+}
+
+impl Routing {
+    pub fn reload_accounts(&self, config: &Config) -> Result<(), String> {
+        // Read every source before taking the routing lock or changing any live account.
+        let mut loaded = BTreeMap::new();
+        for (name, upstream) in &config.upstreams {
+            loaded.insert(name, load_accounts(name, upstream)?);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, accounts) in loaded {
+            let pool = state
+                .upstreams
+                .get_mut(name)
+                .expect("unchanged upstream topology");
+            let next_id = pool.accounts.get(pool.next).map(|a| a.name.clone());
+            let mut previous: BTreeMap<_, _> = std::mem::take(&mut pool.accounts)
+                .into_iter()
+                .map(|a| (a.name.clone(), a))
+                .collect();
+            for mut new in accounts {
+                let old = previous.remove(&new.name);
+                if let Some(old) = old {
+                    let same = match (&old.credential, &new.credential) {
+                        (Some(a), Some(b)) => a.equivalent(b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same {
+                        pool.accounts.push(old);
+                        continue;
+                    }
+                    // A key rotation does not reset an active rate limit or a confirmed zero balance.
+                    new.cooldown = old.cooldown;
+                    new.exhausted = old.exhausted;
+                }
+                tracing::info!(event="account_changed",upstream=%name,account=%new.name,enabled=new.credential.is_some());
+                pool.accounts.push(new);
+            }
+            for id in previous.keys() {
+                tracing::info!(event="account_removed",upstream=%name,account=%id);
+            }
+            pool.next = next_id
+                .and_then(|id| pool.accounts.iter().position(|a| a.name == id))
+                .unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    pub fn probe_candidates(&self, name: &str) -> Vec<Candidate> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &state.upstreams[name];
+        let now = Instant::now();
+        if pool.cooldown.is_some_and(|c| c.active(now)) {
+            return Vec::new();
+        }
+        pool.accounts
+            .iter()
+            .filter(|a| !a.rejected && !a.cooldown.is_some_and(|c| c.active(now)))
+            .filter_map(|a| a.candidate(name, &pool.endpoint, ""))
+            .collect()
+    }
+
+    pub fn dispatchable(&self, c: &Candidate) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &state.upstreams[&c.upstream];
+        let now = Instant::now();
+        !pool.cooldown.is_some_and(|v| v.active(now))
+            && pool.accounts.iter().any(|a| {
+                a.matches(c)
+                    && !a.rejected
+                    && !a.exhausted
+                    && !a.cooldown.is_some_and(|v| v.active(now))
+            })
+    }
+    pub fn probe_current(&self, c: &Candidate) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &state.upstreams[&c.upstream];
+        let now = Instant::now();
+        !pool.cooldown.is_some_and(|v| v.active(now))
+            && pool.accounts.iter().any(|a| {
+                a.matches(c)
+                    && !a.rejected
+                    && a.probe_version == c.probe_version
+                    && !a.cooldown.is_some_and(|v| v.active(now))
+            })
+    }
+
+    pub fn apply_probe(&self, c: &Candidate, result: ProbeResult) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = state
+            .upstreams
+            .get_mut(&c.upstream)
+            .expect("probe upstream");
+        let Some(a) = pool.accounts.iter_mut().find(|a| a.matches(c)) else {
+            return;
+        };
+        if a.probe_version != c.probe_version || a.rejected {
+            return;
+        }
+        let (outcome, models, remaining) = match result {
+            ProbeResult::Healthy { models, remaining } => {
+                a.exhausted = false;
+                ("healthy", Some(models), remaining)
+            }
+            ProbeResult::Exhausted { models } => {
+                a.exhausted = true;
+                ("exhausted", Some(models), Some(0.0))
+            }
+            ProbeResult::Rejected => {
+                a.rejected = true;
+                ("rejected", None, None)
+            }
+            ProbeResult::Temporary => ("temporary", None, None),
+            ProbeResult::QuotaUnavailable { models } => ("quota_unavailable", Some(models), None),
+            ProbeResult::RateLimited { scope, duration } => {
+                let cooldown = Instant::now()
+                    .checked_add(duration)
+                    .map_or(Cooldown::Indefinite, Cooldown::Until);
+                let slot = match scope {
+                    Scope::Account => &mut a.cooldown,
+                    Scope::Upstream => &mut pool.cooldown,
+                };
+                *slot = Some(slot.map_or(cooldown, |previous| previous.longer(cooldown)));
+                ("rate_limited", None, None)
+            }
+        };
+        a.probe_version = a.probe_version.wrapping_add(1);
+        if let Some(mut models) = models {
+            models.sort_unstable();
+            if a.models != models {
+                tracing::info!(event="models_discovered",upstream=%c.upstream,account=%c.account,models=?models);
+                a.models = models;
+            }
+        }
+        tracing::info!(event="account_probe",upstream=%c.upstream,account=%c.account,outcome,remaining,model_count=a.models.len());
+        if a.last_probe != Some(outcome) && (a.last_probe.is_some() || outcome != "healthy") {
+            tracing::warn!(event="account_alert",upstream=%c.upstream,account=%c.account,previous=a.last_probe,outcome);
+        }
+        a.last_probe = Some(outcome);
+    }
+}

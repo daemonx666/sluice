@@ -1,10 +1,12 @@
+mod lifecycle;
 use crate::{
     capabilities::Requirements,
     config::Config,
+    credential::Credential,
     routing_policy::{Choice, SessionKey, Sessions, weighted},
 };
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Candidate {
@@ -12,7 +14,8 @@ pub struct Candidate {
     pub account: String,
     pub model: String,
     pub endpoint: String,
-    pub secret: String,
+    pub credential: Arc<Credential>,
+    probe_version: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -45,7 +48,12 @@ impl Cooldown {
 
 struct Account {
     name: String,
-    secret: String,
+    credential: Option<Arc<Credential>>,
+    rejected: bool,
+    exhausted: bool,
+    probe_version: u64,
+    last_probe: Option<&'static str>,
+    models: Vec<String>,
     cooldown: Option<Cooldown>,
 }
 
@@ -91,7 +99,7 @@ impl Upstream {
     fn choose_account(
         &self,
         name: &str,
-        bound: Option<usize>,
+        bound: Option<&str>,
         shared_context: bool,
         now: Instant,
         tried: &HashSet<(String, String)>,
@@ -101,13 +109,18 @@ impl Upstream {
         }
         let available = |index: usize| {
             let account = &self.accounts[index];
-            !account.cooldown.is_some_and(|c| c.active(now))
+            account.credential.is_some()
+                && !account.rejected
+                && !account.exhausted
+                && !account.cooldown.is_some_and(|c| c.active(now))
                 && !tried
                     .iter()
                     .any(|(upstream, id)| upstream == name && id == &account.name)
         };
-        if let Some(index) = bound {
-            if available(index) {
+        if let Some(name) = bound {
+            if let Some(index) = self.accounts.iter().position(|a| a.name == name)
+                && available(index)
+            {
                 return Ok((index, true));
             }
             if !shared_context {
@@ -120,6 +133,19 @@ impl Upstream {
             if available(index) {
                 return Ok((index, false));
             }
+        }
+        if self.accounts.iter().all(|a| a.credential.is_none()) {
+            return Err("accounts_disabled");
+        }
+        if self
+            .accounts
+            .iter()
+            .all(|a| a.credential.is_none() || a.rejected)
+        {
+            return Err("credentials_rejected");
+        }
+        if self.accounts.iter().any(|a| a.exhausted) {
+            return Err("account_quota_exhausted");
         }
         if self
             .accounts
@@ -137,22 +163,7 @@ impl Routing {
     pub fn new(config: &Config) -> Result<Self, String> {
         let mut upstreams = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
-            let mut accounts = Vec::with_capacity(upstream.accounts.len());
-            for (account, variable) in &upstream.accounts {
-                let secret = std::env::var(variable).map_err(|_| {
-                    format!("missing credential for upstreams.{name}.accounts.{account}")
-                })?;
-                if secret.trim().is_empty() {
-                    return Err(format!(
-                        "missing credential for upstreams.{name}.accounts.{account}"
-                    ));
-                }
-                accounts.push(Account {
-                    name: account.clone(),
-                    secret,
-                    cooldown: None,
-                });
-            }
+            let accounts = lifecycle::load_accounts(name, upstream)?;
             upstreams.insert(
                 name.clone(),
                 Upstream {
@@ -218,7 +229,10 @@ impl Routing {
             }
             context_compatible = true;
             let pool = &state.upstreams[&target.upstream];
-            let bound = binding.as_ref().filter(|_| same_target).map(|b| b.account);
+            let bound = binding
+                .as_ref()
+                .filter(|_| same_target)
+                .map(|b| b.account.as_str());
             let (account, affinity_hit) =
                 match pool.choose_account(&target.upstream, bound, shared_context, now, tried) {
                     Ok(selected) => selected,
@@ -267,17 +281,13 @@ impl Routing {
             pool.next = (selected.account + 1) % pool.accounts.len();
         }
         let account = &pool.accounts[selected.account];
-        let candidate = Candidate {
-            upstream: target.upstream.clone(),
-            account: account.name.clone(),
-            model: target.model.clone(),
-            endpoint: pool.endpoint.clone(),
-            secret: account.secret.clone(),
-        };
+        let candidate = account
+            .candidate(&target.upstream, &pool.endpoint, &target.model)
+            .expect("eligible account has credentials");
         if let Some(key) = &request.session {
             state
                 .sessions
-                .bind(key, selected.target, selected.account, now);
+                .bind(key, selected.target, &candidate.account, now);
         }
         Decision {
             candidate: Ok(candidate),
@@ -294,18 +304,21 @@ impl Routing {
         let Some(upstream) = state.upstreams.get_mut(&candidate.upstream) else {
             return;
         };
+        let Some(account) = upstream.accounts.iter_mut().find(|a| a.matches(candidate)) else {
+            return;
+        };
+        account.probe_version = account.probe_version.wrapping_add(1);
+        if matches!(scope, Scope::Account) && duration.is_none() {
+            if !account.rejected {
+                tracing::warn!(event="account_alert", upstream=%candidate.upstream, account=%candidate.account,
+                    outcome="rejected", source="request");
+            }
+            account.rejected = true;
+            return;
+        }
         let slot = match scope {
             Scope::Upstream => &mut upstream.cooldown,
-            Scope::Account => {
-                let Some(account) = upstream
-                    .accounts
-                    .iter_mut()
-                    .find(|a| a.name == candidate.account)
-                else {
-                    return;
-                };
-                &mut account.cooldown
-            }
+            Scope::Account => &mut account.cooldown,
         };
         *slot = Some(slot.map_or(cooldown, |previous| previous.longer(cooldown)));
     }
@@ -344,10 +357,8 @@ accounts = { c = "unused" }
                         accounts: upstream
                             .accounts
                             .keys()
-                            .map(|name| Account {
-                                name: name.clone(),
-                                secret: "test-secret".into(),
-                                cooldown: None,
+                            .map(|name| {
+                                Account::new(name, Some(Arc::new(Credential::fixture_bearer())))
                             })
                             .collect(),
                         next: 0,
@@ -374,6 +385,53 @@ accounts = { c = "unused" }
             requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
             session: None,
         }
+    }
+
+    #[test]
+    fn late_probe_cannot_clear_a_new_passive_rejection() {
+        let (routing, config) = fixture();
+        let selected = routing
+            .next(&plain(&config), &HashSet::new())
+            .candidate
+            .unwrap();
+        let snapshot = routing.probe_candidates("first").remove(0);
+        routing.backoff(&selected, Scope::Account, None);
+        routing.apply_probe(
+            &snapshot,
+            crate::probe::ProbeResult::Healthy {
+                models: vec!["m1".into()],
+                remaining: Some(2.0),
+            },
+        );
+        assert!(!routing.probe_current(&snapshot));
+        assert!(!routing.dispatchable(&selected));
+        let alternate = routing
+            .next(&plain(&config), &HashSet::new())
+            .candidate
+            .unwrap();
+        assert_ne!(alternate.account, selected.account);
+    }
+
+    #[test]
+    fn temporary_probe_error_preserves_last_confirmed_zero_quota() {
+        let (routing, _) = fixture();
+        let selected = routing.probe_candidates("first").remove(0);
+        routing.apply_probe(
+            &selected,
+            crate::probe::ProbeResult::Exhausted { models: vec![] },
+        );
+        let snapshot = routing.probe_candidates("first").remove(0);
+        routing.apply_probe(&snapshot, crate::probe::ProbeResult::Temporary);
+        assert!(!routing.dispatchable(&selected));
+        let fresh = routing.probe_candidates("first").remove(0);
+        routing.apply_probe(
+            &fresh,
+            crate::probe::ProbeResult::Healthy {
+                models: vec![],
+                remaining: Some(1.0),
+            },
+        );
+        assert!(routing.dispatchable(&selected));
     }
 
     #[test]

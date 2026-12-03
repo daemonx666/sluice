@@ -29,10 +29,22 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 - `priority` 越小越优先，省略时取候选在列表中的位置，从 0 开始。同级可用目标按正整数 `weight` 平滑加权轮询，默认权重为 1。需要分流的目标应显式设置相同的优先级。
 - 客户端可在对话请求中提供 `X-Sluice-Session`，长度为 1–128，字符为字母、数字或 `-._~`。绑定按调用方和公开别名隔离，首次选择时固定目标与账号，命中的会话复用原账号。该标识仅供网关使用。
 - 默认仅原账号可接续会话。管理员确认目标和相关账号的上下文可互通时，可给它们配置同一个 `context_group`。原绑定仍可用时继续使用；需要切换时只在该组内选择满足请求的目标与账号。单实例同时保存最多 4096 个绑定，空闲 30 分钟后过期；重启后重新绑定。
-- 每个上游内部在可用账号间轮询。401 暂停该账号，凭证更新后重启恢复。429 携带上游明确约定的 `X-RateLimit-Scope: account` 时只冷却该账号，其他 429 冷却整个上游。遵循 `Retry-After` 秒数或 HTTP 日期，缺失或无效时默认 30 秒。
+- 每个上游内部在可用账号间轮询。Bearer 或签名凭证被上游明确以 401 拒绝时暂停该账号；更换凭证并重载即可恢复。OAuth 的首次 401 失效当前缓存令牌，后续请求重新刷新。429 携带上游明确约定的 `X-RateLimit-Scope: account` 时只冷却该账号，其他 429 冷却整个上游。遵循 `Retry-After` 秒数或 HTTP 日期，缺失或无效时默认 30 秒。
 - 建连失败暂时避开该上游 5 秒。每个请求最多尝试 4 个不同的上游账号，按能力、会话约束和优先级选择备用目标。超时、其他结果不明的传输失败、5xx 和已经开始的流都终止当前请求。
 - 单请求总时限 90 秒，每次尝试首包时限 10 秒，SSE 空闲时限 10 秒。请求上限 8 MiB，普通响应上限 16 MiB，单个 SSE 事件上限 1 MiB。
-- 配置、权限和密钥在重启时生效。轮询与冷却由进程内的并发请求共享，重启后重新初始化。使用 SIGTERM 或 Ctrl-C 停止接收新请求并等待已有连接收尾。
+- 账号清单和密钥支持 Unix SIGHUP 重载，路由、调用方权限及探测计划变更后重启生效。轮询与冷却由进程内的并发请求共享，重启后重新初始化。使用 SIGTERM 或 Ctrl-C 停止接收新请求并等待已有连接收尾。
+
+## 上游账号管理与探测
+
+[完整配置示例](examples/account-lifecycle.toml)涵盖环境变量 Key、文件 Key、已授权 OAuth refresh token 及 AWS SigV4。保留现有的简写账号配置即可沿用原行为。
+
+- 在 `accounts` 增加或移除账号 ID，或用 `enabled = false` 暂停账号。停用的账号无需加载其秘密。账号 ID 表示同一身份；已有会话按 ID 保持绑定。修改挂载的 `key_file` 后发送 SIGHUP；进程环境变量的值随进程启动，重载可切换到另一个已注入的变量名。
+- Unix 部署通过进程管理器向 Sluice 主进程发送 SIGHUP。进程首先读取并验证整份配置和所有启用的凭证，再原子更新账号池。成功记录 `accounts_reloaded`，失败记录 `accounts_reload_failed` 并保留当前状态。更改监听地址、上游 URL、探测路径或调用方权限时需重启。Windows 可通过重启应用配置变更。
+- OAuth 需要已授权的 refresh token。客户端密钥可选；配置 confidential client 时使用 HTTP Basic。访问令牌缓存在内存，同一账号的并发请求共用一次刷新。会轮换 refresh token 的供应商应使用 Unix 绝对路径 `refresh_token_file`，由单个实例独占可写目录，通过 0600 临时文件原子替换。环境变量方式 `refresh_token_env` 的轮换结果仅保存在进程内。如果授权服务已消费旧令牌但在网络中断后无法取回新令牌，需要重新授权。令牌端点必须使用 HTTPS，loopback 可用 HTTP 做本地验收。[OAuth 刷新协议](https://datatracker.ietf.org/doc/html/rfc6749#section-6)
+- SigV4 按配置的区域、服务、HTTP 方法、路径和请求体签名，支持临时 AWS session token。上游仍需提供兼容的 Chat Completions 接口；例如通过启用 IAM 的 API Gateway 暴露该接口。[AWS IAM 调用授权](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-access-control-iam.html)
+- 仅配置了 `probe` 的上游会发出探测。每个启用账号使用自己的凭证 GET 模型列表（默认相对路径 `models`，读取 `data[].id`）。配置 `quota_path` 时再读取同源接口的 `{"remaining": 10}`，数值单位由供应商定义。余额为零时路由暂停选择该账号，继续探测，恢复正余额后重新可用。对于没有该格式接口的供应商，省略 `quota_path`。
+- 探测间隔可设 1–86400 秒，单次最多 10 秒，全进程最多 16 个探测并发。429 遵循已有账号级/上游级退避。临时连接错误、服务端错误和探测端点权限不足会标记探测异常，同时保留最后确认的配额状态。模型探测成功但配额接口缺少权限时，记录 `quota_unavailable` 并保留模型发现结果。模型发现记录进日志，发布别名及调用方权限仍由管理员配置。
+- `account_probe` 记录结果和剩余配额，`models_discovered` 记录模型列表变更，`account_alert` 标记异常/恢复转换。可由日志平台订阅这些事件；`/healthz` 用于服务进程探活。
 
 ## 用量与排障
 
@@ -52,6 +64,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo build --locked
 python3 tests/gateway_e2e.py
+python3 tests/account_lifecycle.py
+python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0
 /tmp/sluice-openai-sdk-venv/bin/python tests/openai_client.py

@@ -1,0 +1,29 @@
+listen = "127.0.0.1:8787"
+
+[models]
+team-chat = [{ upstream = "primary", model = "example-chat" }]
+
+signed-chat = [{ upstream = "aws", model = "signed-model" }]
+
+[upstreams.primary]
+base_url = "https://gateway.example/v1"
+
+[upstreams.primary.accounts]
+# The legacy form reads a bearer API key from the process environment.
+team-a = "SLUICE_PRIMARY_KEY"
+team-b = { enabled = false, key_file = "/run/secrets/sluice/team-b.key" }
+delegated = { enabled = false, type = "oauth", token_url = "https://identity.example/oauth/token", client_id = "team-gateway", client_secret_env = "SLUICE_OAUTH_CLIENT_SECRET", refresh_token_file = "/run/secrets/sluice/refresh-token" }
+
+[upstreams.primary.probe]
+interval_secs = 60
+models_path = "models"
+quota_path = "quota"
+
+[upstreams.aws]
+base_url = "https://example.execute-api.us-east-1.amazonaws.com/v1"
+[upstreams.aws.accounts]
+iam = { enabled = false, type = "aws_sigv4", region = "us-east-1", service = "execute-api", access_key_env = "SLUICE_AWS_ACCESS_KEY_ID", secret_key_env = "SLUICE_AWS_SECRET_ACCESS_KEY", session_token_env = "SLUICE_AWS_SESSION_TOKEN" }
+
+[callers.team]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat", "signed-chat"]
