@@ -46,6 +46,10 @@ impl Auth {
         if key.is_empty() || bearer.next().is_some() || api_keys.next().is_some() {
             return None;
         }
+        self.identify_key(key)
+    }
+
+    pub fn identify_key(&self, key: &str) -> Option<&str> {
         self.credentials
             .iter()
             .find(|(_, expected)| expected == key)

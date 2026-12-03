@@ -1,3 +1,5 @@
+mod admin_http;
+mod admin_state;
 mod audit;
 mod auth;
 mod bridge;
@@ -39,7 +41,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let path = std::path::PathBuf::from(path);
     let config = read_config(&path)?;
     let addr = config.listen;
-    let state = Arc::new(gateway::Gateway::new(config)?);
+    let mut gateway = gateway::Gateway::new(config)?;
+    if gateway.management.is_some() {
+        gateway.admin_state = Some(admin_state::AdminState::new(path.clone()));
+    }
+    let state = Arc::new(gateway);
     #[cfg(unix)]
     let reload = start_reload(Arc::clone(&state), path)?;
     let listener = TcpListener::bind(addr).await?;
@@ -48,6 +54,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let usage = state.usage.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/admin", get(admin_http::console))
+        .route("/admin/", get(admin_http::console))
+        .route("/admin/console.css", get(admin_http::console))
+        .route("/admin/console.js", get(admin_http::console))
+        .route("/admin/v1/status", get(admin_http::status))
+        .route("/admin/v1/usage", get(admin_http::usage))
+        .route("/admin/v1/config/preview", post(admin_http::preview))
+        .route("/admin/v1/config/apply", post(admin_http::apply))
+        .route("/admin/v1/config/rollback", post(admin_http::rollback))
         .route("/v1/models", get(gateway::models))
         .route("/v1/usage", get(usage_http::list))
         .route("/v1/usage/export", get(usage_http::export))
@@ -83,7 +98,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 fn read_config(path: &std::path::Path) -> Result<Config, String> {
     let input = fs::read_to_string(path).map_err(|_| "could not read SLUICE_CONFIG".to_owned())?;
-    let config: Config = toml::from_str(&input).map_err(|err: toml::de::Error| {
+    parse_config(&input)
+}
+
+fn parse_config(input: &str) -> Result<Config, String> {
+    let config: Config = toml::from_str(input).map_err(|err: toml::de::Error| {
         format!("invalid TOML configuration at bytes {:?}", err.span())
     })?;
     config.validate(|name| env::var(name).is_ok_and(|value| !value.trim().is_empty()))?;
@@ -101,6 +120,9 @@ fn start_reload(
             let g = Arc::clone(&g);
             let path = path.clone();
             let result = tokio::task::spawn_blocking(move || {
+                if let Some(state) = &g.admin_state {
+                    return state.reload(&g);
+                }
                 let config = read_config(&path)?;
                 if !g.config.same_non_account_config(&config) {
                     return Err("non-account configuration changed; restart required".to_string());

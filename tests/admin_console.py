@@ -1,0 +1,134 @@
+"""Local browser acceptance: /tmp/sluice-openai-sdk-venv/bin/python tests/admin_console.py"""
+import json
+import os
+import unittest
+
+import admin_api as fixture
+
+OPERATOR, VIEWER = fixture.OPERATOR, fixture.VIEWER
+from playwright.sync_api import sync_playwright, expect
+
+
+class AdminConsole(unittest.TestCase):
+    setUp = fixture.AdminAPI.setUp
+    stop_server = fixture.AdminAPI.stop_server
+    stop_process = fixture.AdminAPI.stop_process
+    start_process = fixture.AdminAPI.start_process
+    request = fixture.AdminAPI.request
+    chat = fixture.AdminAPI.chat
+    usage = fixture.AdminAPI.usage
+    wait_row = fixture.AdminAPI.wait_row
+
+    def browser(self, viewport=None):
+        playwright = sync_playwright().start()
+        self.addCleanup(playwright.stop)
+        chrome = os.environ.get("SLUICE_TEST_CHROME")
+        browser = playwright.chromium.launch(headless=True, **({"executable_path": chrome} if chrome else {}))
+        self.addCleanup(browser.close)
+        page = browser.new_page(viewport=viewport or {"width": 1280, "height": 900})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" and "Failed to load resource" not in message.text else None)
+        page.goto(f"http://127.0.0.1:{self.port}/admin", wait_until="networkidle")
+        expect(page).to_have_title("Sluice 运维台")
+        return page, errors
+
+    def login(self, page, key, expected=200):
+        page.locator("#admin-key").fill(key)
+        with page.expect_response(lambda r: "/admin/v1/status" in r.url) as pending:
+            page.get_by_role("button", name="连接", exact=True).click()
+        self.assertEqual(pending.value.status, expected)
+        if expected == 200:
+            expect(page.locator("#accounts")).to_be_visible()
+
+    def assert_no_saved_secret(self, page, secret):
+        storage = page.evaluate("""() => JSON.stringify({local: {...localStorage}, session: {...sessionStorage}, cookies: document.cookie})""")
+        self.assertNotIn(secret, storage)
+
+    def test_invalid_viewer_usage_signout_and_no_persisted_key(self):
+        page, errors = self.browser()
+        self.login(page, "incorrect-test-key", 401)
+        self.assert_no_saved_secret(page, "incorrect-test-key")
+        self.login(page, VIEWER)
+        expect(page.locator("#accounts")).to_contain_text("provider")
+        status, headers, _ = self.chat()
+        self.assertEqual(status, 200)
+        self.wait_row(headers["x-request-id"])
+        page.locator("#usage-caller").select_option("a")
+        with page.expect_response(lambda r: "/admin/v1/usage" in r.url) as pending:
+            page.locator("#usage-query").click()
+        self.assertEqual(pending.value.status, 200)
+        expect(page.locator("#usage-table")).to_contain_text(headers["x-request-id"])
+        cells = page.locator("#usage-table tbody tr").first.locator("td")
+        expect(cells.nth(2)).to_have_text("3")
+        expect(cells.nth(3)).to_have_text("2")
+        for selector in ("#config-preview", "#config-apply", "#config-rollback"):
+            expect(page.locator(selector)).not_to_be_visible()
+        self.assert_no_saved_secret(page, VIEWER)
+        page.locator("#signout").click()
+        expect(page.locator("#admin-key")).to_be_visible()
+        self.assert_no_saved_secret(page, VIEWER)
+        page.reload(wait_until="networkidle")
+        expect(page.locator("#admin-key")).to_have_value("")
+        self.assertEqual(errors, [])
+
+    def test_operator_preview_apply_confirm_and_rollback(self):
+        page, errors = self.browser()
+        self.login(page, OPERATOR)
+        original = self.path.read_text()
+        changed = original.replace('a = "USAGE_ACCOUNT_A"', 'b = "USAGE_ACCOUNT_B"')
+        self.assertNotEqual(original, changed)
+        page.locator("#config-toml").fill(changed)
+        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/preview")) as pending:
+            page.locator("#config-preview").click()
+        self.assertEqual(pending.value.status, 200)
+        self.assertEqual(self.path.read_text(), original)
+        dialog = page.locator("#confirm")
+        page.locator("#config-apply").click()
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name="取消").click()
+        expect(dialog).not_to_be_visible()
+        self.assertEqual(self.path.read_text(), original)
+        page.locator("#config-apply").click()
+        expect(dialog).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(dialog).not_to_be_visible()
+        self.assertEqual(self.path.read_text(), original)
+        page.locator("#config-apply").click()
+        expect(dialog).to_be_visible()
+        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/apply")) as pending:
+            dialog.get_by_role("button", name="确认").click()
+        self.assertEqual(pending.value.status, 200)
+        expect(page.locator("#config-result")).to_have_text("配置已应用。")
+        self.assertEqual(self.path.read_text(), changed)
+        page.locator("#config-rollback").click()
+        expect(dialog).to_be_visible()
+        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/rollback")) as pending:
+            dialog.get_by_role("button", name="确认").click()
+        self.assertEqual(pending.value.status, 200)
+        expect(page.locator("#config-result")).to_have_text("配置已回滚。")
+        self.assertEqual(self.path.read_text(), original)
+        self.assert_no_saved_secret(page, OPERATOR)
+        self.assertEqual(errors, [])
+
+    def test_mobile_and_xss_in_account_data(self):
+        page, errors = self.browser({"width": 375, "height": 812})
+        payload = '<img src=x onerror="window.__sluice_xss=1">'
+        def replace_account(route):
+            response = route.fetch()
+            data = response.json()
+            data["accounts"][0]["account"] = payload
+            route.fulfill(response=response, body=json.dumps(data), headers={**response.headers, "content-type": "application/json"})
+        page.route("**/admin/v1/status", replace_account)
+        self.login(page, VIEWER)
+        expect(page.locator("#accounts")).to_contain_text(payload)
+        self.assertIsNone(page.evaluate("window.__sluice_xss"))
+        self.assertEqual(page.locator("#accounts img").count(), 0)
+        dimensions = page.evaluate("""() => ({scroll: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth})""")
+        self.assertLessEqual(dimensions["scroll"], dimensions["viewport"])
+        self.assertEqual(errors, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

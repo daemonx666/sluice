@@ -39,6 +39,8 @@ pub struct Gateway {
     pub(crate) auth: Auth,
     pub(crate) usage: Option<crate::usage_store::Store>,
     pub(crate) budget_admin: Option<String>,
+    pub(crate) management: Option<crate::admin_http::AdminAuth>,
+    pub(crate) admin_state: Option<crate::admin_state::AdminState>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
     response_locks: ResponseLocks,
@@ -80,6 +82,11 @@ impl Gateway {
                 return Err("budget administrator credential matches a caller credential".into());
             }
         }
+        let management = config
+            .management
+            .as_ref()
+            .map(|cfg| crate::admin_http::AdminAuth::load(cfg, &auth, budget_admin.as_deref()))
+            .transpose()?;
         let response_store = config
             .response_store
             .as_ref()
@@ -96,6 +103,8 @@ impl Gateway {
             auth,
             usage,
             budget_admin,
+            management,
+            admin_state: None,
             pricing,
             response_store,
             response_locks: ResponseLocks::default(),

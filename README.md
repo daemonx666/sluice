@@ -154,6 +154,32 @@ reservation_micros = 100000
 
 管理员通过独立 Bearer Key 调用 `POST /admin/usage/reconciliations`，在核对上游记录后传入请求 ID、唯一引用、币种和确认金额。相同引用与相同参数可幂等重试，冲突返回 409。用量历史保留原估算，预算账本记录对账金额。配置中的管理员 Key 必须与调用方 Key 不同。
 
+## 管理 API 与运维台
+
+启用管理配置后可打开 `/admin`，用管理员 Key 登录。运维台展示模型路由、上游账号及最近探测、调用方授权和用量。Operator 可预览 TOML、确认应用或回滚账号配置。浏览器仅在当前页面内存中保留登录 Key，刷新页面需重新登录。部署在受信任的 TLS 运维入口。
+
+为每位管理员配置单独的 Bearer Key 环境变量。Viewer 可查看模型、账号、调用方 Key 标识与用量。Operator 还可预览、应用及回滚账号配置。管理账号 Key 与调用方和预算对账 Key 独立。
+
+```toml
+[management.admins.ops]
+role = "operator"
+key_env = "SLUICE_OPS_KEY"
+
+[management.admins.observer]
+role = "viewer"
+key_env = "SLUICE_OBSERVER_KEY"
+```
+
+| 方法和入口 | 用途 |
+| --- | --- |
+| `GET /admin/v1/status` | 读取配置 revision、模型、上游账号健康、权限和调用方 ID |
+| `GET /admin/v1/usage?caller=<调用方>` | 读取指定调用方用量，可按请求 ID 筛选 |
+| `POST /admin/v1/config/preview` | 将当前 revision 和完整配置作为 `{"revision":"…","toml":"…" }` 提交验证 |
+| `POST /admin/v1/config/apply` | 使用同样的请求体应用上游账号变更 |
+| `POST /admin/v1/config/rollback` | 将当前 revision 作为 `{"revision":"…"}` 提交，恢复上次保存的配置 |
+
+管理 API 在线修改上游账号配置。模型、调用方和监听地址等改动在预览中报告 `restart_required`。应用和回滚拒绝过时的 revision，成功后同时更新运行中账号池和磁盘，旧版配置写入同目录的 `.sluice-admin-rollback` 后缀文件。部署时应协调外部文件编辑与管理写入。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 不返回配置正文或秘密。
+
 ## 计划与验证
 
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)
@@ -173,8 +199,18 @@ python3 -B tests/response_context.py
 python3 -B tests/protocol_conversion.py
 python3 -B tests/usage_persistence.py
 python3 -B tests/usage_budget.py
+python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0
 /tmp/sluice-openai-sdk-venv/bin/python tests/openai_client.py
+```
+
+运维台浏览器验收可在独立虚拟环境执行。
+
+```bash
+python3 -m venv /tmp/sluice-browser-venv
+/tmp/sluice-browser-venv/bin/python -m pip install playwright==1.60.0
+/tmp/sluice-browser-venv/bin/python -m playwright install chromium
+/tmp/sluice-browser-venv/bin/python -B tests/admin_console.py
 ```

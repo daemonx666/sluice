@@ -1,0 +1,446 @@
+use crate::{admin_state::AdminError, auth::Auth, gateway::Gateway};
+use axum::{
+    Json,
+    body::to_bytes,
+    extract::{OriginalUri, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashSet},
+    env,
+    sync::Arc,
+    time::Duration,
+};
+
+const MAX_BODY: usize = 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementConfig {
+    pub admins: BTreeMap<String, AdminSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSpec {
+    pub role: Role,
+    pub key_env: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Operator,
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+impl ManagementConfig {
+    pub fn validate(&self, secret_exists: &impl Fn(&str) -> bool) -> Result<(), String> {
+        if self.admins.is_empty() {
+            return Err("management admins must not be empty".into());
+        }
+        for (id, spec) in &self.admins {
+            if !valid_id(id)
+                || spec.key_env.is_empty()
+                || spec.key_env.trim() != spec.key_env
+                || spec.key_env.chars().any(char::is_control)
+                || !secret_exists(&spec.key_env)
+            {
+                return Err("invalid management administrator configuration".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct AdminAuth {
+    credentials: Vec<(String, Role, String)>,
+}
+
+impl AdminAuth {
+    pub fn load(
+        config: &ManagementConfig,
+        callers: &Auth,
+        budget_admin: Option<&str>,
+    ) -> Result<Self, String> {
+        config.validate(&|name| env::var(name).is_ok())?;
+        let mut credentials = Vec::new();
+        for (id, spec) in &config.admins {
+            let key = env::var(&spec.key_env)
+                .map_err(|_| "missing management administrator credential".to_string())?;
+            if key.is_empty() || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return Err("invalid management administrator credential".into());
+            }
+            if budget_admin == Some(key.as_str())
+                || credentials.iter().any(|(_, _, existing)| existing == &key)
+            {
+                return Err("duplicate administrator credential".into());
+            }
+            let mut headers = HeaderMap::new();
+            let value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| "invalid management administrator credential".to_string())?;
+            headers.insert(header::AUTHORIZATION, value);
+            if callers.identify(&headers).is_some() {
+                return Err("administrator credential conflicts with caller credential".into());
+            }
+            credentials.push((id.clone(), spec.role, key));
+        }
+        Ok(Self { credentials })
+    }
+
+    fn identify(&self, headers: &HeaderMap) -> Option<(&str, Role)> {
+        let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+        let value = auth.next()?.to_str().ok()?;
+        if auth.next().is_some() {
+            return None;
+        }
+        let (scheme, key) = value.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") || key.is_empty() {
+            return None;
+        }
+        self.credentials
+            .iter()
+            .find(|(_, _, expected)| expected == key)
+            .map(|(id, role, _)| (id.as_str(), *role))
+    }
+}
+
+pub async fn console(State(g): State<Arc<Gateway>>, OriginalUri(uri): OriginalUri) -> Response {
+    if g.management.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (content, kind) = match uri.path() {
+        "/admin" | "/admin/" => (
+            include_str!("admin_console/index.html"),
+            "text/html; charset=utf-8",
+        ),
+        "/admin/console.css" => (
+            include_str!("admin_console/console.css"),
+            "text/css; charset=utf-8",
+        ),
+        "/admin/console.js" => (
+            include_str!("admin_console/console.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            ("content-type", kind),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "content-security-policy",
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; script-src-attr 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            ),
+        ],
+        content,
+    )
+        .into_response()
+}
+
+fn response(id: &str, status: StatusCode, body: serde_json::Value) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = id.parse() {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    response
+}
+
+fn error(id: &str, status: StatusCode, code: &'static str) -> Response {
+    response(
+        id,
+        status,
+        json!({"error":{"message":code,"type":if status.is_client_error(){"invalid_request_error"}else{"gateway_error"},"code":code,"param":null}}),
+    )
+}
+
+fn audit(actor: &str, action: &'static str, result: &'static str, request_id: &str) {
+    tracing::info!(event = "admin_action", actor, action, result, request_id);
+}
+
+fn authenticate(
+    g: &Gateway,
+    headers: &HeaderMap,
+    operator: bool,
+    id: &str,
+    action: &'static str,
+) -> Result<(String, Role), Response> {
+    let Some((actor, role)) = g
+        .management
+        .as_ref()
+        .and_then(|auth| auth.identify(headers))
+    else {
+        audit("unknown", action, "unauthorized", id);
+        return Err(error(id, StatusCode::UNAUTHORIZED, "invalid_admin_key"));
+    };
+    if operator && role != Role::Operator {
+        audit(actor, action, "forbidden", id);
+        return Err(error(id, StatusCode::FORBIDDEN, "insufficient_admin_role"));
+    }
+    Ok((actor.to_owned(), role))
+}
+
+fn state_error(id: &str, actor: &str, action: &'static str, err: AdminError) -> Response {
+    let (status, code) = match err {
+        AdminError::Invalid => (StatusCode::BAD_REQUEST, "invalid_config"),
+        AdminError::Conflict => (StatusCode::CONFLICT, "revision_conflict"),
+        AdminError::RestartRequired => (StatusCode::CONFLICT, "restart_required"),
+        AdminError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "management_unavailable"),
+    };
+    audit(actor, action, code, id);
+    error(id, status, code)
+}
+
+pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, role) = match authenticate(&g, &headers, false, &id, "status") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let worker = Arc::clone(&g);
+    let revision = match tokio::time::timeout(
+        TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            worker
+                .admin_state
+                .as_ref()
+                .ok_or(AdminError::Unavailable)?
+                .revision()
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(value))) => value,
+        Ok(Ok(Err(err))) => return state_error(&id, &actor, "status", err),
+        _ => return state_error(&id, &actor, "status", AdminError::Unavailable),
+    };
+    let models: Vec<_> = g.config.models.iter().map(|(alias, targets)| {
+        let targets: Vec<_> = targets.iter().map(|target| json!({"upstream":target.upstream,"model":target.model,
+            "profile":g.config.upstreams.get(&target.upstream).and_then(|u| u.models.get(&target.model))})).collect();
+        json!({"alias":alias,"targets":targets})
+    }).collect();
+    let callers: Vec<_> = g
+        .config
+        .callers
+        .iter()
+        .map(|(id, caller)| json!({"id":id,"models":caller.models}))
+        .collect();
+    let accounts = g.routing.account_status();
+    audit(&actor, "status", "success", &id);
+    response(
+        &id,
+        StatusCode::OK,
+        json!({"revision":revision,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts}),
+    )
+}
+
+struct UsageFilter {
+    caller: String,
+    request_id: Option<String>,
+    limit: usize,
+}
+fn usage_filter(query: Option<&str>) -> Result<UsageFilter, ()> {
+    let mut caller = None;
+    let mut request_id = None;
+    let mut limit = 100;
+    let mut seen = HashSet::new();
+    for (key, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        if !seen.insert(key.to_string()) {
+            return Err(());
+        }
+        match key.as_ref() {
+            "caller"
+                if !value.is_empty()
+                    && value.len() <= 256
+                    && value.trim() == value
+                    && !value.chars().any(char::is_control) =>
+            {
+                caller = Some(value.to_string())
+            }
+            "request_id" => {
+                request_id = Some(uuid::Uuid::parse_str(&value).map_err(|_| ())?.to_string())
+            }
+            "limit" => {
+                limit = value.parse().map_err(|_| ())?;
+                if !(1..=1000).contains(&limit) {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(UsageFilter {
+        caller: caller.ok_or(())?,
+        request_id,
+        limit,
+    })
+}
+
+pub async fn usage(
+    State(g): State<Arc<Gateway>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, &headers, false, &id, "usage") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let filter = match usage_filter(uri.query()) {
+        Ok(v) => v,
+        Err(_) => {
+            audit(&actor, "usage", "invalid_query", &id);
+            return error(&id, StatusCode::BAD_REQUEST, "invalid_usage_query");
+        }
+    };
+    let Some(store) = &g.usage else {
+        return state_error(&id, &actor, "usage", AdminError::Unavailable);
+    };
+    let rows = match tokio::time::timeout(
+        TIMEOUT,
+        store.query(&filter.caller, filter.request_id, None, None, filter.limit),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        _ => return state_error(&id, &actor, "usage", AdminError::Unavailable),
+    };
+    audit(&actor, "usage", "success", &id);
+    response(&id, StatusCode::OK, json!({"object":"list","data":rows}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigInput {
+    revision: String,
+    toml: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RollbackInput {
+    revision: String,
+}
+
+fn valid_revision(revision: &str) -> bool {
+    !revision.is_empty()
+        && revision.len() <= 256
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+async fn change(g: Arc<Gateway>, req: Request, action: &'static str) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, req.headers(), true, &id, action) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let bytes = match tokio::time::timeout_at(deadline, to_bytes(req.into_body(), MAX_BODY)).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            audit(&actor, action, "invalid_body", &id);
+            return error(&id, StatusCode::BAD_REQUEST, "invalid_management_body");
+        }
+    };
+    let (revision, source) = if action == "rollback" {
+        match serde_json::from_slice::<RollbackInput>(&bytes) {
+            Ok(v) => (v.revision, None),
+            Err(_) => {
+                audit(&actor, action, "invalid_body", &id);
+                return error(&id, StatusCode::BAD_REQUEST, "invalid_management_body");
+            }
+        }
+    } else {
+        match serde_json::from_slice::<ConfigInput>(&bytes) {
+            Ok(v) => (v.revision, Some(v.toml)),
+            Err(_) => {
+                audit(&actor, action, "invalid_body", &id);
+                return error(&id, StatusCode::BAD_REQUEST, "invalid_management_body");
+            }
+        }
+    };
+    if !valid_revision(&revision) {
+        audit(&actor, action, "invalid_revision", &id);
+        return error(&id, StatusCode::BAD_REQUEST, "invalid_revision");
+    }
+    let worker = Arc::clone(&g);
+    let job = tokio::task::spawn_blocking(move || {
+        let state = worker.admin_state.as_ref().ok_or(AdminError::Unavailable)?;
+        match action {
+            "preview" => state.preview(
+                &worker,
+                &revision,
+                source.as_deref().ok_or(AdminError::Invalid)?,
+            ),
+            "apply" => state.apply(
+                &worker,
+                &revision,
+                source.as_deref().ok_or(AdminError::Invalid)?,
+            ),
+            "rollback" => state.rollback(&worker, &revision),
+            _ => Err(AdminError::Invalid),
+        }
+    });
+    match tokio::time::timeout_at(deadline, job).await {
+        Ok(Ok(Ok(value))) => {
+            audit(&actor, action, "success", &id);
+            response(&id, StatusCode::OK, json!(value))
+        }
+        Ok(Ok(Err(err))) => state_error(&id, &actor, action, err),
+        _ => state_error(&id, &actor, action, AdminError::Unavailable),
+    }
+}
+
+pub async fn preview(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    change(g, req, "preview").await
+}
+pub async fn apply(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    change(g, req, "apply").await
+}
+pub async fn rollback(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    change(g, req, "rollback").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_filter_requires_exactly_one_caller_and_caps_limit() {
+        assert!(usage_filter(Some("caller=team&limit=5")).is_ok());
+        for query in [
+            "",
+            "caller=team&caller=other",
+            "caller=team&limit=9999",
+            "caller=team&secret=x",
+        ] {
+            assert!(usage_filter(Some(query)).is_err());
+        }
+    }
+
+    #[test]
+    fn administrator_requires_an_available_key_source() {
+        let config: ManagementConfig =
+            toml::from_str("[admins.ops]\nrole='operator'\nkey_env='OPS_KEY'").unwrap();
+        assert!(config.validate(&|key| key == "OPS_KEY").is_ok());
+        assert!(config.validate(&|_| false).is_err());
+    }
+}

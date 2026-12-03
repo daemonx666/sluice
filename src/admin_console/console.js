@@ -1,0 +1,253 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const show = (id, visible) => { byId(id).hidden = !visible; };
+const text = (id, value) => { byId(id).textContent = value; };
+const display = (value) => value === null || value === undefined || value === "" ? "—" : value;
+
+let session = null;
+let snapshot = null;
+let preview = null;
+let running = false;
+let pending = null;
+
+const errors = {
+  invalid_admin_key: "管理员 Key 无效。",
+  insufficient_admin_role: "当前角色没有变更权限。",
+  management_unavailable: "未能确认操作结果，请刷新状态后重试。",
+  invalid_config: "配置内容或账号凭证校验失败。",
+  revision_conflict: "配置版本已变更，请刷新状态后重新预览。",
+  restart_required: "此配置需要重启才能生效。",
+  invalid_usage_query: "查询条件无效。",
+};
+
+async function api(path, { body, current = session } = {}) {
+  const headers = { Authorization: `Bearer ${current.key}` };
+  if (body) headers["Content-Type"] = "application/json";
+  const response = await fetch(`/admin/v1/${path}`, {
+    headers,
+    method: body ? "POST" : "GET",
+    body: body ? JSON.stringify(body) : undefined,
+    cache: "no-store",
+    redirect: "error",
+    signal: current.controller.signal,
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const suffix = response.headers.get("x-request-id");
+    const message = errors[result.error?.code] || `请求失败（${response.status}）。`;
+    throw new Error(suffix ? `${message} 请求 ID ${suffix}` : message);
+  }
+  return result;
+}
+
+function rows(selector, data, values, columns) {
+  const body = document.querySelector(`${selector} tbody`);
+  const fragment = document.createDocumentFragment();
+  for (const entry of data) {
+    const row = document.createElement("tr");
+    values(entry).forEach((value, index) => {
+      const cell = document.createElement(index === 0 ? "th" : "td");
+      if (index === 0) cell.scope = "row";
+      cell.textContent = display(value);
+      if (selector === "#accounts" && index === 2 && value !== "available") cell.className = "warn";
+      row.append(cell);
+    });
+    fragment.append(row);
+  }
+  if (!data.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = columns;
+    cell.textContent = "暂无记录";
+    row.append(cell);
+    fragment.append(row);
+  }
+  body.replaceChildren(fragment);
+}
+
+function setPreview(value) {
+  preview = value;
+  byId("config-apply").disabled = running || !preview;
+}
+
+function render(data) {
+  if (snapshot?.revision !== data.revision) setPreview(null);
+  snapshot = data;
+  text("identity", `${data.admin.id} · ${data.admin.role}`);
+  text("revision", data.revision);
+  const unavailable = data.accounts.filter((account) => account.state !== "available").length;
+  text("summary", `${data.accounts.length} 个账号 · ${unavailable} 个不可用`);
+  rows("#accounts", data.accounts, (a) => [a.account, a.upstream, a.state, a.probe, a.models.join("、")], 5);
+  rows("#models", data.models, (m) => [m.alias, m.targets.map((t) => `${t.upstream} / ${t.model}`).join("、")], 2);
+  rows("#callers", data.callers, (c) => [c.id, c.models.join("、")], 2);
+  const select = byId("usage-caller");
+  const selected = select.value;
+  select.replaceChildren(...data.callers.map((caller) => new Option(caller.id, caller.id)));
+  if (data.callers.some((caller) => caller.id === selected)) select.value = selected;
+  byId("usage-query").disabled = !data.callers.length;
+  const operator = data.admin.role === "operator";
+  show("configuration", operator);
+  show("config-link", operator);
+}
+
+function clearUsage() {
+  show("usage-table", false);
+  text("usage-result", "");
+  document.querySelector("#usage-table tbody").replaceChildren();
+}
+
+byId("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const field = byId("admin-key");
+  const button = event.currentTarget.querySelector("button");
+  const current = { key: field.value, controller: new AbortController() };
+  button.disabled = true;
+  text("login-result", "正在连接…");
+  try {
+    const data = await api("status", { current });
+    session = current;
+    render(data);
+    field.value = "";
+    show("login", false);
+    show("session", true);
+    show("console", true);
+    byId("refresh").focus();
+  } catch (error) {
+    text("login-result", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("signout").addEventListener("click", () => {
+  session.controller.abort();
+  session = null;
+  snapshot = null;
+  pending = null;
+  setPreview(null);
+  byId("config-form").reset();
+  byId("usage-form").reset();
+  byId("usage-caller").replaceChildren();
+  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody"]) {
+    document.querySelector(selector).replaceChildren();
+  }
+  for (const id of ["identity", "revision", "summary", "config-result", "login-result", "notice"]) text(id, "");
+  clearUsage();
+  show("session", false);
+  show("console", false);
+  show("login", true);
+  byId("admin-key").focus();
+});
+
+byId("refresh").addEventListener("click", async () => {
+  const current = session;
+  const button = byId("refresh");
+  button.disabled = true;
+  show("notice", true);
+  text("notice", "正在刷新…");
+  try {
+    const data = await api("status", { current });
+    if (current === session) {
+      render(data);
+      text("notice", "状态已刷新。");
+    }
+  } catch (error) {
+    if (current === session) text("notice", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("usage-caller").addEventListener("change", clearUsage);
+byId("usage-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const current = session;
+  const button = byId("usage-query");
+  const caller = byId("usage-caller").value;
+  const params = new URLSearchParams({ caller });
+  const requestId = byId("usage-request").value.trim();
+  if (requestId) params.set("request_id", requestId);
+  button.disabled = true;
+  clearUsage();
+  text("usage-result", "正在查询…");
+  try {
+    const result = await api(`usage?${params}`, { current });
+    if (current !== session || caller !== byId("usage-caller").value) return;
+    rows("#usage-table", result.data, (r) => [
+      r.request_id, r.alias, r.outcome, r.prompt_tokens,
+      r.completion_tokens, r.attempts.length,
+    ], 6);
+    show("usage-table", true);
+    text("usage-result", `返回 ${result.data.length} 条记录（最近 100 条）。`);
+  } catch (error) {
+    if (current === session && caller === byId("usage-caller").value) text("usage-result", error.message);
+  } finally {
+    if (current === session) button.disabled = false;
+  }
+});
+
+byId("config-toml").addEventListener("input", () => {
+  setPreview(null);
+  text("config-result", "");
+});
+
+async function change(action, body) {
+  const current = session;
+  running = true;
+  setPreview(null);
+  byId("config-preview").disabled = true;
+  byId("config-rollback").disabled = true;
+  text("config-result", "正在处理…");
+  try {
+    const result = await api(`config/${action}`, { body, current });
+    if (current !== session) return;
+    if (action === "preview") {
+      if (result.restart_required) {
+        text("config-result", "校验通过。此配置需要重启才能生效。");
+      } else if (snapshot.revision === body.revision && byId("config-toml").value === body.toml) {
+        setPreview(body);
+        text("config-result", `校验通过。目标版本 ${result.revision}`);
+      } else {
+        text("config-result", "内容或版本已变更，请重新预览。");
+      }
+    } else {
+      const data = await api("status", { current });
+      if (current !== session) return;
+      render(data);
+      text("config-result", action === "apply" ? "配置已应用。" : "配置已回滚。");
+    }
+  } catch (error) {
+    if (current === session) text("config-result", error.message);
+  } finally {
+    running = false;
+    byId("config-preview").disabled = false;
+    byId("config-rollback").disabled = false;
+    byId("config-apply").disabled = !preview;
+  }
+}
+
+byId("config-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!running) void change("preview", { revision: snapshot.revision, toml: byId("config-toml").value });
+});
+
+const dialog = byId("confirm");
+function confirm(action, body, title, detail) {
+  pending = { action, body };
+  text("confirm-title", title);
+  text("confirm-detail", detail);
+  dialog.returnValue = "";
+  dialog.showModal();
+}
+byId("config-apply").addEventListener("click", () => {
+  if (preview && !running) confirm("apply", preview, "应用账号配置？", "保存后立即更新运行中的账号池。");
+});
+byId("config-rollback").addEventListener("click", () => {
+  if (!running) confirm("rollback", { revision: snapshot.revision }, "回滚账号配置？", "运行中的账号池将恢复到上一版配置。");
+});
+dialog.addEventListener("close", () => {
+  const candidate = pending;
+  pending = null;
+  if (dialog.returnValue === "confirm" && candidate && session) void change(candidate.action, candidate.body);
+});

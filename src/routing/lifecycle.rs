@@ -6,6 +6,17 @@ use crate::{
 };
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
+pub(crate) struct PreparedAccounts(BTreeMap<String, Vec<Account>>);
+
+#[derive(serde::Serialize)]
+pub struct AccountStatus {
+    pub upstream: String,
+    pub account: String,
+    pub state: &'static str,
+    pub probe: Option<&'static str>,
+    pub models: Vec<String>,
+}
+
 impl Account {
     pub(super) fn new(name: &str, credential: Option<Arc<Credential>>) -> Self {
         Self {
@@ -56,16 +67,29 @@ pub(super) fn load_accounts(name: &str, upstream: &UpstreamConfig) -> Result<Vec
 
 impl Routing {
     pub fn reload_accounts(&self, config: &Config) -> Result<(), String> {
-        // Read every source before taking the routing lock or changing any live account.
+        let loaded = self.prepare_accounts(config)?;
+        self.apply_accounts(loaded);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_accounts(&self, config: &Config) -> Result<PreparedAccounts, String> {
         let mut loaded = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
-            loaded.insert(name, load_accounts(name, upstream)?);
+            loaded.insert(name.clone(), load_accounts(name, upstream)?);
         }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if loaded.keys().ne(state.upstreams.keys()) {
+            return Err("upstream topology changed".into());
+        }
+        Ok(PreparedAccounts(loaded))
+    }
+
+    pub(crate) fn apply_accounts(&self, PreparedAccounts(loaded): PreparedAccounts) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (name, accounts) in loaded {
             let pool = state
                 .upstreams
-                .get_mut(name)
+                .get_mut(&name)
                 .expect("unchanged upstream topology");
             let next_id = pool.accounts.get(pool.next).map(|a| a.name.clone());
             let mut previous: BTreeMap<_, _> = std::mem::take(&mut pool.accounts)
@@ -98,7 +122,37 @@ impl Routing {
                 .and_then(|id| pool.accounts.iter().position(|a| a.name == id))
                 .unwrap_or(0);
         }
-        Ok(())
+    }
+
+    pub fn account_status(&self) -> Vec<AccountStatus> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut rows = Vec::new();
+        for (upstream, pool) in &state.upstreams {
+            for account in &pool.accounts {
+                let status = if account.credential.is_none() {
+                    "disabled"
+                } else if account.rejected {
+                    "rejected"
+                } else if account.exhausted {
+                    "exhausted"
+                } else if pool.cooldown.is_some_and(|v| v.active(now))
+                    || account.cooldown.is_some_and(|v| v.active(now))
+                {
+                    "cooling"
+                } else {
+                    "available"
+                };
+                rows.push(AccountStatus {
+                    upstream: upstream.clone(),
+                    account: account.name.clone(),
+                    state: status,
+                    probe: account.last_probe,
+                    models: account.models.clone(),
+                });
+            }
+        }
+        rows
     }
 
     pub fn probe_candidates(&self, name: &str) -> Vec<Candidate> {

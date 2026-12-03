@@ -14,6 +14,7 @@ use url::Url;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub management: Option<crate::admin_http::ManagementConfig>,
     pub usage: Option<crate::usage_store::UsageConfig>,
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
     #[serde(default)]
@@ -71,6 +72,7 @@ fn valid_env_name(value: &str) -> bool {
 impl Config {
     pub fn same_non_account_config(&self, other: &Self) -> bool {
         self.listen == other.listen
+            && self.management == other.management
             && self.usage == other.usage
             && self.response_store == other.response_store
             && self.traffic == other.traffic
@@ -86,6 +88,9 @@ impl Config {
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
         self.traffic.validate(self)?;
+        if let Some(management) = &self.management {
+            management.validate(&has_secret)?;
+        }
         if let Some(usage) = &self.usage {
             usage.validate()?;
             if let Some(budget) = &usage.budget {

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sluice 运维台</title>
+  <link rel="stylesheet" href="/admin/console.css">
+  <script src="/admin/console.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="/admin">Sluice<span>运维台</span></a>
+      <div class="actions" id="session" hidden>
+        <span id="identity"></span>
+        <button type="button" id="refresh">刷新</button>
+        <button type="button" id="signout">退出</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="login" class="login" aria-labelledby="login-title">
+      <h1 id="login-title">连接 Sluice 运维台</h1>
+      <form id="login-form">
+        <label for="admin-key">管理员 Key</label>
+        <input id="admin-key" type="password" required autocomplete="off" spellcheck="false">
+        <button class="primary" type="submit">连接</button>
+      </form>
+      <p id="login-result" role="status"></p>
+    </section>
+    <div id="console" hidden>
+      <div class="overview">
+        <div>
+          <h1>网关状态</h1>
+          <p class="revision">配置版本 <code id="revision"></code></p>
+        </div>
+        <div class="summary" id="summary"></div>
+      </div>
+      <p id="notice" role="status" hidden></p>
+      <nav aria-label="运维区域">
+        <a href="#upstreams">上游账号</a>
+        <a href="#models">模型</a>
+        <a href="#callers">调用方</a>
+        <a href="#usage">用量</a>
+        <a href="#configuration" id="config-link" hidden>变更</a>
+      </nav>
+      <section id="upstreams" aria-labelledby="upstreams-title">
+        <h2 id="upstreams-title">上游账号</h2>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="upstreams-title">
+          <table id="accounts"><thead><tr>
+            <th scope="col">账号</th><th scope="col">上游</th><th scope="col">状态</th>
+            <th scope="col">最近探测</th><th scope="col">发现的模型</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+      <section id="models" aria-labelledby="models-title">
+        <h2 id="models-title">模型</h2>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="models-title">
+          <table><thead><tr><th scope="col">模型别名</th><th scope="col">目标</th></tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+      <section id="callers" aria-labelledby="callers-title">
+        <h2 id="callers-title">调用方</h2>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="callers-title">
+          <table><thead><tr><th scope="col">标识</th><th scope="col">授权模型</th></tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+      <section id="usage" aria-labelledby="usage-title">
+        <h2 id="usage-title">用量</h2>
+        <form id="usage-form" class="form-row">
+          <div><label for="usage-caller">调用方</label><select id="usage-caller" required></select></div>
+          <div><label for="usage-request">请求 ID</label><input id="usage-request" maxlength="128" type="search"></div>
+          <button id="usage-query" type="submit" class="primary">查询</button>
+        </form>
+        <p id="usage-result" role="status"></p>
+        <div id="usage-table" class="table-scroll" tabindex="0" role="region" aria-labelledby="usage-title" hidden>
+          <table><thead><tr>
+            <th scope="col">请求 ID</th><th scope="col">模型</th><th scope="col">结果</th>
+            <th scope="col">输入 Token</th><th scope="col">输出 Token</th><th scope="col">上游尝试</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+      <section id="configuration" aria-labelledby="config-title" hidden>
+        <h2 id="config-title">配置变更</h2>
+        <form id="config-form">
+          <label for="config-toml">完整 TOML 配置</label>
+          <textarea id="config-toml" rows="9" required autocomplete="off" spellcheck="false"></textarea>
+          <div class="actions config-actions">
+            <button class="primary" id="config-preview" type="submit">预览</button>
+            <button id="config-apply" type="button" disabled>应用</button>
+            <button class="danger" id="config-rollback" type="button">回滚到上一版本</button>
+          </div>
+        </form>
+        <p id="config-result" role="status"></p>
+      </section>
+    </div>
+  </main>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <h1 id="confirm-title"></h1>
+    <p id="confirm-detail"></p>
+    <form method="dialog" class="actions">
+      <button value="cancel" autofocus>取消</button>
+      <button class="danger" value="confirm">确认</button>
+    </form>
+  </dialog>
+</body>
+</html>
