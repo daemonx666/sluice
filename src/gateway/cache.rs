@@ -65,6 +65,7 @@ pub async fn list(
     let Some(caller) = g
         .auth
         .identify_with_header(&headers, Some("x-goog-api-key"))
+        .await
     else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };

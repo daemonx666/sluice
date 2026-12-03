@@ -18,7 +18,7 @@ use tokio::time::{Instant, timeout_at};
 const MAX_BODY: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn context<'a>(
+async fn context<'a>(
     g: &'a Gateway,
     headers: &HeaderMap,
     id: &str,
@@ -26,6 +26,7 @@ fn context<'a>(
     let caller = g
         .auth
         .identify(headers)
+        .await
         .ok_or_else(|| Box::new(error(id, StatusCode::UNAUTHORIZED, "invalid_api_key")))?;
     let Some(config) = &g.config.usage else {
         return Err(Box::new(error(
@@ -68,7 +69,7 @@ fn map_error(id: &str, failure: ReferralError) -> Response {
 
 pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (caller, store, currency) = match context(&g, &headers, &id) {
+    let (caller, store, currency) = match context(&g, &headers, &id).await {
         Ok(value) => value,
         Err(response) => return *response,
     };
@@ -90,7 +91,7 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
 
 pub async fn issue(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (caller, store, currency) = match context(&g, &headers, &id) {
+    let (caller, store, currency) = match context(&g, &headers, &id).await {
         Ok(value) => value,
         Err(response) => return *response,
     };
@@ -118,7 +119,7 @@ struct Bind {
 
 pub async fn bind(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (caller, store, currency) = match context(&g, req.headers(), &id) {
+    let (caller, store, currency) = match context(&g, req.headers(), &id).await {
         Ok(value) => value,
         Err(response) => return *response,
     };

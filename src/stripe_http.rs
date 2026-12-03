@@ -64,7 +64,7 @@ pub(crate) fn idempotency_key(headers: &HeaderMap) -> Option<String> {
     Some(value.to_owned())
 }
 
-fn wallet_store<'a>(
+async fn wallet_store<'a>(
     g: &'a Gateway,
     headers: &HeaderMap,
     id: &str,
@@ -72,6 +72,7 @@ fn wallet_store<'a>(
     let caller = g
         .auth
         .identify(headers)
+        .await
         .ok_or_else(|| Box::new(error(id, StatusCode::UNAUTHORIZED, "invalid_api_key")))?;
     if !g
         .config
@@ -107,7 +108,7 @@ fn order_error(id: &str, failure: OrderError) -> Response {
 
 pub async fn create(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (caller, store) = match wallet_store(&g, req.headers(), &id) {
+    let (caller, store) = match wallet_store(&g, req.headers(), &id).await {
         Ok(value) => value,
         Err(rejection) => return *rejection,
     };
@@ -168,7 +169,7 @@ pub async fn order(
     headers: HeaderMap,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (caller, store) = match wallet_store(&g, &headers, &id) {
+    let (caller, store) = match wallet_store(&g, &headers, &id).await {
         Ok(value) => value,
         Err(rejection) => return *rejection,
     };

@@ -471,6 +471,7 @@ pub async fn relay(
     mut audit: Audit,
     scope: Scope,
     mut first: Value,
+    auth: &crate::auth::Auth,
 ) {
     let mut state = State::new();
     if let Some(previous) = scope.previous.clone() {
@@ -499,6 +500,10 @@ pub async fn relay(
         audit.finish(400, "responses_ws_invalid_event");
         return;
     }
+    if !auth.allows(&audit.caller).await {
+        audit.finish(401, "invalid_api_key");
+        return;
+    }
     if !matches!(
         timeout(
             TIMEOUT,
@@ -522,6 +527,7 @@ pub async fn relay(
                 activity=Instant::now()+IDLE;
                 let output=match message {
                     ClientMessage::Text(text) => {
+                        if !auth.allows(&audit.caller).await { outcome=(401,"invalid_api_key"); break; }
                         if text.len()>MAX_FRAME_BYTES { outcome=(400,"responses_ws_invalid_event"); break; }
                         let Ok(mut value)=serde_json::from_str::<Value>(&text) else { outcome=(400,"responses_ws_invalid_event"); break; };
                         if prepare(&mut value,&mut state,&scope,&audit.caller).is_err() { outcome=(400,"responses_ws_invalid_event"); break; }

@@ -83,7 +83,7 @@ fn mapped_error(id: &str, err: BudgetError) -> Response {
 
 pub async fn snapshot(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let Some(caller) = g.auth.identify(&headers) else {
+    let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     let Some(config) = g.config.usage.as_ref() else {
@@ -145,7 +145,7 @@ pub async fn reconcile(State(g): State<Arc<Gateway>>, req: Request) -> Response 
     let Some(actual) = bearer(req.headers()) else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_admin_key");
     };
-    if !equal_secret(actual, expected) || g.auth.identify(req.headers()).is_some() {
+    if !equal_secret(actual, expected) || g.auth.configured_bearer(req.headers()).is_some() {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_admin_key");
     }
     let Some(config) = g.config.usage.as_ref() else {

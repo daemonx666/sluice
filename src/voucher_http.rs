@@ -178,7 +178,7 @@ struct Redeem {
 
 pub async fn redeem(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let Some(caller) = g.auth.identify(req.headers()) else {
+    let Some(caller) = g.auth.identify(req.headers()).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     if !g

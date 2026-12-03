@@ -29,7 +29,7 @@ pub async fn upgrade(
 ) -> Response {
     let mut audit = Audit::new();
     audit.protocol = Protocol::ResponsesWebSocket;
-    let Some(caller) = g.auth.identify(&headers) else {
+    let Some(caller) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = caller.to_owned();
@@ -222,5 +222,5 @@ async fn open(mut client: WebSocket, g: Arc<Gateway>, mut audit: Audit) {
         store: g.response_store.clone(),
         previous,
     };
-    responses_ws_transport::relay(client, socket, audit, scope, first).await;
+    responses_ws_transport::relay(client, socket, audit, scope, first, &g.auth).await;
 }

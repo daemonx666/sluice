@@ -381,6 +381,21 @@ curl --fail-with-body --silent --show-error \
 
 调用方使用 `GET /v1/wallet/referrals` 查询自己的邀请码、绑定状态和返佣汇总。
 
+## 团队和调用方 Key
+
+在已有的 `[management]` 中设置 `identity = true`，并配置 `[usage]` 启用单实例身份管理。Identity 使用同一份 SQLite 用量库，随用量备份一起保留。已有调用方通过原来的 Key 和模型授权访问。Operator 可以把调用方 ID 绑定到一个团队成员，绑定后仍使用原来的 Key、用量和钱包 ID。Viewer 可以查团队信息。[完整配置](examples/team-identity.toml)
+
+| 操作 | 端点 |
+| --- | --- |
+| 查询团队 | `GET /admin/v1/identity/teams` 或 `GET /admin/v1/identity/teams/{team}` |
+| 创建团队 | `PUT /admin/v1/identity/teams/{team}` |
+| 创建成员 | `PUT /admin/v1/identity/teams/{team}/members/{member}` |
+| 绑定已有调用方 | `PUT /admin/v1/identity/teams/{team}/members/{member}/keys/{caller}` |
+| 撤销团队、成员或 Key | `POST` 至对应资源路径加 `/revoke` |
+| 查询自己的归属 | `GET /v1/identity` |
+
+写操作通过路径传入资源标识，成功为 HTTP 204。调用方只能查询自己的归属。撤销团队或成员会使下属 Key 无法发起新请求，已建立的推理 WebSocket 在后续转发客户端事件前重新检查。撤销在同一用量库内永久保留，关闭管理入口后仍生效。未来需要恢复访问时，创建新的调用方和 Key，再按需要绑定归属。
+
 ## 用户门户
 
 打开 `/portal`，使用调用方 API Key 进入模型广场、Playground、钱包和个人设置。目录只显示当前调用方有权使用的模型，列出声明的能力和销售费率。Playground 使用现有 Chat Completions 接口，可切换流式输出和停止请求。钱包显示余额、预留和最近流水，并支持兑换码。浏览器仅在当前页面会话内持有 Key。

@@ -1,13 +1,14 @@
-use crate::config::Config;
+use crate::{config::Config, usage_store::Store};
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use std::env;
 
 pub struct Auth {
     credentials: Vec<(String, String)>,
+    identity: Option<Store>,
 }
 
 impl Auth {
-    pub fn load(config: &Config) -> Result<Self, String> {
+    pub fn load(config: &Config, usage: Option<&Store>) -> Result<Self, String> {
         let mut credentials: Vec<(String, String)> = Vec::new();
         for (name, caller) in &config.callers {
             let key = env::var(&caller.key_env)
@@ -20,14 +21,35 @@ impl Auth {
             }
             credentials.push((name.clone(), key));
         }
-        Ok(Self { credentials })
+        let mut identity = None;
+        if let Some(store) = usage {
+            let has_bindings = store.has_identity_bindings()?;
+            let management_enabled = config
+                .management
+                .as_ref()
+                .is_some_and(|admin| admin.identity);
+            if has_bindings || management_enabled {
+                if config.distributed_traffic.is_some() {
+                    return Err("team identity requires a single identity authority".into());
+                }
+                identity = Some(store.clone());
+            }
+        }
+        Ok(Self {
+            credentials,
+            identity,
+        })
     }
 
-    pub fn identify_with_header(
-        &self,
-        headers: &HeaderMap,
-        native: Option<&'static str>,
-    ) -> Option<&str> {
+    pub fn configured_bearer(&self, headers: &HeaderMap) -> Option<&str> {
+        self.match_headers(headers, None)
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.credentials.iter().any(|(_, existing)| existing == key)
+    }
+
+    fn match_headers(&self, headers: &HeaderMap, native: Option<&'static str>) -> Option<&str> {
         let mut bearer = headers.get_all(AUTHORIZATION).iter();
         let mut api_keys = native
             .into_iter()
@@ -49,15 +71,31 @@ impl Auth {
         self.identify_key(key)
     }
 
-    pub fn identify_key(&self, key: &str) -> Option<&str> {
+    fn identify_key(&self, key: &str) -> Option<&str> {
         self.credentials
             .iter()
             .find(|(_, expected)| expected == key)
             .map(|(name, _)| name.as_str())
     }
 
-    pub fn identify(&self, headers: &HeaderMap) -> Option<&str> {
-        self.identify_with_header(headers, None)
+    pub async fn allows(&self, caller: &str) -> bool {
+        match &self.identity {
+            None => true,
+            Some(store) => store.identity_allows(caller).await.unwrap_or(false),
+        }
+    }
+
+    pub async fn identify_with_header(
+        &self,
+        headers: &HeaderMap,
+        native: Option<&'static str>,
+    ) -> Option<&str> {
+        let caller = self.match_headers(headers, native)?;
+        self.allows(caller).await.then_some(caller)
+    }
+
+    pub async fn identify(&self, headers: &HeaderMap) -> Option<&str> {
+        self.identify_with_header(headers, None).await
     }
 }
 
@@ -66,17 +104,18 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
-    #[test]
-    fn identifies_bearer_and_rejects_other_credentials() {
+    #[tokio::test]
+    async fn identifies_bearer_and_rejects_other_credentials() {
         let auth = Auth {
             credentials: vec![("team".into(), "secret".into())],
+            identity: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, HeaderValue::from_static("bEaReR secret"));
-        assert_eq!(auth.identify(&headers), Some("team"));
+        assert_eq!(auth.identify(&headers).await, Some("team"));
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
-        assert_eq!(auth.identify(&headers), None);
+        assert_eq!(auth.identify(&headers).await, None);
         headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
-        assert_eq!(auth.identify(&headers), None);
+        assert_eq!(auth.identify(&headers).await, None);
     }
 }

@@ -18,6 +18,7 @@ mod egress;
 mod extension_http;
 mod gateway;
 mod gemini_cache;
+mod identity_http;
 mod marketplace_http;
 mod mcp_tools;
 mod media_jobs;
@@ -246,8 +247,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             get(gateway::cache::get_cache)
                 .patch(gateway::cache::update)
                 .delete(gateway::cache::delete),
-        )
-        .with_state(state);
+        );
+    let app = identity_http::routes(app).with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;

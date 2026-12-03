@@ -1,0 +1,26 @@
+listen = "127.0.0.1:8080"
+
+[management]
+identity = true
+
+[management.admins.operator]
+role = "operator"
+key_env = "SLUICE_OPERATOR_KEY"
+
+[management.admins.viewer]
+role = "viewer"
+key_env = "SLUICE_VIEWER_KEY"
+
+[usage]
+path = "sluice-usage.sqlite"
+
+[callers.team-app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]
+
+[models]
+team-chat = [{ upstream = "provider", model = "gpt-4.1-mini" }]
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+accounts = { primary = "SLUICE_UPSTREAM_KEY" }

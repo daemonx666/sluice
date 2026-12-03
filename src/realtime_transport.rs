@@ -475,6 +475,7 @@ pub async fn relay(
     profile: Profile,
     alias: String,
     upstream_model: String,
+    auth: &crate::auth::Auth,
 ) {
     let mut calls = HashSet::<String>::new();
     let mut owned = HashSet::<String>::new();
@@ -488,6 +489,7 @@ pub async fn relay(
                 let Some(Ok(message)) = incoming else { break; };
                 let send = match message {
                     ClientMessage::Text(text) => {
+                        if !auth.allows(&audit.caller).await { outcome=(401,"invalid_api_key"); break; }
                         if text.len() > MAX_FRAME_BYTES { outcome=(400,"realtime_invalid_event"); break; }
                         let Ok(mut value) = serde_json::from_str::<Value>(&text) else { outcome=(400,"realtime_invalid_event"); break; };
                         if !client_event(&mut value,&profile,&alias,&upstream_model,&calls,&owned) { outcome=(400,"realtime_invalid_event"); break; }

@@ -172,6 +172,11 @@ impl Config {
         }
         if let Some(management) = &self.management {
             management.validate(&has_secret)?;
+            if management.identity && (self.usage.is_none() || self.distributed_traffic.is_some()) {
+                return Err(
+                    "team identity management requires a single instance and usage storage".into(),
+                );
+            }
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;

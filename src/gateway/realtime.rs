@@ -35,7 +35,7 @@ pub async fn upgrade(
 ) -> Response {
     let mut audit = Audit::new();
     audit.protocol = Operation::Realtime.protocol();
-    let Some(caller) = g.auth.identify(&headers) else {
+    let Some(caller) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = caller.to_owned();
@@ -80,7 +80,7 @@ pub async fn upgrade(
                 let _token = token;
                 tokio::select! {
                     _ = cancellation.cancelled() => {}
-                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model) => {}
+                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model, &g.auth) => {}
                 }
             });
     tagged(response, &id)
@@ -144,6 +144,13 @@ pub(super) async fn connect_upstream(
             )));
         };
         let first_deadline = deadline.min(Instant::now() + FIRST);
+        if !g.auth.allows(route.caller).await {
+            return Err(Box::new(reject(
+                &mut audit,
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+            )));
+        }
         match timeout_at(
             first_deadline,
             candidate.credential.authorize_for(&mut request, None),
@@ -162,6 +169,13 @@ pub(super) async fn connect_upstream(
                 audit.attempt("credential_temporarily_unavailable", 503, Some(5));
                 continue;
             }
+        }
+        if !g.auth.allows(route.caller).await {
+            return Err(Box::new(reject(
+                &mut audit,
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+            )));
         }
         if !g.routing.dispatchable(&candidate) {
             audit.attempt("account_changed_before_dispatch", 503, None);

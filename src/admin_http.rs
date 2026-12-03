@@ -23,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ManagementConfig {
     #[serde(default)]
     pub mcp: bool,
+    #[serde(default)]
+    pub identity: bool,
     pub admins: BTreeMap<String, AdminSpec>,
 }
 
@@ -90,11 +92,7 @@ impl AdminAuth {
             {
                 return Err("duplicate administrator credential".into());
             }
-            let mut headers = HeaderMap::new();
-            let value = HeaderValue::from_str(&format!("Bearer {key}"))
-                .map_err(|_| "invalid management administrator credential".to_string())?;
-            headers.insert(header::AUTHORIZATION, value);
-            if callers.identify(&headers).is_some() {
+            if callers.contains_key(&key) {
                 return Err("administrator credential conflicts with caller credential".into());
             }
             credentials.push((id.clone(), spec.role, key));

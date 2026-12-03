@@ -70,12 +70,12 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(config: Config) -> Result<Self, Box<dyn Error>> {
-        let auth = Auth::load(&config)?;
         let usage = config
             .usage
             .as_ref()
             .map(crate::usage_store::Store::open)
             .transpose()?;
+        let auth = Auth::load(&config, usage.as_ref())?;
         let pricing = config
             .usage
             .as_ref()
@@ -93,12 +93,7 @@ impl Gateway {
             if key.is_empty() || !key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
                 return Err("invalid budget administrator credential".into());
             }
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::AUTHORIZATION,
-                header::HeaderValue::from_str(&format!("Bearer {key}"))?,
-            );
-            if auth.identify(&headers).is_some() {
+            if auth.contains_key(key) {
                 return Err("budget administrator credential matches a caller credential".into());
             }
         }
@@ -299,7 +294,7 @@ fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
 
 pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let mut audit = Audit::new();
-    let Some(name) = g.auth.identify(&headers) else {
+    let Some(name) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = name.to_owned();
@@ -492,7 +487,7 @@ async fn forward(
         Protocol::Gemini => Some("x-goog-api-key"),
         _ => None,
     };
-    let Some(name) = g.auth.identify_with_header(req.headers(), key_header) else {
+    let Some(name) = g.auth.identify_with_header(req.headers(), key_header).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     let anthropic_headers = (key_header == Some("x-api-key")).then(|| {
@@ -1074,6 +1069,9 @@ async fn forward(
                 "invalid_upstream_request",
             );
         };
+        if !g.auth.allows(name).await {
+            return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+        }
         match timeout_at(
             first_deadline,
             candidate.credential.authorize_for(&mut request, key_header),
@@ -1092,6 +1090,9 @@ async fn forward(
                 audit.attempt("credential_temporarily_unavailable", 503, Some(5));
                 continue;
             }
+        }
+        if !g.auth.allows(name).await {
+            return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
         }
         if !g.routing.dispatchable(&candidate) {
             audit.attempt("account_changed_before_dispatch", 503, None);
@@ -1134,6 +1135,10 @@ async fn forward(
                         "media_jobs_unavailable",
                     );
                 }
+            }
+            if !g.auth.allows(name).await {
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+                return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
             }
             if !g.routing.dispatchable(&candidate) {
                 audit.attempt("account_changed_before_dispatch", 503, None);
