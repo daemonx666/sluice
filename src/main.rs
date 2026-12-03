@@ -95,6 +95,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         gateway.admin_state = Some(admin_state::AdminState::new(path.clone()));
     }
     let state = Arc::new(gateway);
+    state.claim_usage_authority().await?;
     #[cfg(unix)]
     let reload = start_reload(Arc::clone(&state), path)?;
     let listener = TcpListener::bind(addr).await?;
@@ -259,7 +260,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let app = oidc_http::routes(app);
     let app = member_keys_http::routes(app);
     let app = team_members_http::routes(app);
-    let app = provider_bills_http::routes(app).with_state(state);
+    let mut app = provider_bills_http::routes(app);
+    if state.uses_shared_local_usage() {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            gateway::require_shared_usage,
+        ));
+    }
+    let app = app.with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;

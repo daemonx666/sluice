@@ -60,8 +60,12 @@ impl Auth {
                 .management
                 .as_ref()
                 .is_some_and(|admin| admin.identity);
-            if has_bindings || management_enabled {
-                if config.distributed_traffic.is_some() {
+            let shared_local = config
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.shared_local);
+            if has_bindings || management_enabled || shared_local {
+                if config.distributed_traffic.is_some() && !shared_local {
                     return Err("team identity requires a single identity authority".into());
                 }
                 identity = Some(store.clone());

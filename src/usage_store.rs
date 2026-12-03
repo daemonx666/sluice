@@ -48,6 +48,8 @@ const MAX_QUOTE_BYTES: usize = 64 * 1024;
 pub struct UsageConfig {
     pub path: PathBuf,
     #[serde(default)]
+    pub shared_local: bool,
+    #[serde(default)]
     pub pricing: Option<crate::pricing::Pricing>,
     #[serde(default)]
     pub budget: Option<BudgetConfig>,
@@ -164,11 +166,56 @@ pub struct Store {
     sender: mpsc::Sender<Command>,
     connection: Arc<Mutex<Connection>>,
     failed: Arc<AtomicBool>,
+    shared_local_fingerprint: Option<String>,
+}
+
+#[cfg(unix)]
+fn local_fingerprint(path: &std::path::Path, uuid: &uuid::Uuid) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fmt::Write,
+        os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
+    let canonical_path = std::fs::canonicalize(path)
+        .map_err(|_| "cannot identify shared local usage database".to_owned())?;
+    let metadata = std::fs::metadata(&canonical_path)
+        .map_err(|_| "cannot identify shared local usage database".to_owned())?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(
+            "shared local usage database requires one regular file with no hard links".into(),
+        );
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"sluice-shared-local-usage-v1\0");
+    hash.update(uuid.as_bytes());
+    hash.update(metadata.dev().to_be_bytes());
+    hash.update(metadata.ino().to_be_bytes());
+    hash.update(canonical_path.as_os_str().as_bytes());
+    let mut output = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut output, "{byte:02x}")
+            .map_err(|_| "cannot identify shared local usage database".to_owned())?;
+    }
+    Ok(output)
+}
+
+#[cfg(not(unix))]
+fn local_fingerprint(_path: &std::path::Path, _uuid: &uuid::Uuid) -> Result<String, String> {
+    Err("shared local usage database requires Unix".into())
 }
 
 impl Store {
     pub fn open(config: &UsageConfig) -> Result<Self, String> {
         config.validate()?;
+        #[cfg(unix)]
+        if config.shared_local
+            && let Ok(metadata) = std::fs::metadata(&config.path)
+            && std::os::unix::fs::MetadataExt::nlink(&metadata) != 1
+        {
+            return Err(
+                "shared local usage database requires one regular file with no hard links".into(),
+            );
+        }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -201,7 +248,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=17 => {
+            1..=18 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -302,8 +349,41 @@ impl Store {
             tx.pragma_update(None, "user_version", 17)
                 .map_err(|_| "failed to advance provider bills schema".to_owned())?;
         }
+        if version <= 17 {
+            tx.execute_batch("CREATE TABLE usage_registry_identity (singleton INTEGER PRIMARY KEY NOT NULL, uuid TEXT NOT NULL);")
+                .map_err(|_| "failed to migrate usage identity".to_owned())?;
+            tx.execute(
+                "INSERT INTO usage_registry_identity(singleton,uuid) VALUES(1,?1)",
+                [uuid::Uuid::new_v4().to_string()],
+            )
+            .map_err(|_| "failed to initialize usage identity".to_owned())?;
+            tx.pragma_update(None, "user_version", 18)
+                .map_err(|_| "failed to advance usage identity schema".to_owned())?;
+        }
+        let identity: (i64, String) = tx
+            .query_row(
+                "SELECT singleton,uuid FROM usage_registry_identity WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| "invalid usage identity".to_owned())?;
+        let identity_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM usage_registry_identity", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| "invalid usage identity".to_owned())?;
+        let db_uuid =
+            uuid::Uuid::parse_str(&identity.1).map_err(|_| "invalid usage identity".to_owned())?;
+        if identity.0 != 1 || identity_count != 1 || db_uuid.to_string() != identity.1 {
+            return Err("invalid usage identity".into());
+        }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
+        let shared_local_fingerprint = if config.shared_local {
+            Some(local_fingerprint(&config.path, &db_uuid)?)
+        } else {
+            None
+        };
         let connection = Arc::new(Mutex::new(connection));
         let failed = Arc::new(AtomicBool::new(false));
         let (sender, mut receiver) = mpsc::channel::<Command>(QUEUE_CAPACITY);
@@ -336,7 +416,12 @@ impl Store {
             sender,
             connection,
             failed,
+            shared_local_fingerprint,
         })
+    }
+
+    pub fn shared_local_fingerprint(&self) -> Option<&str> {
+        self.shared_local_fingerprint.as_deref()
     }
 
     pub async fn reserve(&self) -> Result<UsagePermit, ()> {

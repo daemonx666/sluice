@@ -180,6 +180,9 @@ fn now() -> Option<u64> {
         .map(|v| v.as_secs())
 }
 async fn fetch(g: &Gateway, feeds: &ProviderBillFeeds, feed: &Feed) -> Result<(), &'static str> {
+    if !g.shared_usage_ready().await {
+        return Err("shared_usage_unavailable");
+    }
     let store = g.usage.as_ref().ok_or("store_unavailable")?;
     if !g.permits_upstream(&feed.url) {
         return Err("egress_denied");

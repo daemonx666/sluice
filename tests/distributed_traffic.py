@@ -96,10 +96,8 @@ class MockUpstream(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-class DistributedTraffic(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
+class LocalRedis:
+    def start_redis(self):
         if REDIS is None:
             self.skipTest("redis-server is required for the two-instance acceptance")
         self.redis_port = free_port()
@@ -123,6 +121,22 @@ class DistributedTraffic(unittest.TestCase):
                 time.sleep(0.05)
         else:
             self.fail("temporary Redis startup timed out")
+
+    def stop_redis(self):
+        if self.redis.poll() is None:
+            self.redis.terminate()
+            try:
+                self.redis.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.redis.kill()
+                self.redis.wait(timeout=3)
+
+
+class DistributedTraffic(LocalRedis, unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.start_redis()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
         self.server.daemon_threads = True
         self.server.lock = threading.Lock()
@@ -150,15 +164,6 @@ class DistributedTraffic(unittest.TestCase):
         self.server.probe_release.set()
         self.server.shutdown()
         self.server.server_close()
-
-    def stop_redis(self):
-        if self.redis.poll() is None:
-            self.redis.terminate()
-            try:
-                self.redis.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.redis.kill()
-                self.redis.wait(timeout=3)
 
     def stop_gateways(self):
         for proc in self.procs:

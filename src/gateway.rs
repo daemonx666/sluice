@@ -35,7 +35,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -195,6 +195,60 @@ impl Gateway {
             .await
             .map(|owner| owner.map(|owner| owner.team))
             .map_err(|_| ())
+    }
+
+    pub(crate) fn uses_shared_local_usage(&self) -> bool {
+        self.config
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.shared_local)
+    }
+
+    pub(crate) async fn claim_usage_authority(&self) -> Result<(), String> {
+        if !self.uses_shared_local_usage() {
+            return Ok(());
+        }
+        let fingerprint = self
+            .usage
+            .as_ref()
+            .and_then(|store| store.shared_local_fingerprint())
+            .ok_or("shared usage authority fingerprint unavailable")?;
+        let shared = self
+            .distributed_traffic
+            .as_ref()
+            .ok_or("shared usage authority requires Redis")?;
+        match timeout(
+            Duration::from_secs(5),
+            shared.claim_shared_usage(fingerprint),
+        )
+        .await
+        {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err("shared usage authority mismatch in Redis namespace".into()),
+            _ => Err("shared usage authority unavailable".into()),
+        }
+    }
+
+    pub(crate) async fn shared_usage_ready(&self) -> bool {
+        if !self.uses_shared_local_usage() {
+            return true;
+        }
+        let (Some(fingerprint), Some(shared)) = (
+            self.usage
+                .as_ref()
+                .and_then(|store| store.shared_local_fingerprint()),
+            self.distributed_traffic.as_ref(),
+        ) else {
+            return false;
+        };
+        matches!(
+            timeout(
+                Duration::from_secs(3),
+                shared.verify_shared_usage(fingerprint)
+            )
+            .await,
+            Ok(Ok(true))
+        )
     }
 
     pub(crate) fn permits_upstream(&self, url: &reqwest::Url) -> bool {
@@ -1521,6 +1575,21 @@ async fn next_candidate(
             }
         }
     }
+}
+
+pub(crate) async fn require_shared_usage(
+    State(g): State<Arc<Gateway>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.uri().path() != "/healthz" && !g.shared_usage_ready().await {
+        return reject(
+            &mut Audit::new(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared_usage_unavailable",
+        );
+    }
+    next.run(request).await
 }
 
 pub async fn ready(State(g): State<Arc<Gateway>>) -> StatusCode {

@@ -400,6 +400,62 @@ impl DistributedTraffic {
             Err(SharedError::Unavailable)
         }
     }
+    // The authority is durable: a volatile key cannot safely establish ownership.
+    pub async fn claim_shared_usage(&self, fingerprint: &str) -> Result<bool, SharedError> {
+        if !valid_revision(fingerprint) {
+            return Err(SharedError::Unavailable);
+        }
+        let key = self.key("cluster", &["shared-usage"], "authority");
+        let mut manager = self.manager().await?;
+        let result = timeout(
+            OP_TIMEOUT,
+            Script::new(
+                r#"
+                local old=redis.call('GET',KEYS[1])
+                if not old then redis.call('SET',KEYS[1],ARGV[1]); return 1 end
+                if redis.call('PTTL',KEYS[1]) ~= -1 then return -1 end
+                if old == ARGV[1] then return 1 else return 0 end
+            "#,
+            )
+            .key(key)
+            .arg(fingerprint)
+            .invoke_async::<i64>(&mut manager),
+        )
+        .await;
+        match result {
+            Ok(Ok(1)) => Ok(true),
+            Ok(Ok(0)) => Ok(false),
+            _ => Err(SharedError::Unavailable),
+        }
+    }
+
+    pub async fn verify_shared_usage(&self, fingerprint: &str) -> Result<bool, SharedError> {
+        if !valid_revision(fingerprint) {
+            return Err(SharedError::Unavailable);
+        }
+        let key = self.key("cluster", &["shared-usage"], "authority");
+        let mut manager = self.manager().await?;
+        let result = timeout(
+            OP_TIMEOUT,
+            Script::new(
+                r#"
+                local old=redis.call('GET',KEYS[1])
+                if not old then return 0 end
+                if redis.call('PTTL',KEYS[1]) ~= -1 then return -1 end
+                if old == ARGV[1] then return 1 else return 0 end
+            "#,
+            )
+            .key(key)
+            .arg(fingerprint)
+            .invoke_async::<i64>(&mut manager),
+        )
+        .await;
+        match result {
+            Ok(Ok(1)) => Ok(true),
+            Ok(Ok(0)) => Ok(false),
+            _ => Err(SharedError::Unavailable),
+        }
+    }
     pub async fn rotation_ticket(&self, alias: &str) -> Result<u64, SharedError> {
         if alias.is_empty() || alias.len() > 512 || alias.chars().any(char::is_control) {
             return Err(SharedError::Unavailable);

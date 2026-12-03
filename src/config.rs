@@ -177,10 +177,13 @@ impl Config {
         }
         if let Some(management) = &self.management {
             management.validate(&has_secret)?;
-            if management.identity && (self.usage.is_none() || self.distributed_traffic.is_some()) {
-                return Err(
-                    "team identity management requires a single instance and usage storage".into(),
-                );
+            if management.identity
+                && self
+                    .usage
+                    .as_ref()
+                    .is_none_or(|usage| self.distributed_traffic.is_some() && !usage.shared_local)
+            {
+                return Err("team identity management requires a single usage authority".into());
             }
         }
         if !self.provider_bill_feeds.is_empty() {
@@ -213,6 +216,9 @@ impl Config {
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;
+            if usage.shared_local && self.distributed_traffic.is_none() {
+                return Err("shared local usage requires Redis coordination".into());
+            }
             if let Some(pricing) = &usage.pricing {
                 pricing.validate_sale_routes(&self.models)?;
             }
