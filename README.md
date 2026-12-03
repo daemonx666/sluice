@@ -308,6 +308,21 @@ curl --fail-with-body --silent --show-error \
 
 打开返回的 `checkout_url` 付款，用 `GET /v1/wallet/orders/{id}` 查看状态。重试创建订单时复用原金额及幂等键。成功返回页面仅用于导航，钱包入账由服务器验证过的 Stripe 事件驱动。将 Stripe 的 `checkout.session.completed`、`checkout.session.async_payment_succeeded` 和 `checkout.session.expired` 发送至 `POST /webhooks/stripe`，并注入与该端点匹配的签名密钥。启用出网策略时将 `api.stripe.com` 加入允许列表。[Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Webhook 签名校验](https://docs.stripe.com/webhooks/signature)
 
+### Stripe 退款
+
+Operator 使用已付款订单的 `SLUICE_ORDER_ID` 提交整分金额，退款可以分次办理，总额受原订单和钱包可用余额限制。调用方用量已经预留的金额不可用于退款。请求先在本地扣减钱包可用余额，Stripe 确认失败或取消时原额退回钱包。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: wallet-refund-001' \
+  --data-binary '{"amount_micros":100000}' \
+  "http://127.0.0.1:8080/admin/v1/wallet/orders/${SLUICE_ORDER_ID}/refunds"
+```
+
+Viewer 或 Operator 可通过 `GET /admin/v1/wallet/orders/{id}/refunds/{refund_id}` 查看状态。将 `refund.created`、`refund.updated` 和 `refund.failed` 发送到同一 Stripe Webhook。请求超时后使用相同金额和幂等键查询或重试，避免重复发起。超过 23 小时的未确认提交应先核对 Stripe。直接在 Stripe 后台创建的退款需单独核对 Sluice 钱包。[Stripe 退款说明](https://docs.stripe.com/refunds)
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -341,6 +356,7 @@ python3 -B tests/usage_persistence.py
 python3 -B tests/usage_budget.py
 python3 -B tests/prepaid_wallet.py
 python3 -B tests/stripe_checkout.py
+python3 -B tests/stripe_refunds.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv

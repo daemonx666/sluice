@@ -1,4 +1,4 @@
-use crate::usage_store::{CheckoutState, CheckoutUpdate};
+use crate::usage_store::{CheckoutState, CheckoutUpdate, RefundState, RefundUpdate};
 use reqwest::{
     Url,
     header::{CONTENT_TYPE, HeaderMap},
@@ -105,6 +105,11 @@ pub struct Stripe {
     endpoint: Url,
     topups_micros: BTreeSet<u64>,
     live_mode: bool,
+}
+
+pub enum StripeEvent {
+    Checkout(CheckoutUpdate),
+    Refund(RefundUpdate),
 }
 
 pub struct Checkout {
@@ -216,7 +221,7 @@ impl Stripe {
                 "Wallet credit",
             )
             .finish();
-        let mut response = client
+        let response = client
             .post(self.endpoint.clone())
             .bearer_auth(&self.api_key)
             .header("Stripe-Version", STRIPE_VERSION)
@@ -226,22 +231,7 @@ impl Stripe {
             .send()
             .await
             .map_err(|_| ())?;
-        if !response.status().is_success()
-            || response.url() != &self.endpoint
-            || response
-                .content_length()
-                .is_some_and(|n| n > RESPONSE_LIMIT as u64)
-        {
-            return Err(());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-            if chunk.len() > RESPONSE_LIMIT.saturating_sub(bytes.len()) {
-                return Err(());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        let body = response_json(response, &self.endpoint).await?;
         if body.get("object").and_then(serde_json::Value::as_str) != Some("checkout.session")
             || body.get("mode").and_then(serde_json::Value::as_str) != Some("payment")
             || body.get("currency").and_then(serde_json::Value::as_str) != Some("usd")
@@ -267,12 +257,69 @@ impl Stripe {
         })
     }
 
-    pub fn checkout_event(
+    pub async fn create_refund(
+        &self,
+        client: &reqwest::Client,
+        refund_id: &str,
+        intent: &str,
+        amount_micros: u64,
+        now: u64,
+    ) -> Result<RefundUpdate, ()> {
+        if !order_id_valid(refund_id)
+            || !stripe_id(intent, "pi_")
+            || amount_micros == 0
+            || !amount_micros.is_multiple_of(10_000)
+            || amount_micros > i64::MAX as u64
+        {
+            return Err(());
+        }
+        let mut endpoint = self.endpoint.clone();
+        {
+            let mut path = endpoint.path_segments_mut().map_err(|_| ())?;
+            path.pop().pop().push("refunds");
+        }
+        let amount = (amount_micros / 10_000).to_string();
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("payment_intent", intent)
+            .append_pair("amount", &amount)
+            .append_pair("metadata[sluice_refund]", refund_id)
+            .finish();
+        let response = client
+            .post(endpoint.clone())
+            .bearer_auth(&self.api_key)
+            .header("Stripe-Version", STRIPE_VERSION)
+            .header("Idempotency-Key", refund_id)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        let body = response_json(response, &endpoint).await?;
+        let object = body.as_object().ok_or(())?;
+        let metadata = object
+            .get("metadata")
+            .and_then(serde_json::Value::as_object)
+            .ok_or(())?;
+        if metadata
+            .get("sluice_refund")
+            .and_then(serde_json::Value::as_str)
+            != Some(refund_id)
+        {
+            return Err(());
+        }
+        let update = refund_object(object, refund_id, now, None, self.live_mode)?;
+        if update.payment_intent != intent || update.amount_micros != amount_micros {
+            return Err(());
+        }
+        Ok(update)
+    }
+
+    pub fn event(
         &self,
         headers: &HeaderMap,
         body: &[u8],
         now: u64,
-    ) -> Result<Option<CheckoutUpdate>, ()> {
+    ) -> Result<Option<StripeEvent>, ()> {
         let mut headers = headers.get_all("stripe-signature").iter();
         let header = headers.next().ok_or(())?.to_str().map_err(|_| ())?;
         if headers.next().is_some() || header.len() > 8192 {
@@ -330,6 +377,37 @@ impl Stripe {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .ok_or(())?;
+        if matches!(kind, "refund.created" | "refund.updated" | "refund.failed") {
+            let object = event
+                .pointer("/data/object")
+                .and_then(serde_json::Value::as_object)
+                .ok_or(())?;
+            let Some(metadata) = object
+                .get("metadata")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return Ok(None);
+            };
+            let Some(raw_id) = metadata.get("sluice_refund") else {
+                return Ok(None);
+            };
+            let refund_id = raw_id.as_str().filter(|v| order_id_valid(v)).ok_or(())?;
+            if event.get("livemode").and_then(serde_json::Value::as_bool) != Some(self.live_mode)
+                || event
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|id| !stripe_id(id, "evt_"))
+            {
+                return Err(());
+            }
+            let event_at = event
+                .get("created")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| *n <= i64::MAX as u64)
+                .ok_or(())?;
+            let update = refund_object(object, refund_id, now, Some(event_at), self.live_mode)?;
+            return Ok(Some(StripeEvent::Refund(update)));
+        }
         let state = match kind {
             "checkout.session.completed" | "checkout.session.async_payment_succeeded" => {
                 CheckoutState::Paid
@@ -405,7 +483,7 @@ impl Stripe {
             .and_then(serde_json::Value::as_str)
             .filter(|v| stripe_id(v, "evt_"))
             .ok_or(())?;
-        Ok(Some(CheckoutUpdate {
+        Ok(Some(StripeEvent::Checkout(CheckoutUpdate {
             event_id: event_id.to_owned(),
             order_id: order.to_owned(),
             session_id: session_id.to_owned(),
@@ -413,8 +491,78 @@ impl Stripe {
             amount_micros: amount,
             state,
             now,
-        }))
+        })))
     }
+}
+
+async fn response_json(
+    mut response: reqwest::Response,
+    endpoint: &Url,
+) -> Result<serde_json::Value, ()> {
+    if !response.status().is_success()
+        || response.url() != endpoint
+        || response
+            .content_length()
+            .is_some_and(|n| n > RESPONSE_LIMIT as u64)
+    {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if chunk.len() > RESPONSE_LIMIT.saturating_sub(bytes.len()) {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+fn refund_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+    refund_id: &str,
+    observed_at: u64,
+    event_at: Option<u64>,
+    live_mode: bool,
+) -> Result<RefundUpdate, ()> {
+    if object.get("object").and_then(serde_json::Value::as_str) != Some("refund")
+        || object.get("currency").and_then(serde_json::Value::as_str) != Some("usd")
+        || object
+            .get("livemode")
+            .is_some_and(|v| v.as_bool() != Some(live_mode))
+    {
+        return Err(());
+    }
+    let provider_id = object
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| stripe_id(v, "re_"))
+        .ok_or(())?;
+    let intent = object
+        .get("payment_intent")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| stripe_id(v, "pi_"))
+        .ok_or(())?;
+    let amount = object
+        .get("amount")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| n.checked_mul(10_000))
+        .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+        .ok_or(())?;
+    let state = match object.get("status").and_then(serde_json::Value::as_str) {
+        Some("pending" | "requires_action") => RefundState::Pending,
+        Some("succeeded") => RefundState::Succeeded,
+        Some("failed" | "canceled") => RefundState::Failed,
+        _ => return Err(()),
+    };
+    Ok(RefundUpdate {
+        refund_id: refund_id.to_owned(),
+        provider_id: provider_id.to_owned(),
+        payment_intent: intent.to_owned(),
+        amount_micros: amount,
+        state,
+        observed_at,
+        event_at,
+    })
 }
 
 #[cfg(test)]
@@ -451,18 +599,17 @@ mod tests {
             HeaderValue::from_str(&format!("t=1000,v1={},v1={signature}", "00".repeat(32)))
                 .unwrap(),
         );
-        let event = stripe
-            .checkout_event(&headers, body, 1000)
-            .unwrap()
-            .unwrap();
+        let Some(StripeEvent::Checkout(event)) = stripe.event(&headers, body, 1000).unwrap() else {
+            panic!("expected checkout")
+        };
         assert_eq!(event.amount_micros, 1_000_000);
-        assert!(stripe.checkout_event(&headers, body, 1301).is_err());
-        assert!(stripe.checkout_event(&headers, b"{}", 1000).is_err());
+        assert!(stripe.event(&headers, body, 1301).is_err());
+        assert!(stripe.event(&headers, b"{}", 1000).is_err());
         headers.insert(
             "stripe-signature",
             HeaderValue::from_str(&format!("t=1000,t=1000,v1={signature}")).unwrap(),
         );
-        assert!(stripe.checkout_event(&headers, body, 1000).is_err());
+        assert!(stripe.event(&headers, body, 1000).is_err());
     }
 
     #[test]
@@ -486,5 +633,30 @@ mod tests {
         let mut invalid = config.clone();
         invalid.api_base_url = "https://evil.test/v1".into();
         assert!(invalid.endpoint().is_err());
+    }
+    #[test]
+    fn verifies_refund_event_and_checks_state_amount_and_mode() {
+        let stripe = fixture();
+        let body = br#"{"id":"evt_2","type":"refund.updated","created":999,"livemode":false,"data":{"object":{"object":"refund","id":"re_1","metadata":{"sluice_refund":"4e36eec1-51da-4161-ac98-f99b6a267925"},"status":"succeeded","payment_intent":"pi_1","currency":"usd","amount":100}}}"#;
+        let signed = [b"1000.".as_slice(), body].concat();
+        let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, b"secret"), &signed);
+        let signature = digest
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "stripe-signature",
+            HeaderValue::from_str(&format!("t=1000,v1={signature}")).unwrap(),
+        );
+        let Some(StripeEvent::Refund(event)) = stripe.event(&headers, body, 1000).unwrap() else {
+            panic!("expected refund")
+        };
+        assert_eq!(event.provider_id, "re_1");
+        assert_eq!(event.amount_micros, 1_000_000);
+        assert_eq!(event.event_at, Some(999));
+        assert!(matches!(event.state, RefundState::Succeeded));
+        assert!(stripe.event(&headers, body, 1301).is_err());
     }
 }

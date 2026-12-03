@@ -105,6 +105,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/admin/v1/usage", get(admin_http::usage))
         .route("/admin/v1/wallet", get(wallet_http::admin_wallet))
         .route(
+            "/admin/v1/wallet/orders/{id}/refunds",
+            post(stripe_http::create_refund),
+        )
+        .route(
+            "/admin/v1/wallet/orders/{id}/refunds/{refund_id}",
+            get(stripe_http::refund),
+        )
+        .route(
             "/admin/v1/wallet/adjustments",
             post(wallet_http::adjustment),
         )

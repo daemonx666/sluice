@@ -1,8 +1,10 @@
 mod budget;
 mod orders;
+mod refunds;
 mod wallet;
 pub use budget::{BudgetConfig, BudgetError};
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
+pub(crate) use refunds::{RefundError, RefundState, RefundUpdate};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -159,7 +161,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=5 => {
+            1..=6 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -191,6 +193,11 @@ impl Store {
             orders::migrate(&tx).map_err(|_| "failed to migrate wallet orders".to_owned())?;
             tx.pragma_update(None, "user_version", 5)
                 .map_err(|_| "failed to advance order schema".to_owned())?;
+        }
+        if version <= 5 {
+            refunds::migrate(&tx).map_err(|_| "failed to migrate wallet refunds".to_owned())?;
+            tx.pragma_update(None, "user_version", 6)
+                .map_err(|_| "failed to advance refund schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
