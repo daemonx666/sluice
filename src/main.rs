@@ -30,6 +30,7 @@ mod routing_policy;
 mod stream;
 mod stripe;
 mod stripe_http;
+mod subscription_http;
 mod traffic;
 mod usage_http;
 mod usage_store;
@@ -122,6 +123,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/models", get(gateway::models))
         .route("/v1/usage", get(usage_http::list))
         .route("/v1/wallet", get(wallet_http::wallet))
+        .route(
+            "/v1/subscriptions",
+            get(subscription_http::list).post(subscription_http::purchase),
+        )
         .route("/v1/wallet/orders", post(stripe_http::create))
         .route("/v1/wallet/orders/{id}", get(stripe_http::order))
         .route("/webhooks/stripe", post(stripe_http::webhook))

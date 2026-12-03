@@ -1460,10 +1460,17 @@ async fn reserve_caller_budget(
     else {
         return Ok(());
     };
-    let wallet_enabled = usage
-        .wallet
-        .as_ref()
-        .is_some_and(|wallet| wallet.callers.contains(&audit.caller));
+    let options = crate::usage_store::ReserveOptions {
+        wallet_enabled: usage
+            .wallet
+            .as_ref()
+            .is_some_and(|wallet| wallet.callers.contains(&audit.caller)),
+        required_alias: usage
+            .subscriptions
+            .as_ref()
+            .filter(|config| config.required_callers.contains(&audit.caller))
+            .map(|_| audit.alias.as_str()),
+    };
     let store = g.usage.as_ref().expect("validated budget has store");
     let currency = &g
         .pricing
@@ -1475,14 +1482,7 @@ async fn reserve_caller_budget(
         .map_or(0, |elapsed| elapsed.as_secs());
     match timeout_at(
         deadline,
-        store.reserve_budget(
-            &audit.caller,
-            &audit.id,
-            policy,
-            currency,
-            now,
-            wallet_enabled,
-        ),
+        store.reserve_budget(&audit.caller, &audit.id, policy, currency, now, options),
     )
     .await
     {
@@ -1503,6 +1503,21 @@ async fn reserve_caller_budget(
                 "wallet_insufficient",
             )))
         }
+        Ok(Err(crate::usage_store::BudgetError::SubscriptionRequired)) => Err(Box::new(reject(
+            audit,
+            StatusCode::PAYMENT_REQUIRED,
+            "subscription_required",
+        ))),
+        Ok(Err(crate::usage_store::BudgetError::SubscriptionModelDenied)) => Err(Box::new(reject(
+            audit,
+            StatusCode::FORBIDDEN,
+            "subscription_model_denied",
+        ))),
+        Ok(Err(crate::usage_store::BudgetError::SubscriptionQuota)) => Err(Box::new(reject(
+            audit,
+            StatusCode::TOO_MANY_REQUESTS,
+            "subscription_quota_exhausted",
+        ))),
         _ => Err(Box::new(reject(
             audit,
             StatusCode::SERVICE_UNAVAILABLE,

@@ -42,14 +42,14 @@ fn public_id(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
-fn clock() -> Result<u64, ()> {
+pub(crate) fn clock() -> Result<u64, ()> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .map_err(|_| ())
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Option<String> {
     let mut values = headers.get_all("idempotency-key").iter();
     let value = values.next()?.to_str().ok()?;
     if values.next().is_some()

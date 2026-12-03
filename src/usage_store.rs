@@ -1,8 +1,9 @@
 mod budget;
 mod orders;
 mod refunds;
+mod subscriptions;
 mod wallet;
-pub use budget::{BudgetConfig, BudgetError};
+pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
 pub(crate) use refunds::{RefundError, RefundState, RefundUpdate};
 use rusqlite::{Connection, OpenFlags, params};
@@ -15,6 +16,7 @@ use std::{
     },
     time::Duration,
 };
+pub(crate) use subscriptions::SubscriptionError;
 use tokio::sync::{mpsc, oneshot};
 pub(crate) use wallet::WalletError;
 
@@ -31,6 +33,7 @@ pub struct UsageConfig {
     #[serde(default)]
     pub budget: Option<BudgetConfig>,
     pub wallet: Option<wallet::WalletConfig>,
+    pub subscriptions: Option<subscriptions::SubscriptionConfig>,
 }
 
 impl UsageConfig {
@@ -64,6 +67,16 @@ impl UsageConfig {
                 .any(|id| !budget.callers.contains_key(id))
             {
                 return Err("each wallet caller must have a budget policy".into());
+            }
+        }
+        if let Some(subscriptions) = &self.subscriptions {
+            subscriptions.validate()?;
+            let wallet = self
+                .wallet
+                .as_ref()
+                .ok_or("subscriptions require a wallet")?;
+            if !subscriptions.required_callers.is_subset(&wallet.callers) {
+                return Err("each subscription caller must have a wallet policy".into());
             }
         }
         Ok(())
@@ -161,7 +174,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=6 => {
+            1..=7 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -198,6 +211,12 @@ impl Store {
             refunds::migrate(&tx).map_err(|_| "failed to migrate wallet refunds".to_owned())?;
             tx.pragma_update(None, "user_version", 6)
                 .map_err(|_| "failed to advance refund schema".to_owned())?;
+        }
+        if version <= 6 {
+            subscriptions::migrate(&tx)
+                .map_err(|_| "failed to migrate subscriptions".to_owned())?;
+            tx.pragma_update(None, "user_version", 7)
+                .map_err(|_| "failed to advance subscription schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;

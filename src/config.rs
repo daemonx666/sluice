@@ -139,6 +139,17 @@ impl Config {
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;
+            if let Some(subscriptions) = &usage.subscriptions {
+                for plan in subscriptions.plans.values() {
+                    if plan
+                        .model_aliases
+                        .iter()
+                        .any(|alias| !self.models.contains_key(alias))
+                    {
+                        return Err("subscription plan references an unknown model alias".into());
+                    }
+                }
+            }
             if let Some(budget) = &usage.budget {
                 let pricing = usage
                     .pricing

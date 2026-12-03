@@ -56,9 +56,18 @@ impl BudgetConfig {
 pub enum BudgetError {
     Exhausted,
     WalletInsufficient,
+    SubscriptionRequired,
+    SubscriptionModelDenied,
+    SubscriptionQuota,
     Conflict,
     NotFound,
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReserveOptions<'a> {
+    pub wallet_enabled: bool,
+    pub required_alias: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -140,7 +149,7 @@ impl Store {
         policy: &BudgetPolicy,
         currency: &str,
         now: u64,
-        wallet_enabled: bool,
+        options: ReserveOptions<'_>,
     ) -> Result<(), BudgetError> {
         if !valid_text(caller)
             || !valid_text(request_id)
@@ -152,6 +161,9 @@ impl Store {
             return Err(BudgetError::Unavailable);
         }
         let start = day(now)?;
+        let now = integer(now)?;
+        let wallet_enabled = options.wallet_enabled;
+        let required_alias = options.required_alias.map(str::to_owned);
         let hold = integer(policy.reservation_micros)?;
         integer(policy.daily_limit_micros)?;
         let connection = Arc::clone(&self.connection);
@@ -164,6 +176,7 @@ impl Store {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| BudgetError::Unavailable)?;
             let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM budget_reservations WHERE request_id=?1 UNION ALL SELECT 1 FROM usage_requests WHERE request_id=?1)", [&request_id], |r| r.get(0)).map_err(|_| BudgetError::Unavailable)?;
             if exists { return Err(BudgetError::Conflict); }
+            let subscription_id = required_alias.as_deref().map(|alias|super::subscriptions::authorize(&tx,&caller,&currency,alias,now)).transpose()?;
             let current = snapshot(&tx, &caller, &currency, start)?;
             let used = current.settled_micros.checked_add(current.held_micros).and_then(|n| n.checked_add(policy.reservation_micros)).ok_or(BudgetError::Unavailable)?;
             if used > policy.daily_limit_micros { return Err(BudgetError::Exhausted); }
@@ -171,7 +184,7 @@ impl Store {
                 let (balance, wallet_holds) = wallet::balance_and_held(&tx,&caller,&currency).map_err(|_| BudgetError::Unavailable)?;
                 if i128::from(balance) - i128::from(wallet_holds) < i128::from(policy.reservation_micros) { return Err(BudgetError::WalletInsufficient); }
             }
-            tx.execute("INSERT INTO budget_reservations (request_id,caller,currency,day_start,held_micros,state,actual_micros,wallet_enabled) VALUES (?1,?2,?3,?4,?5,'held',NULL,?6)", params![request_id,caller,currency,start,hold,wallet_enabled]).map_err(|_| BudgetError::Unavailable)?;
+            tx.execute("INSERT INTO budget_reservations (request_id,caller,currency,day_start,held_micros,state,actual_micros,wallet_enabled,subscription_id) VALUES (?1,?2,?3,?4,?5,'held',NULL,?6,?7)", params![request_id,caller,currency,start,hold,wallet_enabled,subscription_id]).map_err(|_| BudgetError::Unavailable)?;
             tx.commit().map_err(|_| BudgetError::Unavailable)
         }).await.map_err(|_| BudgetError::Unavailable)?
     }

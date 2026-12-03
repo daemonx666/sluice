@@ -323,6 +323,21 @@ curl --fail-with-body --silent --show-error \
 
 Viewer 或 Operator 可通过 `GET /admin/v1/wallet/orders/{id}/refunds/{refund_id}` 查看状态。将 `refund.created`、`refund.updated` 和 `refund.failed` 发送到同一 Stripe Webhook。请求超时后使用相同金额和幂等键查询或重试，避免重复发起。超过 23 小时的未确认提交应先核对 Stripe。直接在 Stripe 后台创建的退款需单独核对 Sluice 钱包。[Stripe 退款说明](https://docs.stripe.com/refunds)
 
+### 订阅套餐
+
+[完整配置](examples/subscriptions.toml)展示使用钱包购买固定周期套餐。指定的调用方需有有效套餐，且请求的模型须同时由调用方和套餐授权。套餐请求额度按周期计数，与钱包余额及日预算一起在出站前校验。已经购买的套餐保留当时的价格、模型和请求额度，提前续购会在当前周期结束时生效。套餐购买费及上游调用费用分别记账。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_CALLER_KEY}" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: subscription-term-001' \
+  --data-binary '{"plan":"standard"}' \
+  http://127.0.0.1:8080/v1/subscriptions
+```
+
+`GET /v1/subscriptions` 返回可购买套餐、续期排队状态以及本周期已用请求数。重试购买时复用原幂等键。出站前终止的请求会释放周期名额；已尝试调用上游的请求会计入周期。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -357,6 +372,7 @@ python3 -B tests/usage_budget.py
 python3 -B tests/prepaid_wallet.py
 python3 -B tests/stripe_checkout.py
 python3 -B tests/stripe_refunds.py
+python3 -B tests/subscriptions.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
