@@ -1,5 +1,8 @@
 use crate::{
-    capabilities::Profile, credential::AccountSpec, probe::ProbeConfig, traffic::TrafficConfig,
+    capabilities::{Profile, Protocol},
+    credential::AccountSpec,
+    probe::ProbeConfig,
+    traffic::TrafficConfig,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +34,8 @@ pub struct Target {
     pub weight: NonZeroU16,
     #[serde(default)]
     pub context_group: Option<String>,
+    #[serde(default)]
+    pub convert_from: Option<Protocol>,
 }
 
 fn default_weight() -> NonZeroU16 {
@@ -146,6 +151,26 @@ impl Config {
                     return Err(format!("invalid context_group in models.{alias}"));
                 }
                 let upstream = &self.upstreams[&target.upstream];
+                if let Some(source) = target.convert_from {
+                    let required = match source {
+                        Protocol::ChatCompletions => Protocol::Responses,
+                        Protocol::Responses => Protocol::ChatCompletions,
+                        _ => {
+                            return Err(format!(
+                                "unsupported convert_from protocol in models.{alias}"
+                            ));
+                        }
+                    };
+                    if !upstream
+                        .models
+                        .get(&target.model)
+                        .is_some_and(|profile| profile.protocols.contains(&required))
+                    {
+                        return Err(format!(
+                            "conversion requires a declared destination protocol in models.{alias}"
+                        ));
+                    }
+                }
                 let has_profiles = !upstream.models.is_empty();
                 if has_profiles && !upstream.models.contains_key(&target.model) {
                     return Err(format!("undeclared model in models.{alias}"));

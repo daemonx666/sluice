@@ -1,5 +1,6 @@
 mod audit;
 mod auth;
+mod bridge;
 mod capabilities;
 mod config;
 mod credential;

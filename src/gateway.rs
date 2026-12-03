@@ -1,6 +1,7 @@
 use crate::{
     audit::Audit,
     auth::Auth,
+    bridge::Bridge,
     capabilities::{Protocol, Requirements},
     config::Config,
     protocol::Operation,
@@ -406,11 +407,25 @@ async fn forward(
     } else {
         &input
     };
+    let mut bridge = if !streaming
+        && context.previous.is_none()
+        && g.config.models[&alias]
+            .iter()
+            .any(|target| target.convert_from == Some(operation.protocol()))
+    {
+        Bridge::request(operation, &input)
+    } else {
+        None
+    };
+    let converted_requirements = bridge
+        .as_ref()
+        .map(|bridge| Requirements::native(bridge.operation.protocol(), &bridge.body, false));
     let route = RouteRequest {
         config: &g.config,
         alias: &alias,
         caller: name,
         pinned: context.previous.as_ref(),
+        converted_requirements,
         requirements: Requirements::native(operation.protocol(), requirements_body, streaming),
         session: session_id
             .as_deref()
@@ -453,6 +468,11 @@ async fn forward(
         audit.upstream.clone_from(&candidate.upstream);
         audit.model.clone_from(&candidate.model);
         audit.account.clone_from(&candidate.account);
+        let upstream_operation = if candidate.converted {
+            bridge.as_ref().expect("conversion selected").operation
+        } else {
+            operation
+        };
         let base_url = &g.config.upstreams[&candidate.upstream].base_url;
         let first_deadline = deadline.min(Instant::now() + FIRST);
         let resource_id = context
@@ -460,7 +480,8 @@ async fn forward(
             .as_ref()
             .filter(|_| resource)
             .map(|r| r.upstream_id.as_str());
-        let Some(endpoint) = operation.path(base_url, resource_id.unwrap_or(&candidate.model))
+        let Some(endpoint) =
+            upstream_operation.path(base_url, resource_id.unwrap_or(&candidate.model))
         else {
             return reject(
                 &mut audit,
@@ -468,9 +489,14 @@ async fn forward(
                 "invalid_upstream_request",
             );
         };
-        let outbound = match operation {
+        let outbound = match upstream_operation {
             Operation::ResponsesGet => g.client.get(endpoint),
             Operation::ResponsesDelete => g.client.delete(endpoint),
+            _ if candidate.converted => {
+                let converted = &mut bridge.as_mut().expect("conversion selected").body;
+                upstream_operation.rewrite_request(converted, &candidate.model);
+                g.client.post(endpoint).json(converted)
+            }
             _ => {
                 operation.rewrite_request(&mut input, &candidate.model);
                 context.apply_request(&mut input);
@@ -595,6 +621,7 @@ async fn forward(
                         streaming,
                         deadline,
                         first_deadline,
+                        upstream_operation,
                     },
                     g.response_store.as_ref(),
                 )
@@ -662,6 +689,7 @@ struct ReplyTiming {
     streaming: bool,
     deadline: Instant,
     first_deadline: Instant,
+    upstream_operation: Operation,
 }
 
 async fn complete(
@@ -677,6 +705,7 @@ async fn complete(
         streaming,
         deadline,
         first_deadline,
+        upstream_operation,
     } = timing;
     if streaming {
         let valid = response
@@ -740,12 +769,22 @@ async fn complete(
     let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
         return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_json");
     };
-    if !operation.valid_reply(&value) {
+    if !upstream_operation.valid_reply(&value) {
         return reject(
             &mut audit,
             StatusCode::BAD_GATEWAY,
             "invalid_upstream_completion",
         );
+    }
+    if upstream_operation != operation {
+        let Ok(translated) = Bridge::reply(operation, &value, &alias) else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "unsupported_upstream_conversion",
+            );
+        };
+        value = translated;
     }
     if matches!(
         operation,

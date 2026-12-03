@@ -71,6 +71,10 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
     pub fn native(protocol: Protocol, body: &Value, streaming: bool) -> Self {
         if protocol == Protocol::ChatCompletions {
             return Self::chat(body, streaming);

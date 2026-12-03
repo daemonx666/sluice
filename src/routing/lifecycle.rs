@@ -26,6 +26,7 @@ impl Account {
             model: model.into(),
             credential: Arc::clone(self.credential.as_ref()?),
             probe_version: self.probe_version,
+            converted: false,
         })
     }
     pub(super) fn matches(&self, c: &Candidate) -> bool {

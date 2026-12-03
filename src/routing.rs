@@ -15,6 +15,7 @@ pub struct Candidate {
     pub account: String,
     pub model: String,
     pub credential: Arc<Credential>,
+    pub converted: bool,
     probe_version: u64,
 }
 
@@ -80,6 +81,7 @@ pub struct RouteRequest<'a> {
     pub alias: &'a str,
     pub caller: &'a str,
     pub requirements: Requirements,
+    pub converted_requirements: Option<Requirements>,
     pub session: Option<SessionKey>,
     pub pinned: Option<&'a crate::response_store::StoredResponse>,
 }
@@ -257,6 +259,7 @@ impl Routing {
         }
 
         let mut choices = Vec::new();
+        let mut conversions = vec![false; targets.len()];
         let mut pinned = None;
         let mut compatible = false;
         let mut context_compatible = false;
@@ -275,8 +278,28 @@ impl Routing {
                 .models
                 .get(&target.model);
             if let Some(reason) = request.requirements.mismatch_optional(profile) {
-                denied.push((index, reason));
-                continue;
+                if target.convert_from == Some(request.requirements.protocol())
+                    && request
+                        .converted_requirements
+                        .as_ref()
+                        .is_some_and(|requirements| {
+                            requirements.mismatch_optional(profile).is_none()
+                        })
+                {
+                    conversions[index] = true;
+                } else {
+                    denied.push((
+                        index,
+                        if target.convert_from == Some(request.requirements.protocol())
+                            && request.converted_requirements.is_none()
+                        {
+                            "unsupported_protocol_conversion"
+                        } else {
+                            reason
+                        },
+                    ));
+                    continue;
+                }
             }
             compatible = true;
             let same_target = binding.as_ref().is_some_and(|b| b.target == index);
@@ -352,6 +375,9 @@ impl Routing {
             };
         }
         let selected = pinned.unwrap_or_else(|| {
+            if choices.iter().any(|choice| !conversions[choice.target]) {
+                choices.retain(|choice| !conversions[choice.target]);
+            }
             let credits = state
                 .credits
                 .entry(request.alias.to_owned())
@@ -367,9 +393,10 @@ impl Routing {
             pool.next = (selected.account + 1) % pool.accounts.len();
         }
         let account = &pool.accounts[selected.account];
-        let candidate = account
+        let mut candidate = account
             .candidate(&target.upstream, &target.model)
             .expect("eligible account has credentials");
+        candidate.converted = conversions[selected.target];
         traffic.commit(
             request.caller,
             request.alias,
@@ -475,6 +502,7 @@ accounts = { c = "unused" }
             requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
             session: None,
             pinned: None,
+            converted_requirements: None,
         }
     }
 

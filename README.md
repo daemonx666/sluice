@@ -32,6 +32,12 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。Responses 可通过可选的持久化服务端上下文续聊。对于供应商原生 conversation、后台作业、容器、文件标识和 Gemini 缓存标识，当前网关会在需要资源授权的入口拒绝这些引用。其余协议批次见[协议实施计划](docs/plans/2026-12-03-client-protocols.md)。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
 
+### OpenAI 协议转换
+
+为候选目标配置 `convert_from = "chat_completions"`，可用声明了 `responses` 的上游响应 Chat Completions 请求。配置 `convert_from = "responses"`，可用声明了 `chat_completions` 的上游响应 Responses 请求，客户端需显式传 `store: false`。有可用原生候选时优先使用原生转发。
+
+本批支持非流式文本、自定义函数定义、参数及工具结果。未实现等价转换的参数在转发前返回 400。转换得到的 Responses ID 用于标识本次响应。流式转换、托管上下文、多模态、结构化输出与内置工具仍按各自原生入口支持范围使用。
+
 ### Responses 服务端上下文
 
 在单实例部署的持久数据目录中配置 SQLite 文件。SQLite 记录调用方、模型别名、上游位置、账号 ID 与响应标识映射，正文留在供应商端。部署进程需要读写该目录。
@@ -110,6 +116,7 @@ python3 tests/account_lifecycle.py
 python3 -B tests/traffic_control.py
 python3 -B tests/native_protocols.py
 python3 -B tests/response_context.py
+python3 -B tests/protocol_conversion.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0
