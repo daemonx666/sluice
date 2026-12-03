@@ -1,8 +1,9 @@
+use super::{CostSnapshot, cost_endpoint, daily_window, timestamp};
 use crate::gateway::Gateway;
 use reqwest::{Url, header::HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashSet;
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use time::UtcOffset;
 use tokio::time::Instant;
 
 const PATH: &str = "/v1/organizations/analytics/cost";
@@ -18,10 +19,6 @@ pub(super) struct Spec {
     pub ending_at: String,
 }
 
-fn timestamp(value: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(value, &Rfc3339).ok()
-}
-
 impl Spec {
     pub(super) fn validate(&self, url: &Url) -> Result<(), String> {
         let valid_org = (1..=128).contains(&self.organization_id.len())
@@ -29,48 +26,14 @@ impl Spec {
                 .organization_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        let official = url.scheme() == "https"
-            && url.host_str() == Some("api.anthropic.com")
-            && url.port_or_known_default() == Some(443);
-        let loopback = url.scheme() == "http"
-            && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-            || url.scheme() == "http"
-                && matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
-        let (Some(start), Some(end)) = (timestamp(&self.starting_at), timestamp(&self.ending_at))
-        else {
-            return Err("invalid Anthropic cost time range".into());
-        };
         if !valid_org
-            || !(official || loopback)
-            || url.path() != PATH
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || start.offset() != UtcOffset::UTC
-            || end.offset() != UtcOffset::UTC
-            || start.unix_timestamp() % 86_400 != 0
-            || end.unix_timestamp() % 86_400 != 0
-            || start.nanosecond() != 0
-            || end.nanosecond() != 0
-            || end <= start
-            || (end - start).whole_seconds() > 31 * 86_400
+            || !cost_endpoint(url, "api.anthropic.com", PATH)
+            || daily_window(&self.starting_at, &self.ending_at).is_none()
         {
             return Err("invalid Anthropic cost configuration".into());
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Serialize)]
-pub(super) struct CostSnapshot {
-    starting_at: String,
-    ending_at: String,
-    data_refreshed_at: Option<String>,
-    currency: &'static str,
-    amount_micros: Option<i64>,
-    row_count: usize,
-    coverage: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -134,8 +97,7 @@ pub(super) async fn fetch(
     deadline: Instant,
 ) -> Result<CostSnapshot, &'static str> {
     spec.validate(base).map_err(|_| ERROR)?;
-    let start = timestamp(&spec.starting_at).ok_or(ERROR)?;
-    let end = timestamp(&spec.ending_at).ok_or(ERROR)?;
+    let (start, end) = daily_window(&spec.starting_at, &spec.ending_at).ok_or(ERROR)?;
     let mut next: Option<String> = None;
     let mut cursors = HashSet::new();
     let mut days = HashSet::new();

@@ -294,6 +294,25 @@ ending_at = "2026-12-01T00:00:00Z"
 
 Viewer 在账单源状态的 `cost_snapshot` 中查看美元微单位金额、数据水位与时间范围覆盖。水位只表示上游处理到的时间，已覆盖日期仍可能回补。快照随后续采集更新，账本继续导入经核对的正式账单。采集需 Claude Console Admin API Key 或 Claude Enterprise 的 `read:analytics` API Key。[Claude 成本 API 说明](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api)
 
+#### OpenAI 组织成本快照
+
+OpenAI 成本源同样从已有账单源状态查看。以下示例使用已配置的 OpenAI 上游和单独的组织 Admin API Key，出网白名单需允许 `api.openai.com`。采集范围使用 UTC 午夜对齐的起止时间，最长 31 天。
+
+```toml
+[provider_bill_feeds.openai]
+url = "https://api.openai.com/v1/organization/costs"
+upstream = "openai"
+token_env = "SLUICE_OPENAI_COST_ADMIN_KEY"
+interval_seconds = 3600
+
+[provider_bill_feeds.openai.openai_cost]
+organization_id = "org-example"
+starting_at = "2026-11-01T00:00:00Z"
+ending_at = "2026-12-01T00:00:00Z"
+```
+
+状态显示日桶覆盖情况和汇总金额。日桶缺失时按已返回数据展示，全部无数据时金额为空。金额按原始十进制值汇总后转换为美元微单位。快照随上游更新，正式账单继续沿用已有导入流程。[OpenAI Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs)
+
 ### 日预算与对账
 
 日预算按调用方、币种和 UTC 日期维护。启用预算的调用方可访问 `GET /v1/usage/budget`，查看当日已结金额、跨日未结占用以及当前上限。

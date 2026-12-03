@@ -90,10 +90,60 @@ class AnthropicCostFeed(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class OpenAICostFeed(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query)
+        with self.server.lock:
+            self.server.calls.append((parsed.path, query, {
+                "authorization": self.headers.get("Authorization"),
+                "organization": self.headers.get("OpenAI-Organization"),
+                "api_key": self.headers.get("x-api-key"),
+            }))
+            mode = self.server.mode
+        page = query.get("page", [None])[0]
+        first_bucket = page is None or mode == "duplicate"
+        start = 1788220800 if first_bucket else 1788307200
+        amount = 1.2345674 if page is None else 2.3456784
+        bucket = {
+            "object": "bucket",
+            "start_time": start,
+            "end_time": start + 86400,
+            "results": [{"object": "organization.costs.result", "amount": {
+                "value": amount,
+                "currency": "eur" if mode == "wrong_currency" else "usd",
+            }}],
+        }
+        empty = mode == "unavailable"
+        single = mode in ("unavailable", "missing")
+        payload = {
+            "object": "page",
+            "data": [] if empty else [bucket],
+            "has_more": not single and page is None,
+            "next_page": "openai-cursor-two" if not single and page is None else None,
+        }
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class ProviderBills(unittest.TestCase):
     def setUp(self):
-        if self._testMethodName.startswith(("test_feed_", "test_anthropic_cost_")):
-            handler = AnthropicCostFeed if self._testMethodName.startswith("test_anthropic_cost_") else BillFeed
+        if self._testMethodName.startswith(("test_feed_", "test_anthropic_cost_", "test_openai_cost_")):
+            if self._testMethodName.startswith("test_anthropic_cost_"):
+                handler = AnthropicCostFeed
+            elif self._testMethodName.startswith("test_openai_cost_"):
+                handler = OpenAICostFeed
+            else:
+                handler = BillFeed
             self.feed = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             self.feed.daemon_threads = True
             self.feed.lock = threading.Lock()
@@ -129,7 +179,13 @@ streaming = true
 '''
             if hasattr(self, "feed"):
                 is_anthropic = self._testMethodName.startswith("test_anthropic_cost_")
-                endpoint = "/v1/organizations/analytics/cost" if is_anthropic else "/feed"
+                is_openai = self._testMethodName.startswith("test_openai_cost_")
+                if is_anthropic:
+                    endpoint = "/v1/organizations/analytics/cost"
+                elif is_openai:
+                    endpoint = "/v1/organization/costs"
+                else:
+                    endpoint = "/feed"
                 config += f'''
 [egress]
 allowed_hosts = ["127.0.0.1"]
@@ -145,6 +201,13 @@ interval_seconds = 1
                     config += '''
 [provider_bill_feeds.local.anthropic_cost]
 organization_id = "org_test"
+starting_at = "2026-09-01T00:00:00Z"
+ending_at = "2026-09-03T00:00:00Z"
+'''
+                elif is_openai:
+                    config += '''
+[provider_bill_feeds.local.openai_cost]
+organization_id = "org-cost-test"
 starting_at = "2026-09-01T00:00:00Z"
 ending_at = "2026-09-03T00:00:00Z"
 '''
@@ -292,6 +355,64 @@ ending_at = "2026-09-03T00:00:00Z"
                                  (item.get("cost_snapshot") or {}).get("coverage") == "unavailable")
         self.assertIsNone(missing["cost_snapshot"]["amount_micros"])
         self.assertEqual(missing["cost_snapshot"]["row_count"], 0)
+        self.assertEqual(self.feed_bills(), [])
+
+    def test_openai_cost_pagination_precision_and_recovery(self):
+        self.assertEqual(self.request("GET", BASE + "/feeds", key=None)[0], 401)
+        self.assertEqual(self.request("GET", BASE + "/feeds", key=CALLER)[0], 401)
+        row = self.wait_feed(lambda item: item.get("cost_snapshot") is not None and
+                             item["last_error"] is None)
+        snapshot = row["cost_snapshot"]
+        self.assertEqual(snapshot, {
+            "starting_at": "2026-09-01T00:00:00Z",
+            "ending_at": "2026-09-03T00:00:00Z",
+            "data_refreshed_at": None,
+            "currency": "USD",
+            "amount_micros": 3580246,
+            "row_count": 2,
+            "coverage": "reported_buckets",
+        })
+        self.assertEqual((row["created"], row["replayed"]), (0, 0))
+        self.assertEqual(self.feed_bills(), [])
+        with self.feed.lock:
+            calls = list(self.feed.calls)
+        self.assertGreaterEqual(len(calls), 2)
+        first, second = calls[:2]
+        for path, query, headers in (first, second):
+            self.assertEqual(path, "/v1/organization/costs")
+            self.assertEqual(query["start_time"], ["1788220800"])
+            self.assertEqual(query["end_time"], ["1788393600"])
+            self.assertEqual(query["bucket_width"], ["1d"])
+            self.assertEqual(headers, {
+                "authorization": "Bearer " + FEED_TOKEN,
+                "organization": "org-cost-test",
+                "api_key": None,
+            })
+        self.assertNotIn("page", first[1])
+        self.assertEqual(second[1]["page"], ["openai-cursor-two"])
+
+        for mode in ("duplicate", "wrong_currency"):
+            with self.feed.lock:
+                self.feed.mode = mode
+            failed = self.wait_feed(lambda item: item["last_error"] is not None)
+            self.assertEqual(failed["cost_snapshot"], snapshot)
+            self.assertEqual(self.feed_bills(), [])
+            with self.feed.lock:
+                self.feed.mode = "valid"
+            self.wait_feed(lambda item: item["last_error"] is None)
+
+        with self.feed.lock:
+            self.feed.mode = "missing"
+        missing = self.wait_feed(lambda item: item["last_error"] is None and
+                                 (item.get("cost_snapshot") or {}).get("coverage") == "buckets_missing")
+        self.assertEqual(missing["cost_snapshot"]["amount_micros"], 1234567)
+        self.assertEqual(missing["cost_snapshot"]["row_count"], 1)
+        with self.feed.lock:
+            self.feed.mode = "unavailable"
+        empty = self.wait_feed(lambda item: item["last_error"] is None and
+                               (item.get("cost_snapshot") or {}).get("coverage") == "unavailable")
+        self.assertIsNone(empty["cost_snapshot"]["amount_micros"])
+        self.assertEqual(empty["cost_snapshot"]["row_count"], 0)
         self.assertEqual(self.feed_bills(), [])
 
     def test_import_reconciliation_idempotency_and_no_double_count(self):

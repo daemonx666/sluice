@@ -1,4 +1,5 @@
 mod anthropic;
+mod openai;
 
 use crate::{egress, gateway::Gateway, usage_store::ProviderBillInput};
 use reqwest::{
@@ -11,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::{
     task::JoinSet,
     time::{Instant, MissedTickBehavior, timeout_at},
@@ -48,10 +50,62 @@ pub struct FeedSpec {
     #[serde(default)]
     pub token_env: Option<String>,
     anthropic_cost: Option<anthropic::Spec>,
+    openai_cost: Option<openai::Spec>,
     #[serde(default = "default_interval")]
     pub interval_seconds: u64,
 }
+fn timestamp(value: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(value, &Rfc3339).ok()
+}
+
+fn daily_window(start: &str, end: &str) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let start = timestamp(start)?;
+    let end = timestamp(end)?;
+    let midnight = |value: OffsetDateTime| {
+        value.offset() == UtcOffset::UTC
+            && value.unix_timestamp() % 86_400 == 0
+            && value.nanosecond() == 0
+    };
+    (midnight(start) && midnight(end) && end > start && (end - start).whole_days() <= 31)
+        .then_some((start, end))
+}
+
+fn cost_endpoint(url: &Url, official_host: &str, path: &str) -> bool {
+    let official = url.scheme() == "https"
+        && url.host_str() == Some(official_host)
+        && url.port_or_known_default() == Some(443);
+    let loopback = url.scheme() == "http"
+        && match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+    (official || loopback)
+        && url.path() == path
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 impl FeedSpec {
+    fn validate_report(&self, url: &Url) -> Result<(), String> {
+        if self.anthropic_cost.is_some() && self.openai_cost.is_some() {
+            return Err("choose one provider cost report per feed".into());
+        }
+        if (self.anthropic_cost.is_some() || self.openai_cost.is_some()) && self.token_env.is_none()
+        {
+            return Err("provider cost feed requires an organization credential".into());
+        }
+        if let Some(analytics) = &self.anthropic_cost {
+            analytics.validate(url)?;
+        }
+        if let Some(analytics) = &self.openai_cost {
+            analytics.validate(url)?;
+        }
+        Ok(())
+    }
+
     pub fn validate(
         &self,
         id: &str,
@@ -72,14 +126,12 @@ impl FeedSpec {
             return Err("invalid provider bill feed credential".into());
         }
         let url = Url::parse(&self.url).map_err(|_| "invalid provider bill feed URL".to_owned())?;
-        if let Some(analytics) = &self.anthropic_cost {
-            if self.token_env.is_none() {
-                return Err("Claude cost feed requires a scoped organization key".into());
-            }
-            analytics.validate(&url)?;
-            if url.scheme() == "http" && egress.proxy_env.is_some() {
-                return Err("loopback Claude cost feeds cannot use an HTTP proxy".into());
-            }
+        self.validate_report(&url)?;
+        if (self.anthropic_cost.is_some() || self.openai_cost.is_some())
+            && url.scheme() == "http"
+            && egress.proxy_env.is_some()
+        {
+            return Err("loopback cost feeds cannot use an HTTP proxy".into());
         }
         egress
             .check_url(&url)
@@ -96,14 +148,26 @@ pub struct FeedStatus {
     pub created: u64,
     pub replayed: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cost_snapshot: Option<anthropic::CostSnapshot>,
+    cost_snapshot: Option<CostSnapshot>,
 }
+#[derive(Clone, Serialize)]
+struct CostSnapshot {
+    starting_at: String,
+    ending_at: String,
+    data_refreshed_at: Option<String>,
+    currency: &'static str,
+    amount_micros: Option<i64>,
+    row_count: usize,
+    coverage: &'static str,
+}
+
 struct Feed {
     id: String,
     upstream: String,
     url: Url,
     authorization: Option<HeaderValue>,
     anthropic_cost: Option<anthropic::Spec>,
+    openai_cost: Option<openai::Spec>,
     interval: Duration,
 }
 pub struct ProviderBillFeeds {
@@ -123,12 +187,7 @@ impl ProviderBillFeeds {
             }
             let url =
                 Url::parse(&spec.url).map_err(|_| "invalid provider bill feed URL".to_owned())?;
-            if let Some(analytics) = &spec.anthropic_cost {
-                if spec.token_env.is_none() {
-                    return Err("Claude cost feed requires a scoped organization key".into());
-                }
-                analytics.validate(&url)?;
-            }
+            spec.validate_report(&url)?;
             let authorization = spec
                 .token_env
                 .as_ref()
@@ -158,6 +217,7 @@ impl ProviderBillFeeds {
                 url,
                 authorization,
                 anthropic_cost: spec.anthropic_cost.clone(),
+                openai_cost: spec.openai_cost.clone(),
                 interval: Duration::from_secs(spec.interval_seconds),
             });
             status.insert(
@@ -247,7 +307,7 @@ async fn fetch(
     g: &Gateway,
     feeds: &ProviderBillFeeds,
     feed: &Feed,
-) -> Result<Option<anthropic::CostSnapshot>, &'static str> {
+) -> Result<Option<CostSnapshot>, &'static str> {
     if !g.shared_usage_ready().await {
         return Err("shared_usage_unavailable");
     }
@@ -258,6 +318,15 @@ async fn fetch(
             .as_ref()
             .ok_or("missing_analytics_credential")?;
         return anthropic::fetch(analytics, g, &feed.url, key, deadline)
+            .await
+            .map(Some);
+    }
+    if let Some(analytics) = &feed.openai_cost {
+        let key = feed
+            .authorization
+            .as_ref()
+            .ok_or("missing_analytics_credential")?;
+        return openai::fetch(analytics, g, &feed.url, key, deadline)
             .await
             .map(Some);
     }
@@ -345,6 +414,7 @@ mod tests {
             url: "http://127.0.0.1/feed".into(),
             upstream: "provider".into(),
             anthropic_cost: None,
+            openai_cost: None,
             token_env: Some("FEED_TOKEN".into()),
             interval_seconds: 300,
         };
