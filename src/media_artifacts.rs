@@ -1,3 +1,5 @@
+pub mod s3;
+
 use axum::http::StatusCode;
 use serde::Deserialize;
 use std::{
@@ -39,8 +41,13 @@ pub struct ArtifactVault {
     directory: PathBuf,
     ttl_secs: u64,
 }
+pub enum RetainedBody {
+    File(File),
+    Object(reqwest::Response),
+    Empty,
+}
 pub struct RetainedArtifact {
-    pub file: File,
+    pub body: RetainedBody,
     pub mime: &'static str,
     pub bytes: u64,
     pub expires_at: u64,
@@ -167,7 +174,7 @@ impl ArtifactVault {
             return Err(FAILURE);
         }
         Ok(Some(RetainedArtifact {
-            file,
+            body: RetainedBody::File(file),
             mime,
             bytes,
             expires_at,

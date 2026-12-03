@@ -197,6 +197,7 @@ pub struct DownloadConfig {
     pub max_bytes: usize,
     pub egress: crate::egress::Config,
     pub retention: Option<crate::media_artifacts::RetentionConfig>,
+    pub retention_s3: Option<crate::media_artifacts::s3::S3Config>,
 }
 
 fn default_download_limit() -> usize {
@@ -209,10 +210,55 @@ impl DownloadConfig {
             return Err("media job artifact size limit out of range".into());
         }
         self.egress.validate()?;
+        if self.retention.is_some() && self.retention_s3.is_some() {
+            return Err("choose one media artifact retention backend".into());
+        }
         if let Some(config) = &self.retention {
             config.validate()?;
         }
+        if let Some(config) = &self.retention_s3 {
+            config.validate()?;
+        }
         Ok(())
+    }
+}
+
+pub enum ArtifactRetention {
+    Local(crate::media_artifacts::ArtifactVault),
+    S3(Box<crate::media_artifacts::s3::S3Vault>),
+}
+
+impl ArtifactRetention {
+    pub async fn lookup(
+        &self,
+        id: &str,
+        limit: usize,
+        deadline: Instant,
+        with_body: bool,
+    ) -> Result<Option<crate::media_artifacts::RetainedArtifact>, Error> {
+        match self {
+            Self::Local(vault) => vault.lookup(id, limit, deadline).await,
+            Self::S3(vault) => vault.lookup(id, limit, deadline, with_body).await,
+        }
+    }
+
+    pub async fn retain(
+        &self,
+        id: &str,
+        response: reqwest::Response,
+        mime: &'static str,
+        limit: usize,
+        deadline: Instant,
+        lease: Option<&crate::response_context::ResourceLease>,
+    ) -> Result<crate::media_artifacts::RetainedArtifact, Error> {
+        match self {
+            Self::Local(vault) => vault.retain(id, response, mime, limit, deadline).await,
+            Self::S3(vault) => {
+                vault
+                    .retain(id, response, mime, limit, deadline, lease)
+                    .await
+            }
+        }
     }
 }
 
@@ -220,11 +266,12 @@ pub struct ArtifactDownloader {
     client: reqwest::Client,
     policy: crate::egress::Policy,
     pub max_bytes: usize,
-    pub vault: Option<crate::media_artifacts::ArtifactVault>,
+    pub vault: Option<ArtifactRetention>,
 }
 
 impl ArtifactDownloader {
     pub fn new(config: &DownloadConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        config.validate()?;
         let policy = crate::egress::Policy::load(&config.egress)?;
         let client = policy
             .http(
@@ -237,11 +284,15 @@ impl ArtifactDownloader {
             client,
             policy,
             max_bytes: config.max_bytes,
-            vault: config
-                .retention
-                .as_ref()
-                .map(crate::media_artifacts::ArtifactVault::open)
-                .transpose()?,
+            vault: match (&config.retention, &config.retention_s3) {
+                (Some(local), _) => Some(ArtifactRetention::Local(
+                    crate::media_artifacts::ArtifactVault::open(local)?,
+                )),
+                (None, Some(s3)) => Some(ArtifactRetention::S3(Box::new(
+                    crate::media_artifacts::s3::S3Vault::open(s3)?,
+                ))),
+                (None, None) => None,
+            },
         })
     }
 

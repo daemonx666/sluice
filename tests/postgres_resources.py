@@ -5,6 +5,7 @@ local database; schemas are intentionally not deleted by this test.
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -16,7 +17,7 @@ import threading
 import time
 import unittest
 import uuid
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import distributed_traffic as redis_fixture
@@ -29,6 +30,9 @@ CALLER_A = "shared-resource-caller-a"
 CALLER_B = "shared-resource-caller-b"
 ACCOUNT_A = "shared-resource-account-a"
 ACCOUNT_B = "shared-resource-account-b"
+S3_ACCESS = "SLUICELOCALACCESS"
+S3_SECRET = "sluice-local-fixture-secret"
+S3_SESSION = "sluice-local-fixture-token"
 
 
 class HeldResponses(responses_fixture.Upstream):
@@ -41,6 +45,72 @@ class HeldResponses(responses_fixture.Upstream):
     def do_DELETE(self):
         self.server.delete_started.set()
         super().do_DELETE()
+
+
+class S3Mock(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def signed(self, body):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("AWS4-HMAC-SHA256 "):
+            return False
+        fields = dict(item.strip().split("=", 1) for item in auth.split(" ", 1)[1].split(","))
+        access, date, region, service, terminal = fields["Credential"].split("/")
+        if (access, region, service, terminal) != (S3_ACCESS, "us-east-1", "s3", "aws4_request"):
+            return False
+        names = fields["SignedHeaders"]
+        required = {"host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token"}
+        if self.command == "PUT":
+            required.update({"if-none-match", "x-amz-meta-sluice-expires-at", "content-type"})
+        if not required <= set(names.split(";")) or self.headers.get("x-amz-security-token") != S3_SESSION:
+            return False
+        digest = hashlib.sha256(body).hexdigest()
+        if self.headers.get("x-amz-content-sha256") != digest:
+            return False
+        headers = "".join(f"{name}:{self.headers[name].strip()}\n" for name in names.split(";"))
+        canonical = "\n".join((self.command, self.path, "", headers, names, digest))
+        scope = "/".join((date, region, service, terminal))
+        to_sign = "\n".join(("AWS4-HMAC-SHA256", self.headers["x-amz-date"], scope,
+                              hashlib.sha256(canonical.encode()).hexdigest()))
+        signing_key = ("AWS4" + S3_SECRET).encode()
+        for part in (date, region, service, terminal):
+            signing_key = hmac.digest(signing_key, part.encode(), "sha256")
+        return hmac.compare_digest(fields["Signature"], hmac.digest(signing_key, to_sign.encode(), "sha256").hex())
+
+    def serve_object(self):
+        payload = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        valid = self.signed(payload)
+        with self.server.lock:
+            self.server.calls.append((self.command, self.path, valid))
+            if not valid or self.server.denied:
+                status, obj = 403, None
+            elif self.command == "PUT":
+                if self.path in self.server.objects or self.headers.get("If-None-Match") != "*":
+                    status, obj = 412, None
+                else:
+                    self.server.objects[self.path] = (payload, self.headers["Content-Type"],
+                                                     self.headers["x-amz-meta-sluice-expires-at"])
+                    status, obj = 200, None
+            else:
+                obj = self.server.objects.get(self.path)
+                status = 200 if obj else 404
+        if self.command == "GET" and self.server.hold_get.is_set():
+            self.server.get_entered.set()
+            self.server.release_get.wait(timeout=5)
+        self.send_response(status)
+        if obj:
+            body, mime, expiry = obj
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", mime)
+            self.send_header("x-amz-meta-sluice-expires-at", expiry)
+        else:
+            self.send_header("Content-Length", "0")
+        self.end_headers()
+        if obj and self.command == "GET":
+            self.wfile.write(body)
+
+    do_GET = do_HEAD = do_PUT = serve_object
 
 
 class PostgresResources(unittest.TestCase):
@@ -83,6 +153,15 @@ class PostgresResources(unittest.TestCase):
         self.video.mode = "ok"
         self.video.job_status = "queued"
         self.video.artifact_url = video_fixture.ARTIFACT
+        self.object_store = None
+        if self._testMethodName == "test_private_object_content_is_shared_without_upstream_or_credential_leaks":
+            self.object_store = self.start_mock(S3Mock)
+            self.object_store.objects = {}
+            self.object_store.denied = False
+            self.object_store.hold_get = threading.Event()
+            self.object_store.get_entered = threading.Event()
+            self.object_store.release_get = threading.Event()
+            self.video.artifact_mode = "normal"
         self.procs = []
         self.logs = []
         self.configs = {}
@@ -119,6 +198,32 @@ class PostgresResources(unittest.TestCase):
         response_storage = ("path = " + json.dumps(str(self.root / "source-responses.sqlite"))) if local_resources else "shared_postgres = true"
         gemini_storage = ("path = " + json.dumps(str(self.root / "source-gemini.sqlite"))) if local_resources else "shared_postgres = true"
         jobs_storage = ("path = " + json.dumps(str(self.root / "source-jobs.sqlite"))) if local_resources else "shared_postgres = true"
+        artifact = ""
+        if self.object_store:
+            artifact = f'''
+[media_jobs.artifact_download]
+max_bytes = 1048576
+[media_jobs.artifact_download.egress]
+allowed_hosts = ["127.0.0.1"]
+allow_http = true
+allow_private = true
+[media_jobs.artifact_download.retention_s3]
+endpoint = "http://127.0.0.1:{self.object_store.server_address[1]}"
+bucket = "test-private"
+prefix = "sluice/integration"
+ttl_secs = 60
+[media_jobs.artifact_download.retention_s3.credential]
+type = "aws_sigv4"
+region = "us-east-1"
+service = "s3"
+access_key_env = "RESOURCE_S3_ACCESS"
+secret_key_env = "RESOURCE_S3_SECRET"
+session_token_env = "RESOURCE_S3_SESSION"
+[media_jobs.artifact_download.retention_s3.egress]
+allowed_hosts = ["127.0.0.1"]
+allow_http = true
+allow_private = true
+'''
         path.write_text(f'''listen = "127.0.0.1:{port}"
 [distributed_traffic]
 url_env = "RESOURCE_REDIS"
@@ -135,6 +240,7 @@ ttl_secs = 7200
 [media_jobs]
 {jobs_storage}
 ttl_secs = 86400
+{artifact}
 [models]
 chat = [{{ upstream = "responses", model = "real" }}]
 gemini = [{{ upstream = "gemini", model = "vendor-model" }}]
@@ -179,7 +285,9 @@ models = ["chat", "gemini", "video"]
         env = dict(os.environ, SLUICE_CONFIG=str(path), TEST_PG_DSN=self.dsn,
                    RESOURCE_REDIS=f"redis://127.0.0.1:{self.redis_port}/0",
                    RESOURCE_CALLER_A=CALLER_A, RESOURCE_CALLER_B=CALLER_B,
-                   RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B)
+                   RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B,
+                   RESOURCE_S3_ACCESS=S3_ACCESS, RESOURCE_S3_SECRET=S3_SECRET,
+                   RESOURCE_S3_SESSION=S3_SESSION)
         log = open(self.root / f"gateway-{port}.log", "w+")
         self.logs.append(log)
         proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -224,6 +332,74 @@ models = ["chat", "gemini", "video"]
                    RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B)
         return subprocess.run([str(BINARY), *map(str, arguments)], cwd=ROOT, env=env,
                               capture_output=True, timeout=30)
+
+    def test_private_object_content_is_shared_without_upstream_or_credential_leaks(self):
+        first, second = self.ports
+        body = {"model": "video", "content": [{"type": "text", "text": "a small bird"}]}
+        status, raw = self.request(first, "POST", "/v1/media/jobs", body, idem="object-video")
+        self.assertEqual(status, 202, raw)
+        job = json.loads(raw)["id"]
+        base = "/v1/media/jobs/" + job
+        self.video.job_status = "succeeded"
+        self.video.artifact_url = f"http://127.0.0.1:{self.video.server_address[1]}/cdn/video"
+        self.assertEqual(self.request(second, "GET", base + "/content", key=CALLER_B)[0], 404)
+        self.assertEqual(self.calls(self.object_store), [])
+        self.assertEqual(self.request(first, "GET", base + "/content"), (200, video_fixture.VIDEO))
+
+        barrier = threading.Barrier(2)
+        def retain(port):
+            barrier.wait(timeout=5)
+            return self.request(port, "POST", base + "/artifact/retain")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result = list(pool.map(retain, self.ports))
+        for status, raw in result:
+            self.assertEqual(status, 200, raw)
+            data = json.loads(raw)
+            self.assertEqual(set(data), {"id", "content_type", "size_bytes", "expires_at"})
+            self.assertEqual((data["id"], data["content_type"], data["size_bytes"]),
+                             (job, "video/mp4", len(video_fixture.VIDEO)))
+        self.assertEqual(result[0], result[1])
+        key = "/test-private/sluice/integration/" + job
+        signed_calls = self.calls(self.object_store)
+        self.assertTrue(all(path == key and valid for _, path, valid in signed_calls), signed_calls)
+        self.assertEqual(sum(method == "PUT" for method, _, _ in signed_calls), 1)
+        video_calls = self.calls(self.video)
+        self.assertTrue(all(call[2] is None for call in video_calls if call[1] == "/cdn/video"))
+        self.assertEqual(self.request(second, "GET", base + "/content"), (200, video_fixture.VIDEO))
+        self.assertEqual(self.request(second, "POST", base + "/artifact/retain", key=CALLER_B)[0], 404)
+        self.assertEqual(self.calls(self.video), video_calls)
+        self.object_store.hold_get.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(self.request, second, "GET", base + "/content")
+            try:
+                self.assertTrue(self.object_store.get_entered.wait(timeout=3))
+                redis = [shutil.which("redis-cli") or "redis-cli", "-h", "127.0.0.1",
+                         "-p", str(self.redis_port), "--raw"]
+                leases = subprocess.check_output(
+                    [*redis, "--scan", "--pattern", "sluice:*:managed-resource:*:lease"],
+                    text=True, timeout=3).splitlines()
+                self.assertEqual(len(leases), 1, leases)
+                expired = subprocess.check_output([*redis, "PEXPIRE", leases[0], "0"],
+                                                  text=True, timeout=3)
+                self.assertEqual(expired.strip(), "1")
+            finally:
+                self.object_store.hold_get.clear()
+                self.object_store.release_get.set()
+            status, raw = held.result(timeout=8)
+            self.assertEqual(status, 503, raw)
+            self.assertIn(b"resource_lease_unavailable", raw)
+            self.assertNotIn(video_fixture.VIDEO, raw)
+        with self.object_store.lock:
+            self.object_store.denied = True
+        status, raw = self.request(second, "GET", base + "/content")
+        self.assertEqual(status, 503, raw)
+        self.assertNotIn(S3_ACCESS.encode(), raw)
+        with self.object_store.lock:
+            self.object_store.denied = False
+            data, mime, _ = self.object_store.objects[key]
+            self.object_store.objects[key] = (data, mime, "0")
+        self.assertEqual(self.request(second, "GET", base + "/content")[0], 410)
+        self.assertEqual(self.calls(self.video), video_calls)
 
     def test_local_resource_snapshots_migrate_and_retry_without_duplicate_submission(self):
         target_config = self.configs[self.ports[0]]

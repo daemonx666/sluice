@@ -106,7 +106,9 @@ Grok Imagine Video 也使用同一套任务入口。将上游 `video_provider` �
 
 开启 `[media_jobs.artifact_download]` 后，`GET /v1/media/jobs/{id}/content` 在核验归属与完成状态后流式传回视频。下载使用独立的 `egress.allowed_hosts`，只接收视频 MIME 和二进制内容。可设置最大文件大小。网关向制品主机发匿名 GET，并以附件响应客户端。
 
-转存启用后可对已完成任务调用 `POST /v1/media/jobs/{id}/artifact/retain`，响应包含内容类型、字节数和到期时间。原任务归属仍用于访问，`GET /v1/media/jobs/{id}/content` 优先读取已转存制品。有效期从完整写入后计算。到期返回 410，过期制品和未完成发布的暂存文件保留在配置目录，由管理员处理。
+转存启用后可对已完成任务调用 `POST /v1/media/jobs/{id}/artifact/retain`，响应包含内容类型、字节数和到期时间。原任务归属仍用于访问，`GET /v1/media/jobs/{id}/content` 优先读取已转存制品。有效期从完整写入后计算。到期返回 410。本地模式保留过期制品和未完成发布的暂存文件，由管理员处理。
+
+共享节点可配置 `[media_jobs.artifact_download.retention_s3]`，所有节点使用同一私有通用桶、前缀与有效期。沿用同一个归档 API 和任务归属，网关通过 SigV4 读写制品，不向客户端返回桶地址或凭证。专用桶需要 `s3:ListBucket` 以区分对象缺失和权限错误，配置前缀需要 `s3:GetObject` 与 `s3:PutObject`。建议禁止公开访问，配置可指定 `session_token_env`。上传单节点一次缓冲一个制品，按 `max_bytes` 预留内存，读取保持流式。过期制品由管理员或桶侧生命周期策略处理。现有本地归档文件由原节点保管。[完整配置](examples/shared-postgres-resources.toml) · [S3 权限说明](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html#API_HeadObject_RequestSyntax)
 
 客户端可用 `Idempotency-Key` 关联创建重试。与原请求体一致的重试返回同一作业 ID，同键不同请求返回 409。遇到出站后超时或供应商未确认时保留 `submission_unknown`，通过 `submission_request_id` 核查用量与账单。幂等键在配置保留期内有效。媒体预算预留由对账结算。
 
@@ -682,7 +684,7 @@ SLUICE_CONFIG=/etc/sluice/shared.toml sluice migrate-resource-postgres gemini-ca
 SLUICE_CONFIG=/etc/sluice/shared.toml sluice migrate-resource-postgres media-jobs /var/backups/sluice-resources/media-jobs.sqlite
 ```
 
-按已启用的共享资源执行相应命令，核对历史 ID、上游绑定、原始过期时间和媒体幂等重放，再启动目标网关。资源快照导入会在内存中升级 SQLite 副本，演练时按源文件大小为迁移进程预留内存。共享媒体任务继续支持从供应商下载制品，长期制品由后续的共享对象存储批次承接。
+按已启用的共享资源执行相应命令，核对历史 ID、上游绑定、原始过期时间和媒体幂等重放，再启动目标网关。资源快照导入会在内存中升级 SQLite 副本，演练时按源文件大小为迁移进程预留内存。共享媒体任务可继续从供应商下载制品，也可启用私有 S3 兼容制品归档。
 
 ## SQLite 备份与恢复
 

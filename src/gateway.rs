@@ -14,7 +14,7 @@ use crate::{
     media_upload::{self, Upload, UploadError},
     prompt_cache::PromptCacheKey,
     protocol::Operation,
-    response_context::{ResponseContext, ResponseLocks, valid_public_id},
+    response_context::{ResourceLease, ResponseContext, ResponseLocks, valid_public_id},
     response_store::{ResourceKind, ResponseStore, StoredResponse},
     routing::{Candidate, NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
@@ -28,6 +28,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -1235,13 +1236,31 @@ async fn forward(
             && let Some(vault) = &downloader.vault
             && let Some(binding) = &context.previous
         {
+            if context.lease.as_ref().is_some_and(|lease| !lease.live()) {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "resource_lease_unavailable",
+                );
+            }
             match vault
-                .lookup(&binding.public_id, downloader.max_bytes, deadline)
+                .lookup(
+                    &binding.public_id,
+                    downloader.max_bytes,
+                    deadline,
+                    operation == Operation::JobContent,
+                )
                 .await
             {
                 Ok(Some(artifact)) => {
                     if !dispatch.allows(name).await {
                         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+                    }
+                    if let Err((status, reason)) =
+                        crate::media_artifacts::s3::confirm_lease(context.lease.as_ref(), deadline)
+                            .await
+                    {
+                        return reject(&mut audit, status, reason);
                     }
                     return retained_result(
                         artifact,
@@ -1249,7 +1268,9 @@ async fn forward(
                         &binding.public_id,
                         audit,
                         deadline,
-                    );
+                        context.lease.take(),
+                    )
+                    .await;
                 }
                 Ok(None) => {}
                 Err((status, reason)) => return reject(&mut audit, status, reason),
@@ -2033,12 +2054,13 @@ struct ReplyTiming<'a> {
     include_usage: bool,
 }
 
-fn retained_result(
+async fn retained_result(
     artifact: crate::media_artifacts::RetainedArtifact,
     operation: Operation,
     id: &str,
     mut audit: Audit,
     deadline: Instant,
+    lease: Option<ResourceLease>,
 ) -> Response {
     if operation == Operation::JobRetain {
         return resource_result(
@@ -2048,32 +2070,80 @@ fn retained_result(
             "artifact_retained",
         );
     }
+    use crate::media_artifacts::RetainedBody;
     use tokio::io::AsyncReadExt as _;
     let crate::media_artifacts::RetainedArtifact {
-        mut file,
-        mime,
-        bytes,
-        ..
+        body, mime, bytes, ..
     } = artifact;
     let request_id = audit.id.clone();
-    let stream = async_stream::stream! {
-        let mut remaining = bytes;
-        let mut buffer = vec![0; 64 * 1024];
-        while remaining > 0 {
-            let capacity = buffer.len().min(remaining as usize);
-            let size = match timeout_at(deadline, file.read(&mut buffer[..capacity])).await {
-                Ok(Ok(size)) if size > 0 => size,
-                _ => {
-                    audit.finish(502, "retained_artifact_read_failed");
-                    yield Err(std::io::Error::other("retained artifact read failed"));
-                    return;
+    let body = match body {
+        RetainedBody::Object(response) => {
+            let first_deadline = deadline.min(Instant::now() + FIRST);
+            match stream::relay_binary(
+                response,
+                audit,
+                deadline,
+                first_deadline,
+                bytes as usize,
+                stream::BinaryStreamKind::JobArtifact,
+            )
+            .await
+            {
+                Ok(body) => match lease {
+                    Some(lease) => {
+                        let mut stream = body.into_data_stream();
+                        axum::body::Body::from_stream(async_stream::stream! {
+                            while let Some(chunk) = stream.next().await {
+                                if !lease.live() {
+                                    yield Err(axum::Error::new(std::io::Error::other(
+                                        "resource lease unavailable",
+                                    )));
+                                    break;
+                                }
+                                yield chunk;
+                            }
+                        })
+                    }
+                    None => body,
+                },
+                Err((mut audit, status)) => {
+                    return reject(
+                        &mut audit,
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                        "retained_artifact_read_failed",
+                    );
                 }
-            };
-            remaining -= size as u64;
-            audit.first_byte();
-            yield Ok(bytes::Bytes::copy_from_slice(&buffer[..size]));
+            }
         }
-        audit.finish(200, "success");
+        RetainedBody::File(mut file) => {
+            let stream = async_stream::stream! {
+                let mut remaining = bytes;
+                let mut buffer = vec![0; 64 * 1024];
+                while remaining > 0 {
+                    let capacity = buffer.len().min(remaining as usize);
+                    let size = match timeout_at(deadline, file.read(&mut buffer[..capacity])).await {
+                        Ok(Ok(size)) if size > 0 => size,
+                        _ => {
+                            audit.finish(502, "retained_artifact_read_failed");
+                            yield Err(std::io::Error::other("retained artifact read failed"));
+                            return;
+                        }
+                    };
+                    remaining -= size as u64;
+                    audit.first_byte();
+                    yield Ok(bytes::Bytes::copy_from_slice(&buffer[..size]));
+                }
+                audit.finish(200, "success");
+            };
+            axum::body::Body::from_stream(stream)
+        }
+        RetainedBody::Empty => {
+            return reject(
+                &mut audit,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "artifact_storage_unavailable",
+            );
+        }
     };
     let response = (
         [
@@ -2082,19 +2152,20 @@ fn retained_result(
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        axum::body::Body::from_stream(stream),
+        body,
     )
         .into_response();
     tagged(response, &request_id)
 }
 
 async fn retain_job_artifact(
-    vault: &crate::media_artifacts::ArtifactVault,
+    vault: &media_jobs::ArtifactRetention,
     downloader: &media_jobs::ArtifactDownloader,
     binding: &StoredResponse,
     value: &Value,
     mut audit: Audit,
     deadline: Instant,
+    lease: Option<ResourceLease>,
 ) -> Response {
     let url = match media_jobs::artifact_url(binding, value) {
         Ok(url) => url,
@@ -2114,19 +2185,27 @@ async fn retain_job_artifact(
             kind,
             downloader.max_bytes,
             deadline,
+            lease.as_ref(),
         )
         .await
     {
         Ok(artifact) => artifact,
         Err((status, reason)) => return reject(&mut audit, status, reason),
     };
+    if let Err((status, reason)) =
+        crate::media_artifacts::s3::confirm_lease(lease.as_ref(), deadline).await
+    {
+        return reject(&mut audit, status, reason);
+    }
     retained_result(
         artifact,
         Operation::JobRetain,
         &binding.public_id,
         audit,
         deadline,
+        lease,
     )
+    .await
 }
 
 async fn download_job_artifact(
@@ -2457,7 +2536,16 @@ async fn complete(
                 .vault
                 .as_ref()
                 .expect("enabled artifact retention");
-            return retain_job_artifact(vault, downloader, &binding, &value, audit, deadline).await;
+            return retain_job_artifact(
+                vault,
+                downloader,
+                &binding,
+                &value,
+                audit,
+                deadline,
+                context.lease.take(),
+            )
+            .await;
         }
         if operation == Operation::JobContent {
             let downloader = gateway

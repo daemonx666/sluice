@@ -174,6 +174,13 @@ impl AccountSpec {
             Self::Structured(o) => o.enabled,
         }
     }
+    pub fn is_s3(&self) -> bool {
+        matches!(self, Self::Structured(account)
+            if account.enabled
+                && account.kind.as_deref() == Some("aws_sigv4")
+                && account.service.as_deref() == Some("s3"))
+    }
+
     pub fn validate(&self, has_secret: &impl Fn(&str) -> bool) -> Result<(), String> {
         let env_ok =
             |s: &Option<String>| s.as_deref().is_some_and(|n| valid_env(n) && has_secret(n));

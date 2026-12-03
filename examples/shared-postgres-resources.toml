@@ -21,6 +21,28 @@ ttl_secs = 86400
 shared_postgres = true
 ttl_secs = 86400
 
+[media_jobs.artifact_download]
+max_bytes = 134217728
+
+[media_jobs.artifact_download.egress]
+allowed_hosts = ["video-cdn.example"]
+
+[media_jobs.artifact_download.retention_s3]
+endpoint = "https://s3.us-east-1.amazonaws.com"
+bucket = "sluice-private-media-example"
+prefix = "prod/video"
+ttl_secs = 43200
+
+[media_jobs.artifact_download.retention_s3.credential]
+type = "aws_sigv4"
+region = "us-east-1"
+service = "s3"
+access_key_env = "SLUICE_MEDIA_S3_ACCESS"
+secret_key_env = "SLUICE_MEDIA_S3_SECRET"
+
+[media_jobs.artifact_download.retention_s3.egress]
+allowed_hosts = ["s3.us-east-1.amazonaws.com"]
+
 [models]
 chat = [{ upstream = "chat", model = "chat-model" }]
 gemini = [{ upstream = "gemini", model = "gemini-model" }]
