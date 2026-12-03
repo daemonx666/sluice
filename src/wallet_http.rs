@@ -83,7 +83,46 @@ pub async fn wallet(
     };
     let deadline = Instant::now() + TIMEOUT;
     match timeout_at(deadline, store.wallet(caller, &pricing.currency)).await {
-        Ok(Ok(snapshot)) => response(&id, StatusCode::OK, json!(snapshot)),
+        Ok(Ok(snapshot)) => {
+            let mut body = json!(snapshot);
+            if let Some(amount) = wallet.daily_checkin_micros {
+                body["daily_checkin_micros"] = json!(amount);
+            }
+            response(&id, StatusCode::OK, body)
+        }
+        Ok(Err(failure)) => map_error(&id, failure),
+        Err(_) => error(&id, StatusCode::SERVICE_UNAVAILABLE, "wallet_unavailable"),
+    }
+}
+
+pub async fn check_in(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let Some(caller) = g.auth.identify(&headers).await else {
+        return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
+    };
+    let Some(config) = &g.config.usage else {
+        return error(&id, StatusCode::NOT_FOUND, "wallet_checkin_disabled");
+    };
+    let Some(amount) = config
+        .wallet
+        .as_ref()
+        .filter(|wallet| wallet.callers.contains(caller))
+        .and_then(|wallet| wallet.daily_checkin_micros)
+    else {
+        return error(&id, StatusCode::NOT_FOUND, "wallet_checkin_disabled");
+    };
+    let (Some(store), Some(pricing), Some(now)) =
+        (&g.usage, &config.pricing, crate::auth::unix_seconds())
+    else {
+        return error(&id, StatusCode::SERVICE_UNAVAILABLE, "wallet_unavailable");
+    };
+    match timeout_at(
+        Instant::now() + TIMEOUT,
+        store.daily_checkin(caller, &pricing.currency, amount, now),
+    )
+    .await
+    {
+        Ok(Ok(entry)) => response(&id, StatusCode::OK, json!(entry)),
         Ok(Err(failure)) => map_error(&id, failure),
         Err(_) => error(&id, StatusCode::SERVICE_UNAVAILABLE, "wallet_unavailable"),
     }

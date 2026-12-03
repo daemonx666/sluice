@@ -1,8 +1,10 @@
 use super::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
+    fmt::Write,
     sync::{Arc, atomic::Ordering},
 };
 
@@ -10,11 +12,15 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct WalletConfig {
     pub callers: BTreeSet<String>,
+    pub daily_checkin_micros: Option<i64>,
 }
 
 impl WalletConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.callers.is_empty() || self.callers.iter().any(|caller| !valid_text(caller)) {
+        if self.callers.is_empty()
+            || self.callers.iter().any(|caller| !valid_text(caller))
+            || self.daily_checkin_micros.is_some_and(|amount| amount <= 0)
+        {
             return Err("invalid wallet callers".into());
         }
         Ok(())
@@ -124,6 +130,17 @@ pub(super) struct Posting<'a> {
     pub protect_held: bool,
 }
 
+fn by_reference(
+    tx: &Transaction<'_>,
+    kind: &str,
+    reference: &str,
+) -> Result<Option<WalletEntry>, WalletError> {
+    tx.query_row(
+        "SELECT caller,currency,kind,reference,delta_micros,created_at FROM wallet_entries WHERE kind=?1 AND reference=?2",
+        params![kind, reference], row,
+    ).optional().map_err(|_| WalletError::Unavailable)
+}
+
 pub(super) fn append(
     tx: &Transaction<'_>,
     posting: Posting<'_>,
@@ -145,11 +162,7 @@ pub(super) fn append(
         return Err(WalletError::Unavailable);
     }
     let timestamp = i64::try_from(now).map_err(|_| WalletError::Unavailable)?;
-    let prior: Option<WalletEntry> = tx.query_row(
-        "SELECT caller,currency,kind,reference,delta_micros,created_at FROM wallet_entries WHERE kind=?1 AND reference=?2",
-        params![kind,reference], row,
-    ).optional().map_err(|_| WalletError::Unavailable)?;
-    if let Some(entry) = prior {
+    if let Some(entry) = by_reference(tx, kind, reference)? {
         if entry.caller != caller
             || entry.currency != currency
             || entry.delta_micros != delta_micros
@@ -215,6 +228,55 @@ impl Store {
         delta_micros: i64,
         now: u64,
     ) -> Result<WalletEntry, WalletError> {
+        self.post_wallet_entry(Posting {
+            caller,
+            currency,
+            kind: "adjustment",
+            reference,
+            delta_micros,
+            now,
+            protect_held: true,
+        })
+        .await
+    }
+
+    pub async fn daily_checkin(
+        &self,
+        caller: &str,
+        currency: &str,
+        amount_micros: i64,
+        now: u64,
+    ) -> Result<WalletEntry, WalletError> {
+        if amount_micros <= 0 {
+            return Err(WalletError::Unavailable);
+        }
+        let day = now / 86_400;
+        let mut reference = format!("{day}:");
+        for byte in Sha256::digest(caller.as_bytes()) {
+            write!(&mut reference, "{byte:02x}").expect("format check-in reference");
+        }
+        self.post_wallet_entry(Posting {
+            caller,
+            currency,
+            kind: "daily_checkin",
+            reference: &reference,
+            delta_micros: amount_micros,
+            now,
+            protect_held: true,
+        })
+        .await
+    }
+
+    async fn post_wallet_entry(&self, posting: Posting<'_>) -> Result<WalletEntry, WalletError> {
+        let Posting {
+            caller,
+            currency,
+            kind,
+            reference,
+            delta_micros,
+            now,
+            protect_held,
+        } = posting;
         if !valid_text(caller)
             || !valid_currency(currency)
             || !valid_text(reference)
@@ -227,21 +289,30 @@ impl Store {
         let caller = caller.to_owned();
         let currency = currency.to_owned();
         let reference = reference.to_owned();
+        let kind = kind.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut conn = connection.lock().map_err(|_| WalletError::Unavailable)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|_| WalletError::Unavailable)?;
+            if kind == "daily_checkin"
+                && let Some(entry) = by_reference(&tx, &kind, &reference)?
+            {
+                if entry.caller != caller || entry.currency != currency {
+                    return Err(WalletError::Conflict);
+                }
+                return Ok(entry);
+            }
             let entry = append(
                 &tx,
                 Posting {
                     caller: &caller,
                     currency: &currency,
-                    kind: "adjustment",
+                    kind: &kind,
                     reference: &reference,
                     delta_micros,
                     now,
-                    protect_held: true,
+                    protect_held,
                 },
             )?;
             tx.commit().map_err(|_| WalletError::Unavailable)?;

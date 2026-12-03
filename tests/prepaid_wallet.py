@@ -55,6 +55,8 @@ key_env = "WALLET_OPERATOR"
 key_env = "WALLET_CALLER_C"
 models = ["chat"]
 '''
+            if self._testMethodName == "test_daily_checkin_is_scoped_and_idempotent_across_restart":
+                config = config.replace("[usage.wallet]", "[usage.wallet]\ndaily_checkin_micros = 25")
             self.path.write_text(config)
             self.wallet_configured = True
         values = {"WALLET_BUDGET_ADMIN": BUDGET_ADMIN, "WALLET_VIEWER": VIEWER,
@@ -107,6 +109,29 @@ models = ["chat"]
                      {"Authorization": "Bearer " + CALLER_A, "Content-Type": "application/json"})
         response = conn.getresponse()
         return conn, response
+
+    def test_daily_checkin_is_scoped_and_idempotent_across_restart(self):
+        endpoint = "/v1/wallet/check-in"
+        self.assertEqual(self.request("POST", endpoint, key=None)[0], 401)
+        self.assertEqual(self.request("POST", endpoint, key=CALLER_C)[0], 404)
+        self.assertEqual(self.wallet(CALLER_A)["daily_checkin_micros"], 25)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            replies = list(pool.map(lambda _: self.request("POST", endpoint, key=CALLER_A), range(6)))
+        for status, _, raw in replies:
+            self.assertEqual(status, 200, raw)
+        entries = [json.loads(reply[2]) for reply in replies]
+        self.assertTrue(all(entry == entries[0] for entry in entries))
+        self.assertEqual(entries[0]["kind"], "daily_checkin")
+        self.assert_wallet(25, 0)
+        self.assert_wallet(0, 0, CALLER_B)
+        status, _, raw = self.request("POST", endpoint, key=CALLER_B)
+        self.assertEqual(status, 200, raw)
+        self.assertNotEqual(json.loads(raw)["reference"], entries[0]["reference"])
+        self.stop_process()
+        self.start_process()
+        self.assertEqual(json.loads(self.request("POST", endpoint, key=CALLER_A)[2]), entries[0])
+        self.assert_wallet(25, 0)
+        self.assert_wallet(25, 0, CALLER_B)
 
     def test_credit_idempotency_auth_isolation_and_persistence(self):
         self.assert_wallet(0, 0)

@@ -1,0 +1,24 @@
+listen = "127.0.0.1:8787"
+
+[models]
+chat = [{ upstream = "example", model = "your-chat-model" }]
+
+[upstreams.example]
+base_url = "https://provider.example/v1"
+
+[upstreams.example.accounts]
+primary = "SLUICE_UPSTREAM_KEY"
+
+[upstreams.example.models.your-chat-model]
+protocols = ["chat_completions"]
+inputs = ["text"]
+streaming = true
+
+[callers.local]
+key_env = "SLUICE_CALLER_KEY"
+models = ["chat"]
+
+# Optional. Announcements are visible before signing in.
+[[portal_announcements]]
+title = "本地网关"
+body = "连接的是开发实例。"

@@ -16,6 +16,10 @@
     </div>
   </header>
   <main id="content">
+    <section class="announcements" id="announcements" aria-labelledby="announcements-title" hidden>
+      <h2 id="announcements-title">公告</h2>
+      <ul id="announcement-list"></ul>
+    </section>
     <form id="signin" class="signin">
       <h1>调用方门户</h1>
       <label for="api-key">调用方 API Key</label>
@@ -112,6 +116,10 @@
               </div>
               <p id="redeem-result" role="status" class="notice"></p>
             </form>
+            <div id="wallet-checkin" class="actions" hidden>
+              <button id="daily-checkin" type="button">签到</button>
+              <p id="checkin-result" role="status" class="notice"></p>
+            </div>
             <h2>近期流水</h2>
             <ul class="ledger" id="ledger"></ul>
             <p id="ledger-empty" class="muted">暂无流水</p>

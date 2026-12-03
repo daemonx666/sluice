@@ -622,6 +622,20 @@ curl --fail-with-body --silent --show-error \
 
 通过 `GET /admin/v1/model-deployments` 查询受管实例，`GET /admin/v1/model-deployments/{id}/models` 查询已安装模型，`GET /admin/v1/model-deployments/{id}/running` 查询运行状态。对同一实例的 `load` 或 `unload` 路径提交相同模型请求体可预热或从内存卸载模型。[Ollama 生成和保温参数](https://docs.ollama.com/api/generate) · [Ollama 运行模型接口](https://docs.ollama.com/api/ps)
 
+## 门户公告与签到
+
+在配置中加入 `[[portal_announcements]]` 可公开展示公告。公告按声明顺序显示，登录前即可阅读，页面按纯文本渲染。可用 Unix 秒设置 `starts_at` 和 `ends_at`，省略时对应边界不限。门户和公开嵌入页会按下一次生效或到期时间刷新。设置 `callers = ["team-a"]` 可定向给已使用对应调用方 Key 进入门户的用户。
+
+```toml
+[[portal_announcements]]
+title = "维护通知"
+body = "周六 02:00 至 02:15 暂停新请求。"
+```
+
+需要在外部网站显示公开公告时，在配置根部设置 `portal_announcement_embed_origins = ["https://news.example.com"]`，将 `/portal/announcements/embed` 用作 iframe 地址。嵌入页只渲染公开公告，浏览器按配置的 HTTPS 来源限制嵌入。
+
+在已有钱包配置的 `[usage.wallet]` 下添加 `daily_checkin_micros = 100000` 后，钱包会显示签到按钮，也可使用调用方 Key 请求 `POST /v1/wallet/check-in`。按 UTC 日期和调用方累计，每天入账一次。同一调用方的其他 Key 或重试只会得到同一条流水。
+
 ## 桌面入口和 macOS 应用包
 
 使用 `sluice desktop` 在回环地址启动网关并打开现有门户，`desktop --no-open` 只输出门户地址。以下 macOS 命令使用现有配置生成新的 `Sluice.app`。
@@ -630,6 +644,8 @@ curl --fail-with-body --silent --show-error \
 cargo build --release --locked
 sh scripts/package-macos-desktop.sh ./target/release/sluice ./Sluice.app "$PWD/sluice.toml"
 ```
+
+[回环轻量预设](examples/desktop-local.toml)包括单个上游、调用方和可选的门户公告，可作为桌面与本地验收的起点。
 
 应用包引用配置文件的原路径，从配置所在目录启动。配置使用的 Key 由启动环境提供。打包产物为本地使用的未签名应用。
 

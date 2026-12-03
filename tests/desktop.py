@@ -53,6 +53,9 @@ models = ["chat"]
             self.proc.stdout.close()
 
     def test_no_open_listens_on_ephemeral_loopback_and_serves_portal(self):
+        preset = (ROOT / "examples" / "desktop-local.toml").read_text()
+        self.config.write_text(preset.replace('listen = "127.0.0.1:8787"', 'listen = "127.0.0.1:0"'))
+        self.env.update(SLUICE_UPSTREAM_KEY="desktop-test-account", SLUICE_CALLER_KEY="desktop-test-caller")
         self.proc = subprocess.Popen([str(BINARY), "desktop", "--no-open"], cwd=ROOT, env=self.env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output = bytearray()
@@ -81,6 +84,10 @@ models = ["chat"]
             html = response.read()
             self.assertEqual(response.status, 200)
             self.assertIn(b"<html", html.lower())
+            conn.request("GET", "/portal/announcements")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertIn("本地网关".encode(), response.read())
         finally:
             conn.close()
 

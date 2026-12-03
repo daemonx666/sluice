@@ -38,7 +38,6 @@ class PortalUpstream(fixture.Upstream):
 class UserPortal(unittest.TestCase):
     stop_server = fixture.UsagePersistence.stop_server
     stop_process = fixture.UsagePersistence.stop_process
-    start_process = fixture.UsagePersistence.start_process
     request = fixture.UsagePersistence.request
     chat = fixture.UsagePersistence.chat
     usage = fixture.UsagePersistence.usage
@@ -48,6 +47,31 @@ class UserPortal(unittest.TestCase):
         fixture.UsagePersistence.setUp(self)
         self.server.RequestHandlerClass = PortalUpstream
         self.server.hold_portal_stream = False
+
+    def start_process(self):
+        if self._testMethodName == "test_public_announcements_show_current_entries_as_plain_text":
+            config = self.path.read_text()
+            if "[[portal_announcements]]" not in config:
+                config = 'portal_announcement_embed_origins = ["https://news.example"]\n' + config
+                config += '''
+[[portal_announcements]]
+title = "维护通知"
+body = '<img src=x onerror="window.__portal_xss=1">'
+[[portal_announcements]]
+title = "仅 A 可见"
+body = "调用方定向通知"
+callers = ["a"]
+[[portal_announcements]]
+title = "未来公告"
+body = "未开始"
+starts_at = 4102444800
+[[portal_announcements]]
+title = "旧公告"
+body = "已过期"
+ends_at = 1
+'''
+                self.path.write_text(config)
+        fixture.UsagePersistence.start_process(self)
 
     def browser(self, viewport=None):
         playwright = sync_playwright().start()
@@ -173,6 +197,77 @@ class UserPortal(unittest.TestCase):
         expect(page.locator("#signin")).to_be_visible()
         self.login(page, CALLER_A)
         expect(page.locator("#model-list")).to_be_visible()
+        self.assertEqual(errors, [])
+
+    def test_public_announcements_show_current_entries_as_plain_text(self):
+        status, headers, raw = self.request("GET", "/portal/announcements", key=None)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual([item["title"] for item in json.loads(raw)["data"]], ["维护通知"])
+        status, headers, frame = self.request("GET", "/portal/announcements/embed", key=CALLER_A)
+        self.assertEqual(status, 200, frame)
+        self.assertIn("frame-ancestors https://news.example", headers["content-security-policy"])
+        self.assertIn(b"&lt;img", frame)
+        self.assertIn(b'http-equiv="refresh"', frame)
+        self.assertNotIn("调用方定向通知".encode(), frame)
+        page, errors = self.browser({"width": 375, "height": 812})
+        expect(page.get_by_role("heading", name="公告")).to_be_visible()
+        announcements = page.locator("#announcement-list")
+        expect(announcements).to_contain_text("维护通知")
+        expect(announcements).to_contain_text('<img src=x onerror="window.__portal_xss=1">')
+        self.assertEqual(announcements.locator("img").count(), 0)
+        self.assertIsNone(page.evaluate("window.__portal_xss"))
+        self.assertEqual([entry["title"] for entry in json.loads(self.request("GET", "/portal/announcements", key=CALLER_B)[2])["data"]], ["维护通知"])
+        self.login(page)
+        expect(announcements).to_contain_text("调用方定向通知")
+        page.get_by_role("button", name="退出", exact=True).click()
+        expect(page.locator("#signin")).to_be_visible()
+        expect(announcements).to_contain_text("维护通知")
+        expect(announcements).not_to_contain_text("调用方定向通知")
+        widths = page.evaluate("() => [document.documentElement.scrollWidth, innerWidth]")
+        self.assertLessEqual(*widths)
+        self.assertEqual(errors, [])
+
+    def test_expired_announcements_are_replaced_in_an_open_portal(self):
+        page, errors = self.browser()
+        calls = 0
+
+        def scheduled(route):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                data = [{"title": "即将到期", "body": "当前公告"}]
+                route.fulfill(status=200, json={"data": data, "refresh_after_secs": 2})
+            else:
+                route.fulfill(status=200, json={"data": [{"title": "新公告", "body": "生效公告"}]})
+
+        page.route("**/portal/announcements", scheduled)
+        page.reload(wait_until="domcontentloaded")
+        announcements = page.locator("#announcement-list")
+        expect(announcements).to_contain_text("即将到期")
+        expect(announcements).to_contain_text("新公告", timeout=6500)
+        expect(announcements).not_to_contain_text("即将到期")
+        self.assertEqual(errors, [])
+
+    def test_wallet_shows_daily_checkin_and_reloads_ledger(self):
+        page, errors = self.browser()
+        self.login(page)
+        wallet = {"currency": "USD", "available_micros": 0, "balance_micros": 0,
+                  "held_micros": 0, "daily_checkin_micros": 100000, "data": []}
+        entry = {"kind": "daily_checkin", "currency": "USD", "delta_micros": 100000}
+
+        def check_in(route):
+            self.assertEqual(route.request.method, "POST")
+            self.assertEqual(route.request.headers["authorization"], "Bearer " + CALLER_A)
+            wallet.update(balance_micros=100000, available_micros=100000, data=[entry])
+            route.fulfill(status=200, json=entry)
+
+        page.route("**/v1/wallet", lambda route: route.fulfill(status=200, json=wallet))
+        page.route("**/v1/wallet/check-in", check_in)
+        page.get_by_role("button", name="钱包", exact=True).click()
+        page.get_by_role("button", name="签到", exact=True).click()
+        expect(page.locator("#checkin-result")).to_contain_text("今日奖励已入账")
+        expect(page.locator("#ledger")).to_contain_text("签到奖励")
         self.assertEqual(errors, [])
 
     def test_marketplace_playground_json_and_stream_with_local_upstream(self):

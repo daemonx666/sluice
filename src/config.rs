@@ -15,6 +15,10 @@ use url::Url;
 pub struct Config {
     pub listen: SocketAddr,
     pub management: Option<crate::admin_http::ManagementConfig>,
+    #[serde(default)]
+    pub portal_announcements: Vec<crate::portal_http::Announcement>,
+    #[serde(default)]
+    pub portal_announcement_embed_origins: std::collections::BTreeSet<String>,
     pub oidc: Option<crate::oidc::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
     #[serde(default)]
@@ -103,6 +107,8 @@ impl Config {
     pub fn same_outside_accounts_and_models(&self, other: &Self) -> bool {
         self.listen == other.listen
             && self.management == other.management
+            && self.portal_announcements == other.portal_announcements
+            && self.portal_announcement_embed_origins == other.portal_announcement_embed_origins
             && self.oidc == other.oidc
             && self.usage == other.usage
             && self.chat_request_policy == other.chat_request_policy
@@ -155,6 +161,10 @@ impl Config {
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
         self.traffic.validate(self)?;
+        crate::portal_http::Announcement::validate_all(&self.portal_announcements, |caller| {
+            self.callers.contains_key(caller)
+        })?;
+        crate::portal_http::validate_embed_origins(&self.portal_announcement_embed_origins)?;
         for (alias, policy) in &self.chat_request_policy {
             if !self.models.contains_key(alias) {
                 return Err("chat request policy requires a known alias".into());

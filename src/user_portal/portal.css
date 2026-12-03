@@ -103,6 +103,20 @@ label, dt { font-weight: 600; }
   margin: clamp(3rem, 15vh, 9rem) auto 3rem;
   gap: .8rem;
 }
+.announcements {
+  width: min(58rem, calc(100% - 2rem));
+  margin: 1.2rem auto 0;
+  padding: .85rem 1.1rem 1rem;
+  border-inline-start: .25rem solid var(--accent);
+  background: var(--paper);
+}
+.announcements h2 { margin: 0 0 .5rem; }
+.announcements ul { list-style: none; margin: 0; padding: 0; }
+.announcements li + li { margin-block-start: .65rem; padding-block-start: .65rem; border-block-start: 1px solid var(--line); }
+.announcements strong, .announcements p { overflow-wrap: anywhere; }
+.announcements p { white-space: pre-line; color: var(--muted); }
+.announcements:not([hidden]) + .signin { margin-block-start: clamp(1.2rem, 6vh, 4rem); }
+#wallet-checkin { margin-block: 1rem; }
 .signin h1 { font-size: 2rem; margin-bottom: .3rem; }
 .compact { max-width: 37rem; }
 form.paper { display: grid; gap: .75rem; align-content: start; }

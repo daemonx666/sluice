@@ -28,12 +28,14 @@ const errorMessages = {
 };
 const ledgerKinds = {
   adjustment: "人工调整", usage: "调用扣费", payment: "充值",
-  subscription_purchase: "订阅购买", voucher: "兑换码",
+  subscription_purchase: "订阅购买", voucher: "兑换码", daily_checkin: "签到奖励",
   refund_hold: "退款扣减", refund_release: "退款余额恢复",
   referral_credit: "邀请奖励", referral_reverse: "邀请奖励扣回", referral_restore: "邀请奖励恢复",
 };
 
 let session = null;
+let announcementsVersion = 0;
+let announcementsRefresh;
 
 function element(tag, content, className) {
   const node = document.createElement(tag);
@@ -168,13 +170,14 @@ function userSignedOut() {
   byId("ledger").replaceChildren();
   byId("model-list").replaceChildren();
   byId("stop-request").hidden = true;
-  for (const id of ["answer", "play-result", "signin-result", "account-name", "redeem-result",
+  for (const id of ["answer", "play-result", "signin-result", "account-name", "redeem-result", "checkin-result",
     "wallet-available", "wallet-balance", "wallet-held", "wallet-result", "settings-result"]) {
     text(id, "");
   }
   theme();
   document.title = "调用方门户 · Sluice";
   byId("api-key").focus();
+  void loadAnnouncements();
 }
 
 byId("signin").addEventListener("submit", async (event) => {
@@ -197,6 +200,7 @@ byId("signin").addEventListener("submit", async (event) => {
     renderMarket();
     renderSettings();
     activate("market");
+    void loadAnnouncements(key);
   } catch (error) {
     text("signin-result", error.message);
   } finally {
@@ -321,6 +325,7 @@ async function loadWallet(current) {
     });
     byId("ledger").replaceChildren(...entries);
     byId("ledger-empty").hidden = entries.length > 0;
+    byId("wallet-checkin").hidden = !wallet.daily_checkin_micros;
     byId("wallet-content").hidden = false;
   } catch (error) {
     if (!active()) return;
@@ -328,6 +333,22 @@ async function loadWallet(current) {
     text("wallet-result", error.message);
   }
 }
+
+byId("daily-checkin").addEventListener("click", async (event) => {
+  const current = session;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const entry = await json("/v1/wallet/check-in", current.key, { method: "POST" });
+    if (session !== current) return;
+    text("checkin-result", "今日奖励已入账 " + money(entry.delta_micros, entry.currency) + "。");
+    void loadWallet(current);
+  } catch (error) {
+    if (session === current) text("checkin-result", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
 
 byId("redeem-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -548,4 +569,32 @@ byId("use-key").addEventListener("click", () => {
   const form = byId("signin");
   form.requestSubmit(form.querySelector('button[type="submit"]'));
 });
+async function loadAnnouncements(key) {
+  const version = ++announcementsVersion;
+  clearTimeout(announcementsRefresh);
+  byId("announcements").hidden = true;
+  byId("announcement-list").replaceChildren();
+  try {
+    const headers = key ? { Authorization: "Bearer " + key } : {};
+    const reply = await fetch("/portal/announcements", { headers, cache: "no-store", credentials: "omit" });
+    if (!reply.ok) return;
+    const { data, refresh_after_secs: refresh } = await reply.json();
+    if (version !== announcementsVersion) return;
+    if (Number.isSafeInteger(refresh) && refresh > 0) {
+      announcementsRefresh = setTimeout(() => void loadAnnouncements(key), refresh * 1000);
+    }
+    if (!Array.isArray(data) || data.length === 0) return;
+    const rows = data.map(({ title, body }) => {
+      const row = element("li");
+      row.append(element("strong", title), element("p", body));
+      return row;
+    });
+    byId("announcement-list").replaceChildren(...rows);
+    byId("announcements").hidden = false;
+  } catch {
+    // Announcements are optional when the portal loads.
+  }
+}
+
+void loadAnnouncements();
 void loadTeamSession();
