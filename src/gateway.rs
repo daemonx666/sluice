@@ -746,6 +746,7 @@ async fn forward(
         None
     };
     let mut lease = None;
+    let mut stored_job_provider = None;
     let cache_store = g.gemini_cache.as_ref();
     if operation == Operation::GeminiCacheCreate && cache_store.is_none() {
         return reject(
@@ -827,6 +828,13 @@ async fn forward(
             return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
         }
         audit.alias.clone_from(&record.binding.alias);
+        if record.provider == media_jobs::VideoProvider::Grok && operation == Operation::JobDelete {
+            return reject(
+                &mut audit,
+                StatusCode::NOT_IMPLEMENTED,
+                "job_provider_cancel_unsupported",
+            );
+        }
         if record.state != JobState::Assigned {
             return if operation == Operation::JobGet {
                 resource_result(
@@ -839,6 +847,7 @@ async fn forward(
                 reject(&mut audit, StatusCode::CONFLICT, "job_not_assigned")
             };
         }
+        stored_job_provider = Some(record.provider);
         Some(record.binding)
     } else if let Some(id) = previous_id {
         let Some(store) = g.response_store.as_ref().filter(|_| valid_public_id(id)) else {
@@ -1102,7 +1111,18 @@ async fn forward(
         } else {
             operation
         };
-        let base_url = &g.config.upstreams[&candidate.upstream].base_url;
+        let upstream = &g.config.upstreams[&candidate.upstream];
+        let base_url = &upstream.base_url;
+        let job_provider = operation
+            .is_job()
+            .then_some(stored_job_provider.unwrap_or(upstream.video_provider));
+        if stored_job_provider.is_some_and(|stored| stored != upstream.video_provider) {
+            return reject(
+                &mut audit,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "job_provider_unavailable",
+            );
+        }
         let first_deadline = deadline.min(Instant::now() + first_timeout);
         let mut resource_id = context
             .previous
@@ -1119,9 +1139,12 @@ async fn forward(
                 );
             }
         }
-        let Some(mut endpoint) =
-            upstream_operation.path(base_url, resource_id.unwrap_or(&candidate.model))
-        else {
+        let id_or_model = resource_id.unwrap_or(&candidate.model);
+        let endpoint = match job_provider {
+            Some(provider) => provider.path(upstream_operation, base_url, id_or_model),
+            None => upstream_operation.path(base_url, id_or_model),
+        };
+        let Some(mut endpoint) = endpoint else {
             return reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,
@@ -1143,6 +1166,17 @@ async fn forward(
             | Operation::GeminiCacheGet => g.client.get(endpoint),
             Operation::ResponsesDelete | Operation::JobDelete | Operation::GeminiCacheDelete => {
                 g.client.delete(endpoint)
+            }
+            Operation::JobCreate if job_provider == Some(media_jobs::VideoProvider::Grok) => {
+                let Some(payload) = media_jobs::VideoProvider::grok_body(&input, &candidate.model)
+                else {
+                    return reject(
+                        &mut audit,
+                        StatusCode::BAD_REQUEST,
+                        "unsupported_grok_video_input",
+                    );
+                };
+                g.client.post(endpoint).json(&payload)
             }
             Operation::GeminiCacheUpdate => {
                 if let Some(mask) = cache_update_mask {
@@ -1265,7 +1299,12 @@ async fn forward(
             };
             match timeout_at(
                 first_deadline,
-                store.claim(binding.clone(), idempotency.clone(), digest.clone()),
+                store.claim(
+                    binding.clone(),
+                    idempotency.clone(),
+                    digest.clone(),
+                    job_provider.expect("video job provider"),
+                ),
             )
             .await
             {
@@ -1434,7 +1473,13 @@ async fn forward(
                 );
                 let job_reply = job_store
                     .zip(submitted.as_ref().or(context.previous.as_ref()))
-                    .map(|(store, binding)| (store, binding.clone()));
+                    .map(|(store, binding)| {
+                        (
+                            store,
+                            binding.clone(),
+                            job_provider.expect("video job provider"),
+                        )
+                    });
                 let cache_reply = if operation == Operation::GeminiCacheCreate {
                     cache_store.map(|store| {
                         (
@@ -1792,7 +1837,7 @@ struct ReplyTiming<'a> {
     first_deadline: Instant,
     upstream_operation: Operation,
     transcript_type: Option<&'static str>,
-    job_reply: Option<(&'a JobStore, StoredResponse)>,
+    job_reply: Option<(&'a JobStore, StoredResponse, media_jobs::VideoProvider)>,
     cache_reply: Option<(&'a ResponseStore, StoredResponse)>,
     system_answers: Option<crate::system_one::ExpectedAnswers>,
     include_usage: bool,
@@ -2084,6 +2129,18 @@ async fn complete(
     let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
         return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_json");
     };
+    if let Some((_, binding, media_jobs::VideoProvider::Grok)) = job_reply.as_ref() {
+        let Some(normalized) =
+            media_jobs::VideoProvider::normalize_grok(operation, binding, &value)
+        else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_grok_video_reply",
+            );
+        };
+        value = normalized;
+    }
     if !upstream_operation.valid_reply(&value) {
         return reject(
             &mut audit,
@@ -2091,7 +2148,7 @@ async fn complete(
             "invalid_upstream_completion",
         );
     }
-    if let Some((store, binding)) = job_reply {
+    if let Some((store, binding, _)) = job_reply {
         if operation == Operation::JobContent {
             let downloader = gateway
                 .artifact_downloader

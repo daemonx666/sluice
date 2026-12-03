@@ -68,6 +68,8 @@ pub struct Upstream {
     pub probe: Option<ProbeConfig>,
     pub probe_template: Option<String>,
     #[serde(default)]
+    pub video_provider: crate::media_jobs::VideoProvider,
+    #[serde(default)]
     pub models: BTreeMap<String, Profile>,
 }
 
@@ -115,10 +117,11 @@ impl Config {
             && self.callers == other.callers
             && self.upstreams.len() == other.upstreams.len()
             && self.upstreams.iter().all(|(name, a)| {
-                other
-                    .upstreams
-                    .get(name)
-                    .is_some_and(|b| a.base_url == b.base_url && a.probe == b.probe)
+                other.upstreams.get(name).is_some_and(|b| {
+                    a.base_url == b.base_url
+                        && a.probe == b.probe
+                        && a.video_provider == b.video_provider
+                })
             })
     }
 

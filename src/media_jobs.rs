@@ -8,6 +8,125 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoProvider {
+    #[default]
+    Seedance,
+    Grok,
+}
+
+impl VideoProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Seedance => "seedance",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub fn from_storage(value: &str) -> Option<Self> {
+        match value {
+            "seedance" => Some(Self::Seedance),
+            "grok" => Some(Self::Grok),
+            _ => None,
+        }
+    }
+
+    pub fn path(self, operation: Operation, base: &str, id: &str) -> Option<url::Url> {
+        if self == Self::Seedance {
+            return operation.path(base, id);
+        }
+        let mut url = url::Url::parse(base).ok()?;
+        {
+            let mut segments = url.path_segments_mut().ok()?;
+            segments.pop_if_empty().push("videos");
+            match operation {
+                Operation::JobCreate => segments.push("generations"),
+                Operation::JobGet | Operation::JobArtifact | Operation::JobContent
+                    if Operation::valid_job_id(id) =>
+                {
+                    segments.push(id)
+                }
+                _ => return None,
+            };
+        }
+        Some(url)
+    }
+
+    pub fn grok_body(input: &Value, model: &str) -> Option<Value> {
+        let root = input.as_object()?;
+        if root.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "model" | "content" | "duration" | "aspect_ratio" | "resolution" | "stream"
+            )
+        }) {
+            return None;
+        }
+        let [part] = input.get("content")?.as_array()?.as_slice() else {
+            return None;
+        };
+        if part.get("type").and_then(Value::as_str) != Some("text") {
+            return None;
+        }
+        let prompt = part.get("text")?.as_str()?;
+        let mut output = json!({"model": model, "prompt": prompt});
+        for name in ["duration", "aspect_ratio", "resolution"] {
+            if let Some(value) = input.get(name).filter(|v| !v.is_null()) {
+                let valid = match name {
+                    "duration" => value.as_u64().is_some_and(|seconds| seconds > 0),
+                    _ => value.as_str().is_some_and(|text| !text.is_empty()),
+                };
+                if !valid {
+                    return None;
+                }
+                output[name] = value.clone();
+            }
+        }
+        Some(output)
+    }
+
+    pub fn normalize_grok(
+        operation: Operation,
+        binding: &StoredResponse,
+        value: &Value,
+    ) -> Option<Value> {
+        if operation == Operation::JobCreate {
+            let id = value
+                .get("request_id")?
+                .as_str()
+                .filter(|id| Operation::valid_job_id(id))?;
+            return Some(json!({"id":id}));
+        }
+        if value
+            .get("request_id")
+            .is_some_and(|id| id.as_str() != Some(&binding.upstream_id))
+        {
+            return None;
+        }
+        let status = match value.get("status")?.as_str()? {
+            "pending" => "running",
+            "done"
+                if value
+                    .pointer("/video/respect_moderation")
+                    .and_then(Value::as_bool)
+                    == Some(false) =>
+            {
+                "failed"
+            }
+            "done" => "succeeded",
+            "failed" => "failed",
+            "expired" => "expired",
+            _ => return None,
+        };
+        let mut response = json!({"id":binding.upstream_id,"status":status});
+        if status == "succeeded" {
+            response["content"] = json!({"video_url":value.pointer("/video/url")?.as_str()?});
+        }
+        Some(response)
+    }
+}
+
 pub fn public_id(request_id: &str) -> String {
     format!("job_sluice_{}", request_id.replace('-', ""))
 }
@@ -226,6 +345,51 @@ pub async fn reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_video_maps_text_and_checks_provider_path_without_exposing_filtered_artifacts() {
+        let body = json!({"model":"public","content":[{"type":"text","text":"wave"}],"duration":5});
+        assert_eq!(
+            VideoProvider::grok_body(&body, "real"),
+            Some(json!({
+                "model":"real","prompt":"wave","duration":5
+            }))
+        );
+        assert!(
+            VideoProvider::Grok
+                .path(
+                    Operation::JobDelete,
+                    "https://provider.example/v1",
+                    "vendor-job"
+                )
+                .is_none()
+        );
+        assert_eq!(
+            VideoProvider::Grok
+                .path(
+                    Operation::JobGet,
+                    "https://provider.example/v1",
+                    "vendor-job"
+                )
+                .unwrap()
+                .path(),
+            "/v1/videos/vendor-job"
+        );
+        let binding = StoredResponse {
+            public_id: "public-job".into(),
+            upstream_id: "vendor-job".into(),
+            caller: "caller".into(),
+            alias: "video".into(),
+            upstream: "provider".into(),
+            account: "account".into(),
+            model: "real".into(),
+            base_url: "https://provider.example/v1".into(),
+        };
+        let filtered = json!({"status":"done","video":{"url":"https://files.example/result","respect_moderation":false}});
+        let reply = VideoProvider::normalize_grok(Operation::JobGet, &binding, &filtered).unwrap();
+        assert_eq!(reply["status"], "failed");
+        assert!(reply.get("content").is_none());
+    }
 
     #[test]
     fn artifact_urls_require_matching_completed_jobs_and_a_valid_scheme() {

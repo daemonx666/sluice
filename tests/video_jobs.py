@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import select
 import subprocess
 import tempfile
@@ -153,6 +154,19 @@ models = ["video"]
 key_env = "VIDEO_CALLER_B"
 models = ["video"]
 ''')
+        if self._testMethodName == "test_version_one_jobs_keep_seedance_binding":
+            database = sqlite3.connect(Path(self.temp.name) / "jobs.sqlite")
+            try:
+                database.executescript("CREATE TABLE media_jobs (\n    public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL,\n    caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL,\n    model TEXT NOT NULL, base_url TEXT NOT NULL, state TEXT NOT NULL, digest TEXT NOT NULL,\n    idempotency_key TEXT, expires_at INTEGER NOT NULL, UNIQUE(caller,idempotency_key)\n);\nCREATE INDEX media_jobs_expiry ON media_jobs(expires_at);\nPRAGMA user_version=1;")
+                database.execute(
+                    "INSERT INTO media_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("job_sluice_" + "a" * 32, PROVIDER_ID, "a", "video", "seedance", "a",
+                     "video-real", f"http://127.0.0.1:{upstream}/api/v3", "assigned",
+                     "historical-digest", None, int(time.time()) + 300),
+                )
+                database.commit()
+            finally:
+                database.close()
         if self._testMethodName == "test_cancel_content_stream_releases_upstream_and_alias_capacity":
             self.path.write_text(self.path.read_text() + "\n[traffic.models.video]\nmax_concurrent = 1\n")
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
@@ -288,6 +302,19 @@ models = ["video"]
         self.server.artifact_mode = "normal"
         self.assertEqual(self.request("GET", endpoint), (200, VIDEO))
 
+    def test_version_one_jobs_keep_seedance_binding(self):
+        identifier = "job_sluice_" + "a" * 32
+        status, result = self.request("GET", "/v1/media/jobs/" + identifier)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(json.loads(result)["id"], identifier)
+        self.assertEqual(self.calls()[-1][:3], ("GET", BASE + "/" + PROVIDER_ID, "Bearer " + ACCOUNT_A))
+        database = sqlite3.connect(Path(self.temp.name) / "jobs.sqlite")
+        try:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(database.execute("SELECT provider FROM media_jobs").fetchone(), ("seedance",))
+        finally:
+            database.close()
+
     def test_owner_isolation_restart_account_binding_and_artifact(self):
         job = self.create_job()
         first = self.calls()[0]
@@ -376,6 +403,159 @@ models = ["video"]
                 self.server.mode = "ok"
                 self.create(idem="failed-" + mode)
                 self.assertEqual(len([call for call in self.calls() if call[0] == "POST"]), before + 1)
+
+
+GROK_BASE = "/v1/videos"
+
+
+class GrokMock(SeedanceMock):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        mode, _ = self.record(body)
+        if self.path != GROK_BASE + "/generations":
+            self.reply(404, {})
+        elif mode == "error":
+            self.reply(500, {"error": "upstream unavailable"})
+        elif mode == "disconnect":
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        else:
+            self.reply(200, {"request_id": PROVIDER_ID})
+
+    def do_GET(self):
+        _, status = self.record()
+        if self.path != GROK_BASE + "/" + PROVIDER_ID:
+            self.reply(404, {})
+            return
+        result = {"status": status}
+        if status == "done":
+            result.update({"model": "grok-imagine-video", "video": {
+                "url": ARTIFACT, "duration": 8, "respect_moderation": True},
+                "usage": {"cost_in_usd_ticks": 500000000}})
+        self.reply(200, result)
+
+    def do_DELETE(self):
+        self.record()
+        self.reply(500, {"error": "unexpected provider delete"})
+
+
+class GrokVideoJobs(unittest.TestCase):
+    stop_server = VideoJobs.stop_server
+    start_process = VideoJobs.start_process
+    stop_process = VideoJobs.stop_process
+    request = VideoJobs.request
+    calls = VideoJobs.calls
+    create = VideoJobs.create
+    create_job = VideoJobs.create_job
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), GrokMock)
+        self.server.daemon_threads = True
+        self.server.lock = threading.Lock()
+        self.server.calls = []
+        self.server.mode = "ok"
+        self.server.job_status = "pending"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop_server)
+        self.port = free_port()
+        upstream = self.server.server_address[1]
+        self.path = Path(self.temp.name) / "config.toml"
+        self.path.write_text(f'''listen = "127.0.0.1:{self.port}"
+[media_jobs]
+path = {json.dumps(str(Path(self.temp.name) / "jobs.sqlite"))}
+ttl_secs = 86400
+[models]
+video = [{{ upstream = "grok", model = "grok-imagine-video" }}]
+[upstreams.grok]
+base_url = "http://127.0.0.1:{upstream}/v1"
+video_provider = "grok"
+[upstreams.grok.accounts]
+a = "VIDEO_ACCOUNT_A"
+b = "VIDEO_ACCOUNT_B"
+[upstreams.grok.models.grok-imagine-video]
+protocols = ["video_jobs"]
+inputs = ["text"]
+tools = false
+streaming = false
+[callers.a]
+key_env = "VIDEO_CALLER_A"
+models = ["video"]
+[callers.b]
+key_env = "VIDEO_CALLER_B"
+models = ["video"]
+''')
+        self.log = open(Path(self.temp.name) / "gateway.log", "w+")
+        self.addCleanup(self.log.close)
+        self.proc = None
+        self.addCleanup(self.stop_process)
+        self.start_process()
+
+    def test_submission_poll_restart_and_owner_isolation(self):
+        body = {"model": "video", "content": [{"type": "text", "text": "a small bird"}],
+                "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"}
+        status, raw = self.request("POST", "/v1/media/jobs", body, idem="grok-restart")
+        self.assertEqual(status, 202, raw)
+        job = json.loads(raw)["id"]
+        self.assertTrue(job.startswith("job_sluice_"))
+        first = self.calls()[0]
+        self.assertEqual(first[:3], ("POST", GROK_BASE + "/generations", "Bearer " + ACCOUNT_A))
+        self.assertEqual(first[3], {"model": "grok-imagine-video", "prompt": "a small bird",
+                                    "duration": 8, "resolution": "720p", "aspect_ratio": "16:9"})
+        status, raw = self.request("POST", "/v1/media/jobs", body, idem="grok-restart")
+        self.assertEqual(status, 202, raw)
+        self.assertEqual(json.loads(raw)["id"], job)
+        self.assertEqual(len(self.calls()), 1)
+        for suffix in ("", "/artifact"):
+            for key, identifier in ((CALLER_B, job), (CALLER_A, PROVIDER_ID)):
+                before = len(self.calls())
+                self.assertEqual(self.request("GET", "/v1/media/jobs/" + identifier + suffix, key=key)[0], 404)
+                self.assertEqual(len(self.calls()), before)
+        self.stop_process()
+        self.start_process()
+        status, raw = self.request("GET", "/v1/media/jobs/" + job)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["id"], job)
+        self.assertIn(json.loads(raw)["status"], ("pending", "running", "queued", "submitted"))
+        self.assertEqual(self.calls()[-1][:3], ("GET", GROK_BASE + "/" + PROVIDER_ID, first[2]))
+        self.assertEqual(self.request("GET", "/v1/media/jobs/" + job + "/artifact")[0], 409)
+        self.server.job_status = "done"
+        status, raw = self.request("GET", "/v1/media/jobs/" + job)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["status"], "succeeded")
+        status, raw = self.request("GET", "/v1/media/jobs/" + job + "/artifact")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual((json.loads(raw)["id"], json.loads(raw)["url"]), (job, ARTIFACT))
+        self.assertTrue(all(call[2] == first[2] for call in self.calls()))
+
+    def test_unsupported_cancel_and_failed_status(self):
+        job = self.create_job()
+        endpoint = "/v1/media/jobs/" + job
+        before = len(self.calls())
+        self.assertEqual(self.request("DELETE", endpoint, key=CALLER_B)[0], 404)
+        self.assertEqual(self.request("DELETE", endpoint)[0], 501)
+        self.assertEqual(len(self.calls()), before)
+        self.server.job_status = "failed"
+        status, raw = self.request("GET", endpoint)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["status"], "failed")
+        self.assertEqual(self.request("GET", endpoint + "/artifact")[0], 409)
+
+    def test_ambiguous_submissions_do_not_replay(self):
+        for mode in ("error", "disconnect"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                before = len(self.calls())
+                status, _ = self.create(idem="grok-" + mode)
+                self.assertGreaterEqual(status, 400)
+                self.assertEqual(len(self.calls()), before + 1)
+                self.server.mode = "ok"
+                self.create(idem="grok-" + mode)
+                self.assertEqual(len(self.calls()), before + 1)
 
 
 if __name__ == "__main__":

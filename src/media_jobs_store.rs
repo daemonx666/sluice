@@ -1,4 +1,4 @@
-use crate::response_store::StoredResponse;
+use crate::{media_jobs::VideoProvider, response_store::StoredResponse};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use std::{
@@ -51,6 +51,7 @@ pub struct JobRecord {
     pub binding: StoredResponse,
     pub state: JobState,
     pub digest: String,
+    pub provider: VideoProvider,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobError {
@@ -113,13 +114,25 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
             )),
         ));
     }
+    let raw_provider: String = row.get(10)?;
+    let provider = VideoProvider::from_storage(&raw_provider).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid job provider",
+            )),
+        )
+    })?;
     Ok(JobRecord {
         binding,
         state,
         digest: row.get(9)?,
+        provider,
     })
 }
-const SELECT: &str = "SELECT public_id,upstream_id,caller,alias,upstream,account,model,base_url,state,digest FROM media_jobs";
+const SELECT: &str = "SELECT public_id,upstream_id,caller,alias,upstream,account,model,base_url,state,digest,provider FROM media_jobs";
 
 impl JobStore {
     pub fn open(config: &JobConfig) -> Result<Self, String> {
@@ -147,9 +160,15 @@ impl JobStore {
             );
             CREATE INDEX media_jobs_expiry ON media_jobs(expires_at);
             PRAGMA user_version=1;").map_err(|_| "failed to migrate media jobs store".to_string())?,
-            1 => { tx.prepare("SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url, state, digest, idempotency_key, expires_at FROM media_jobs LIMIT 0").map_err(|_| "not a media jobs database".to_string())?; },
+            1 | 2 => { tx.prepare("SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url, state, digest, idempotency_key, expires_at FROM media_jobs LIMIT 0").map_err(|_| "not a media jobs database".to_string())?; },
             _ => return Err("unsupported media jobs version".into()),
         }
+        if version <= 1 {
+            tx.execute_batch("ALTER TABLE media_jobs ADD COLUMN provider TEXT NOT NULL DEFAULT 'seedance'; PRAGMA user_version=2;")
+                .map_err(|_| "failed to migrate media jobs provider".to_string())?;
+        }
+        tx.prepare("SELECT provider FROM media_jobs LIMIT 0")
+            .map_err(|_| "not a media jobs database".to_string())?;
         tx.commit()
             .map_err(|_| "failed to commit media jobs migration".to_string())?;
         Ok(Self {
@@ -201,6 +220,7 @@ impl JobStore {
         binding: StoredResponse,
         key: Option<String>,
         digest: String,
+        provider: VideoProvider,
     ) -> Result<JobClaim, JobError> {
         if [
             &binding.public_id,
@@ -233,7 +253,7 @@ impl JobStore {
                 }
                 tx.execute("UPDATE media_jobs SET idempotency_key=NULL WHERE caller=?1 AND idempotency_key=?2 AND expires_at<=?3", params![binding.caller,key,now]).map_err(|_| JobError::Unavailable)?;
             }
-            tx.execute("INSERT INTO media_jobs(public_id,upstream_id,caller,alias,upstream,account,model,base_url,state,digest,idempotency_key,expires_at) VALUES (?1,'',?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10)", params![binding.public_id,binding.caller,binding.alias,binding.upstream,binding.account,binding.model,binding.base_url,digest,key,expiry]).map_err(|e| match e { rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ConstraintViolation => JobError::Conflict, _ => JobError::Unavailable })?;
+            tx.execute("INSERT INTO media_jobs(public_id,upstream_id,caller,alias,upstream,account,model,base_url,state,digest,idempotency_key,expires_at,provider) VALUES (?1,'',?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11)", params![binding.public_id,binding.caller,binding.alias,binding.upstream,binding.account,binding.model,binding.base_url,digest,key,expiry,provider.as_str()]).map_err(|e| match e { rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ConstraintViolation => JobError::Conflict, _ => JobError::Unavailable })?;
             tx.commit().map_err(|_| JobError::Unavailable)?;
             Ok(JobClaim::New)
         }).await.map_err(|_| JobError::Unavailable)?

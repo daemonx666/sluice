@@ -7,7 +7,7 @@
 | 发现模型、选择模型 | 模型列表、映射、模型供应商管理 | 模型列表、模型广场、复合分组白名单 | 部分。模型广场共用别名、能力和调用方权限，可查看销售费率；在线编辑后续。 |
 | 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat、Responses、Messages、Gemini 原生 JSON 与 SSE 共用转发管线。Bedrock Converse 使用原生 JSON 和 AWS 事件流。Chat ↔ Responses 支持文本和自定义函数的 JSON 与 SSE 转换；可管理显式保存的 Responses 标识。其他跨供应商转换和资源类型留待各自适配。路径别名沿用相同处理器。 |
 | 实时长连接和上下文 | Realtime、Responses WebSocket | Realtime、Responses WebSocket、Gemini cachedContents、count_tokens 等 | 部分。已支持 OpenAI 兼容 Realtime 与原生 Responses WebSocket、会话内媒体、函数工具及连接内续接。Grok Voice 复用相同 Realtime 入口，支持二进制音频和独立工具完成事件。Gemini 显式缓存支持创建、分页、续期、删除及生成引用。其他供应商实时协议按接口另行适配。 |
-| 多模态、向量及任务 | 图像、音频、向量、重排、视频和第三方异步任务插件 | 图片、视频、向量、异步生成与制品、厂商专用接口 | 部分。支持 OpenAI 向量、Cohere V2 重排、同步图片生成和二进制语音合成，复用准入、账号池和预算。图片编辑、音频转写与翻译共用 multipart 上传。Seedance 作业支持提交、查询、取消或删除与产物访问，可经归属校验后通过网关流式下载。其他视频供应商和临时产物转存后续。 |
+| 多模态、向量及任务 | 图像、音频、向量、重排、视频和第三方异步任务插件 | 图片、视频、向量、异步生成与制品、厂商专用接口 | 部分。支持 OpenAI 向量、Cohere V2 重排、同步图片生成和二进制语音合成，复用准入、账号池和预算。图片编辑、音频转写与翻译共用 multipart 上传。Seedance 作业支持提交、查询、取消或删除与产物访问，可经归属校验后通过网关流式下载。Grok 视频复用提交、查询和制品访问。制品转存和到期管理后续。 |
 | 供应商和认证适配 | 渠道适配器、多密钥、凭证刷新 | OAuth/API Key、各类订阅账号、账号导入和令牌生命周期 | 部分。支持 Bearer、授权 OAuth 刷新和 AWS SigV4。可将已授权刷新令牌导入预配置的文件型 OAuth 账号，也可通过浏览器授权写入。Bedrock 已接入 Converse、ConverseStream 和 Converse 形式的 CountTokens。上游可配置订阅资格接口，在账号池统一校验资格有效期。Bedrock 支持 JSON InvokeModel 和流式 InvokeModel。支持 System One 的文本问答和 Grok 公开缓存头。Codex Live 的专用接口授权与 Antigravity 运行时限制仍是对应接入条件。 |
 | 路由、调度与容错 | 渠道组、优先级、权重、亲和与重试 | 复合组、粘性会话、账号调度、平台准入 | 部分。支持优先级、权重、会话亲和与故障切换。部署共享 Redis 时，跨副本同步轮询、冷却和探测状态。 |
 | 访问控制、资源配额 | API Token、用户组、令牌权限、限额 | API Key、用户组、模型白名单、并发/速率限制 | 部分。独立调用方 Key、模型权限；P0 已增加调用方、模型别名与上游账号的速率和并发控制；日预算在出站前预留。可用 Redis 跨副本实施速率与并发准入。套餐按周期限制请求量和可用模型。上游返回 429 的冷却独立于主动限流。 |

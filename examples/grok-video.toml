@@ -1,0 +1,22 @@
+listen = "127.0.0.1:8080"
+
+[media_jobs]
+path = "./media-jobs.sqlite"
+
+[models]
+grok-video = [{ upstream = "grok", model = "grok-imagine-video-1.5" }]
+
+[upstreams.grok]
+base_url = "https://api.x.ai/v1"
+video_provider = "grok"
+
+[upstreams.grok.accounts]
+primary = "XAI_API_KEY"
+
+[upstreams.grok.models.grok-imagine-video-1.5]
+protocols = ["video_jobs"]
+inputs = ["text"]
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["grok-video"]

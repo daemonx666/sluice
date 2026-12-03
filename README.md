@@ -102,6 +102,8 @@ ttl_secs = 86400
 
 启用 `[media_jobs]` SQLite 存储并为 Seedance 目标声明 `video_jobs`。使用 `POST /v1/media/jobs` 提交原生 `content` 与模型别名，默认返回 202 和公有作业 ID。查询用 `GET /v1/media/jobs/{id}`，取消或删除用 `DELETE /v1/media/jobs/{id}`，获取完成产物地址用 `GET /v1/media/jobs/{id}/artifact`。调用方、模型和原上游账号绑定持久保存；产物地址与任务状态遵循上游有效期。运行中的任务由上游拒绝取消。[完整配置](examples/video-jobs.toml) · [火山方舟作业 API](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)
 
+Grok Imagine Video 也使用同一套任务入口。将上游 `video_provider` 设置为 `grok`，提交单条文本 `content`；可传 `duration`、`aspect_ratio` 和 `resolution`。任务存储记录提交时的供应商。官方视频接口只提供提交和查询，Grok 任务的删除请求返回 501。供应商给出的金额可用于账单对账。[Grok 视频配置](examples/grok-video.toml) · [Grok 视频接口](https://docs.grok.com/developers/rest-api-reference/inference/videos)
+
 开启 `[media_jobs.artifact_download]` 后，`GET /v1/media/jobs/{id}/content` 在核验归属与完成状态后流式传回视频。下载使用独立的 `egress.allowed_hosts`，只接收视频 MIME 和二进制内容。可设置最大文件大小。网关向制品主机发匿名 GET，并以附件响应客户端。
 
 客户端可用 `Idempotency-Key` 关联创建重试。与原请求体一致的重试返回同一作业 ID，同键不同请求返回 409。遇到出站后超时或供应商未确认时保留 `submission_unknown`，通过 `submission_request_id` 核查用量与账单。幂等键在配置保留期内有效。媒体预算预留由对账结算。
