@@ -1443,15 +1443,20 @@ async fn reserve_caller_budget(
     audit: &mut Audit,
     deadline: Instant,
 ) -> Result<(), Box<Response>> {
-    let Some(policy) = g
-        .config
-        .usage
+    let Some(usage) = g.config.usage.as_ref() else {
+        return Ok(());
+    };
+    let Some(policy) = usage
+        .budget
         .as_ref()
-        .and_then(|usage| usage.budget.as_ref())
         .and_then(|budget| budget.callers.get(&audit.caller))
     else {
         return Ok(());
     };
+    let wallet_enabled = usage
+        .wallet
+        .as_ref()
+        .is_some_and(|wallet| wallet.callers.contains(&audit.caller));
     let store = g.usage.as_ref().expect("validated budget has store");
     let currency = &g
         .pricing
@@ -1463,7 +1468,14 @@ async fn reserve_caller_budget(
         .map_or(0, |elapsed| elapsed.as_secs());
     match timeout_at(
         deadline,
-        store.reserve_budget(&audit.caller, &audit.id, policy, currency, now),
+        store.reserve_budget(
+            &audit.caller,
+            &audit.id,
+            policy,
+            currency,
+            now,
+            wallet_enabled,
+        ),
     )
     .await
     {
@@ -1474,6 +1486,14 @@ async fn reserve_caller_budget(
                 audit,
                 StatusCode::PAYMENT_REQUIRED,
                 "budget_exhausted",
+            )))
+        }
+        Ok(Err(crate::usage_store::BudgetError::WalletInsufficient)) => {
+            tracing::info!(event="wallet_rejected", request_id=%audit.id, caller=%audit.caller, alias=%audit.alias);
+            Err(Box::new(reject(
+                audit,
+                StatusCode::PAYMENT_REQUIRED,
+                "wallet_insufficient",
             )))
         }
         _ => Err(Box::new(reject(

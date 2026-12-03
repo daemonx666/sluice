@@ -70,7 +70,7 @@ fn mapped_error(id: &str, err: BudgetError) -> Response {
     match err {
         BudgetError::Conflict => error(id, StatusCode::CONFLICT, "reconciliation_conflict"),
         BudgetError::NotFound => error(id, StatusCode::NOT_FOUND, "reconciliation_not_found"),
-        BudgetError::Unavailable | BudgetError::Exhausted => {
+        BudgetError::Unavailable | BudgetError::Exhausted | BudgetError::WalletInsufficient => {
             error(id, StatusCode::SERVICE_UNAVAILABLE, "budget_unavailable")
         }
     }

@@ -1,4 +1,5 @@
 mod budget;
+mod wallet;
 pub use budget::{BudgetConfig, BudgetError};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+pub(crate) use wallet::WalletError;
 
 const QUEUE_CAPACITY: usize = 4096;
 const MAX_QUERY: usize = 1000;
@@ -24,6 +26,7 @@ pub struct UsageConfig {
     pub pricing: Option<crate::pricing::Pricing>,
     #[serde(default)]
     pub budget: Option<BudgetConfig>,
+    pub wallet: Option<wallet::WalletConfig>,
 }
 
 impl UsageConfig {
@@ -43,6 +46,20 @@ impl UsageConfig {
             budget.validate()?;
             if self.pricing.is_none() {
                 return Err("usage budget requires pricing".into());
+            }
+        }
+        if let Some(wallet) = &self.wallet {
+            wallet.validate()?;
+            let budget = self
+                .budget
+                .as_ref()
+                .ok_or("usage wallet requires a budget")?;
+            if wallet
+                .callers
+                .iter()
+                .any(|id| !budget.callers.contains_key(id))
+            {
+                return Err("each wallet caller must have a budget policy".into());
             }
         }
         Ok(())
@@ -140,7 +157,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=3 => {
+            1..=4 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -162,6 +179,11 @@ impl Store {
             budget::migrate(&tx).map_err(|_| "failed to migrate budget store".to_owned())?;
             tx.pragma_update(None, "user_version", 3)
                 .map_err(|_| "failed to advance budget schema".to_owned())?;
+        }
+        if version <= 3 {
+            wallet::migrate(&tx).map_err(|_| "failed to migrate wallet store".to_owned())?;
+            tx.pragma_update(None, "user_version", 4)
+                .map_err(|_| "failed to advance wallet schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;

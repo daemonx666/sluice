@@ -31,6 +31,7 @@ mod stream;
 mod traffic;
 mod usage_http;
 mod usage_store;
+mod wallet_http;
 
 use axum::{
     Router,
@@ -100,11 +101,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
+        .route("/admin/v1/wallet", get(wallet_http::admin_wallet))
+        .route(
+            "/admin/v1/wallet/adjustments",
+            post(wallet_http::adjustment),
+        )
         .route("/admin/v1/config/preview", post(admin_http::preview))
         .route("/admin/v1/config/apply", post(admin_http::apply))
         .route("/admin/v1/config/rollback", post(admin_http::rollback))
         .route("/v1/models", get(gateway::models))
         .route("/v1/usage", get(usage_http::list))
+        .route("/v1/wallet", get(wallet_http::wallet))
         .route("/v1/usage/export", get(usage_http::export))
         .route("/v1/usage/budget", get(budget_http::snapshot))
         .route("/admin/usage/reconciliations", post(budget_http::reconcile))

@@ -275,6 +275,24 @@ allow_http = false
 
 接入受信任代理时，在 `[egress]` 中设置 `proxy_env = "SLUICE_UPSTREAM_PROXY"`，再由部署环境提供完整地址，例如 `SLUICE_UPSTREAM_PROXY=http://proxy.internal:3128`。策略启用后只使用这一代理，直连则停用环境代理。代理使用无认证 HTTP，HTTPS/WSS 通过 CONNECT 保留目标 TLS 校验。代理端负责目标 DNS 和对解析地址的网络访问控制。代理配置独立于 Redis 和其他基础设施连接。
 
+## 预付钱包
+
+[完整配置](examples/prepaid-wallet.toml)为选定调用方启用预付钱包。钱包沿用用量配置的币种和调用方预算的单次预留额。两项额度在同一个 SQLite 事务内检查，余额不足返回 HTTP 402，`error.code` 为 `wallet_insufficient`。未出站请求自动释放预留。已知费用按实际金额入账，未知费用保持预留，管理员对账后入账。实际费用可以高于预留，余额不足会阻止后续出站。
+
+- 调用方使用自己的 Key 访问 `GET /v1/wallet`，查看余额、预留及最近 50 条流水。
+- Viewer 或 Operator 可通过 `GET /admin/v1/wallet?caller=app` 查询指定钱包。
+- Operator 通过 `POST /admin/v1/wallet/adjustments` 入账或扣减。金额为整数微单位，`1000000` 表示 1 个货币单位。超时可使用原 `reference` 和相同参数重试。人工扣减只能使用未预留的余额。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"caller":"app","reference":"manual-credit-001","delta_micros":1000000}' \
+  http://127.0.0.1:8080/admin/v1/wallet/adjustments
+```
+
+预付模式的请求必须使用同一份用量库进行额度预留和结算。多个进程使用各自本地 SQLite 路径时，各自拥有独立钱包账本。备份用量库会一并保存钱包、预算预留和使用记录。切换配置币种会使用该币种的独立账本。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -306,6 +324,7 @@ python3 -B tests/response_context.py
 python3 -B tests/protocol_conversion.py
 python3 -B tests/usage_persistence.py
 python3 -B tests/usage_budget.py
+python3 -B tests/prepaid_wallet.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv

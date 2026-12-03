@@ -152,7 +152,7 @@ pub async fn console(State(g): State<Arc<Gateway>>, OriginalUri(uri): OriginalUr
         .into_response()
 }
 
-fn response(id: &str, status: StatusCode, body: serde_json::Value) -> Response {
+pub(crate) fn response(id: &str, status: StatusCode, body: serde_json::Value) -> Response {
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
@@ -163,7 +163,7 @@ fn response(id: &str, status: StatusCode, body: serde_json::Value) -> Response {
     response
 }
 
-fn error(id: &str, status: StatusCode, code: &'static str) -> Response {
+pub(crate) fn error(id: &str, status: StatusCode, code: &'static str) -> Response {
     response(
         id,
         status,
@@ -171,11 +171,11 @@ fn error(id: &str, status: StatusCode, code: &'static str) -> Response {
     )
 }
 
-fn audit(actor: &str, action: &'static str, result: &'static str, request_id: &str) {
+pub(crate) fn audit(actor: &str, action: &'static str, result: &'static str, request_id: &str) {
     tracing::info!(event = "admin_action", actor, action, result, request_id);
 }
 
-fn authenticate(
+pub(crate) fn authenticate(
     g: &Gateway,
     headers: &HeaderMap,
     operator: bool,

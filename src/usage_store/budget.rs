@@ -1,4 +1,7 @@
-use super::{Store, UsageRecord};
+use super::{
+    Store, UsageRecord,
+    wallet::{self, Posting},
+};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,6 +55,7 @@ impl BudgetConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BudgetError {
     Exhausted,
+    WalletInsufficient,
     Conflict,
     NotFound,
     Unavailable,
@@ -136,6 +140,7 @@ impl Store {
         policy: &BudgetPolicy,
         currency: &str,
         now: u64,
+        wallet_enabled: bool,
     ) -> Result<(), BudgetError> {
         if !valid_text(caller)
             || !valid_text(request_id)
@@ -162,7 +167,11 @@ impl Store {
             let current = snapshot(&tx, &caller, &currency, start)?;
             let used = current.settled_micros.checked_add(current.held_micros).and_then(|n| n.checked_add(policy.reservation_micros)).ok_or(BudgetError::Unavailable)?;
             if used > policy.daily_limit_micros { return Err(BudgetError::Exhausted); }
-            tx.execute("INSERT INTO budget_reservations (request_id,caller,currency,day_start,held_micros,state,actual_micros) VALUES (?1,?2,?3,?4,?5,'held',NULL)", params![request_id,caller,currency,start,hold]).map_err(|_| BudgetError::Unavailable)?;
+            if wallet_enabled {
+                let (balance, wallet_holds) = wallet::balance_and_held(&tx,&caller,&currency).map_err(|_| BudgetError::Unavailable)?;
+                if i128::from(balance) - i128::from(wallet_holds) < i128::from(policy.reservation_micros) { return Err(BudgetError::WalletInsufficient); }
+            }
+            tx.execute("INSERT INTO budget_reservations (request_id,caller,currency,day_start,held_micros,state,actual_micros,wallet_enabled) VALUES (?1,?2,?3,?4,?5,'held',NULL,?6)", params![request_id,caller,currency,start,hold,wallet_enabled]).map_err(|_| BudgetError::Unavailable)?;
             tx.commit().map_err(|_| BudgetError::Unavailable)
         }).await.map_err(|_| BudgetError::Unavailable)?
     }
@@ -215,9 +224,16 @@ impl Store {
             if let Some((old_request, old_currency, old_amount)) = previous {
                 if old_request != request_id || old_currency != currency || old_amount != amount_i64 { return Err(BudgetError::Conflict); }
             } else {
-                let row: Option<(String, String)> = tx.query_row("SELECT currency,state FROM budget_reservations WHERE request_id=?1", [&request_id], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_| BudgetError::Unavailable)?;
-                let Some((stored_currency, state)) = row else { return Err(BudgetError::NotFound); };
+                let row: Option<(String, String, String, i64)> = tx.query_row("SELECT currency,state,caller,wallet_enabled FROM budget_reservations WHERE request_id=?1", [&request_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_| BudgetError::Unavailable)?;
+                let Some((stored_currency, state, caller, wallet_enabled)) = row else { return Err(BudgetError::NotFound); };
                 if stored_currency != currency || state != "held" { return Err(BudgetError::Conflict); }
+                if wallet_enabled == 1 {
+                    let now = unix_now()?;
+                    wallet::append(&tx, Posting {
+                        caller: &caller, currency: &currency, kind: "usage", reference: &request_id,
+                        delta_micros: -amount_i64, now, protect_held: false,
+                    }).map_err(|_| BudgetError::Unavailable)?;
+                } else if wallet_enabled != 0 { return Err(BudgetError::Unavailable); }
                 tx.execute("INSERT INTO budget_reconciliations(reference,request_id,currency,amount_micros) VALUES (?1,?2,?3,?4)", params![reference,request_id,currency,amount_i64]).map_err(|_| BudgetError::Unavailable)?;
                 tx.execute("UPDATE budget_reservations SET state='settled',actual_micros=?2 WHERE request_id=?1 AND state='held'", params![request_id,amount_i64]).map_err(|_| BudgetError::Unavailable)?;
             }
@@ -227,19 +243,26 @@ impl Store {
     }
 }
 
+fn unix_now() -> Result<u64, BudgetError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|v| v.as_secs())
+        .map_err(|_| BudgetError::Unavailable)
+}
+
 pub(super) fn finish(tx: &Transaction<'_>, row: &UsageRecord) -> Result<(), ()> {
-    let existing: Option<(String, String, String)> = tx
+    let existing: Option<(String, String, String, i64)> = tx
         .query_row(
-            "SELECT caller,currency,state FROM budget_reservations WHERE request_id=?1",
+            "SELECT caller,currency,state,wallet_enabled FROM budget_reservations WHERE request_id=?1",
             [&row.request_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|_| ())?;
-    let Some((caller, currency, state)) = existing else {
+    let Some((caller, currency, state, wallet_enabled)) = existing else {
         return Ok(());
     };
-    if caller != row.caller {
+    if caller != row.caller || !matches!(wallet_enabled, 0 | 1) {
         return Err(());
     }
     if state == "settled" || state == "released" {
@@ -262,6 +285,21 @@ pub(super) fn finish(tx: &Transaction<'_>, row: &UsageRecord) -> Result<(), ()> 
     {
         if row.currency.as_deref() != Some(currency.as_str()) {
             return Err(());
+        }
+        if wallet_enabled == 1 {
+            wallet::append(
+                tx,
+                Posting {
+                    caller: &caller,
+                    currency: &currency,
+                    kind: "usage",
+                    reference: &row.request_id,
+                    delta_micros: -amount,
+                    now: unix_now().map_err(|_| ())?,
+                    protect_held: false,
+                },
+            )
+            .map_err(|_| ())?;
         }
         tx.execute("UPDATE budget_reservations SET state='settled',actual_micros=?2 WHERE request_id=?1 AND state='held'", params![row.request_id,amount]).map_err(|_| ())?;
     }
