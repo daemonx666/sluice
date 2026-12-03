@@ -30,6 +30,7 @@ pub struct RevisionStatus {
     pub revision: String,
     pub active_revision: String,
     pub pending: bool,
+    pub file_cluster_revision: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -114,16 +115,26 @@ impl AdminState {
         self.path.with_file_name(name)
     }
 
-    pub fn status(&self) -> Result<RevisionStatus, AdminError> {
+    pub fn status(&self, cluster_enabled: bool) -> Result<RevisionStatus, AdminError> {
         let active_revision = self
             .active_revision
             .lock()
             .map_err(|_| AdminError::Unavailable)?;
-        let desired = revision(&read(&self.path)?);
+        let source = read(&self.path)?;
+        let desired = revision(&source);
+        let file_cluster_revision = if cluster_enabled {
+            std::str::from_utf8(&source).ok().and_then(|source| {
+                crate::parse_config(source).ok()?;
+                crate::cluster::revision(source).ok()
+            })
+        } else {
+            None
+        };
         Ok(RevisionStatus {
             pending: desired != *active_revision,
             revision: desired,
             active_revision: active_revision.clone(),
+            file_cluster_revision,
         })
     }
 

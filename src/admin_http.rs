@@ -300,7 +300,7 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
                 .admin_state
                 .as_ref()
                 .ok_or(AdminError::Unavailable)?
-                .status()
+                .status(worker.cluster.is_some())
         }),
     )
     .await
@@ -326,7 +326,7 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
     )
 }
 

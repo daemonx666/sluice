@@ -394,7 +394,26 @@ streaming = true
         self.assertEqual(json.loads(raw), {"generation": 1, "revision": actual})
         self.wait_cluster(second, lambda value: value["desired"] == {"generation": 1, "revision": actual}
                           and value["nodes_pending_revision"] == 0 and not value["config_drift"])
-        mismatch = "a" * 64 if actual != "a" * 64 else "b" * 64
+        status_path = "/admin/v1/status"
+        status, _, raw = self.request(second, "GET", status_path, key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        stored = json.loads(raw)
+        self.assertEqual(stored["file_cluster_revision"], actual)
+        config_path = Path(self.temp.name) / f"gateway-{second}.toml"
+        candidate = config_path.read_text().replace(
+            'upstream = "normal", model = "real"', 'upstream = "normal", model = "v2"'
+        ).replace("[upstreams.normal.models.real]", "[upstreams.normal.models.v2]")
+        body = {"revision": stored["revision"], "toml": candidate}
+        status, _, raw = self.request(second, "POST", "/admin/v1/config/stage", body, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        status, _, raw = self.request(second, "GET", status_path, key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        staged = json.loads(raw)
+        self.assertTrue(staged["config_pending"])
+        self.assertEqual(staged["active_revision"], stored["active_revision"])
+        mismatch = staged["file_cluster_revision"]
+        self.assertRegex(mismatch, "^[0-9a-f]{64}$")
+        self.assertNotEqual(mismatch, actual)
         status, _, raw = self.request(second, "POST", endpoint, {"expected_generation": 1, "revision": mismatch}, key=OPERATOR)
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw), {"generation": 2, "revision": mismatch})

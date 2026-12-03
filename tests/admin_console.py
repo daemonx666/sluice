@@ -183,6 +183,7 @@ class AdminConsole(unittest.TestCase):
         page.route("**/admin/v1/cluster", cluster_route)
         self.login(page, VIEWER)
         expect(page.locator("#cluster")).to_be_visible()
+        expect(page.locator("#cluster-publish")).not_to_be_visible()
         for value in ("node-a", "node-b", "revision-a", "revision-b"):
             expect(page.locator("#cluster")).to_contain_text(value)
         expect(page.locator("#cluster-result")).to_have_text("各节点已应用的配置版本不一致。")
@@ -190,6 +191,49 @@ class AdminConsole(unittest.TestCase):
         page.get_by_role("button", name="刷新").click()
         expect(page.locator("#cluster-result")).to_have_text("期望版本 revision-b。活跃节点 2 个，待同步 1 个。")
         self.assertEqual(headers, {"status": "Bearer " + VIEWER, "cluster": "Bearer " + VIEWER})
+        self.assertEqual(errors, [])
+
+    def test_operator_publishes_saved_cluster_revision(self):
+        page, errors = self.browser()
+        revision = "a" * 64
+        old = "b" * 64
+        desired = {"generation": 7, "revision": old}
+        requests = []
+
+        def status_route(route):
+            response = route.fetch()
+            data = response.json()
+            data.update(cluster_enabled=True, file_cluster_revision=revision)
+            route.fulfill(response=response, json=data)
+
+        def cluster_route(route):
+            route.fulfill(json={
+                "nodes": [{"node_id": "node-a", "revision": old, "last_seen_unix_ms": 1760000000000}],
+                "config_drift": desired["revision"] != old,
+                "desired": desired,
+                "nodes_pending_revision": int(desired["revision"] != old),
+            })
+
+        def publish_route(route):
+            body = route.request.post_data_json
+            requests.append((route.request.headers["authorization"], body))
+            desired.update(generation=8, revision=body["revision"])
+            route.fulfill(json=desired)
+
+        page.route("**/admin/v1/status", status_route)
+        page.route("**/admin/v1/cluster", cluster_route)
+        page.route("**/admin/v1/cluster/desired-revision", publish_route)
+        self.login(page, OPERATOR)
+        button = page.get_by_role("button", name="发布期望版本")
+        expect(button).to_be_enabled()
+        button.click()
+        dialog = page.locator("#confirm")
+        expect(dialog).to_contain_text(revision)
+        dialog.get_by_role("button", name="确认").click()
+        expect(page.locator("#cluster-publish-result")).to_have_text("期望版本已发布。")
+        expect(page.locator("#cluster-result")).to_contain_text("待同步 1 个")
+        expect(button).to_be_disabled()
+        self.assertEqual(requests, [("Bearer " + OPERATOR, {"revision": revision, "expected_generation": 7})])
         self.assertEqual(errors, [])
 
     def test_mobile_and_xss_in_account_data(self):

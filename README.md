@@ -118,6 +118,9 @@ ttl_secs = 86400
 - SigV4 按配置的区域、服务、HTTP 方法、路径和请求体签名，支持临时 AWS session token。上游仍需提供兼容的 Chat Completions 接口；例如通过启用 IAM 的 API Gateway 暴露该接口。[AWS IAM 调用授权](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-access-control-iam.html)
 - 仅配置了 `probe` 的上游会发出探测。每个启用账号使用自己的凭证 GET 模型列表（默认相对路径 `models`，读取 `data[].id`）。配置 `quota_path` 时再读取同源接口的 `{"remaining": 10}`。嵌套响应可设置 `quota_remaining_pointer = "/account/remaining"` 提取非负数值，单位由供应商定义。余额为零时路由暂停选择该账号，继续探测，恢复正余额后重新可用。供应商无余额接口时可省略 `quota_path`。
 - 运维台比较账号探测到的模型与该上游的能力资料和路由目标，并显示最近余额。模型列表为空代表探测已成功，未采集状态单独显示。失败或过期时，差异标记为上次样本。差异仅供运维查阅。
+
+多个上游可以引用同一个 [探测模板](examples/probe-templates.toml)。每个上游在 `probe` 与 `probe_template` 中选一种，账号仍使用各自的凭证与基础 URL。
+
 - 探测间隔可设 1–86400 秒，单次最多 10 秒，全进程最多 16 个探测并发。429 遵循已有账号级/上游级退避。临时连接错误、服务端错误和探测端点权限不足会标记探测异常，同时保留最后确认的配额状态。模型探测成功但配额接口缺少权限时，记录 `quota_unavailable` 并保留模型发现结果。模型发现记录进日志，发布别名及调用方权限仍由管理员配置。
 - `account_probe` 记录结果和剩余配额，`models_discovered` 记录模型列表变更，`account_alert` 标记异常/恢复转换。可由日志平台订阅这些事件；`/healthz` 用于服务进程探活。
 
@@ -270,7 +273,7 @@ key_env = "SLUICE_OBSERVER_KEY"
 
 ### 配置版本收敛
 
-`GET /admin/v1/cluster` 返回每个活跃节点的实际版本、Redis 中的期望版本及待同步节点数。Operator 可通过 `POST /admin/v1/cluster/desired-revision` 设置期望摘要。提交需携带读取到的 `expected_generation`，并发变更后旧代次返回 409。传入 `revision: null` 可清除期望。Redis 只保存摘要与代次；每个节点仍使用原有配置部署、重载及回滚流程。
+`GET /admin/v1/cluster` 返回每个活跃节点的实际版本、Redis 中的期望版本及待同步节点数。启用集群时，管理状态中的 `file_cluster_revision` 返回有效磁盘配置的集群摘要。Operator 可在运维台发布该版本，节点按已有部署流程应用配置。Operator 可通过 `POST /admin/v1/cluster/desired-revision` 设置期望摘要。提交需携带读取到的 `expected_generation`，并发变更后旧代次返回 409。传入 `revision: null` 可清除期望。Redis 只保存摘要与代次；每个节点仍使用原有配置部署、重载及回滚流程。
 
 下例以首个活跃节点的版本作为目标。先为当前 Shell 注入 `SLUICE_OPERATOR_KEY`，命令依赖 `jq`。
 

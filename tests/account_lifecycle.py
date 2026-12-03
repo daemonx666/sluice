@@ -129,13 +129,17 @@ class AccountLifecycle(unittest.TestCase):
                 self.proc.kill()
                 self.proc.wait(timeout=3)
 
-    def config(self, enabled=True, probe=True, env_account=False, management=False, quota_pointer=False):
+    def config(self, enabled=True, probe=True, env_account=False, management=False, quota_pointer=False, probe_template=False):
         address = self.server.server_address[1]
         account = '"TEST_LIFECYCLE_OLD"' if env_account else (
             '{ enabled = ' + str(enabled).lower() + ', key_file = ' + json.dumps(str(self.key)) + ' }')
         probe_config = '\n[upstreams.primary.probe]\ninterval_secs = 1\nmodels_path = "models"\nquota_path = "quota"\n' if probe else ''
         if quota_pointer:
             probe_config += 'quota_remaining_pointer = "/account/remaining"\n'
+        if probe_template:
+            probe_config = 'probe_template = "account-check"\n' + probe_config.replace(
+                "[upstreams.primary.probe]", "[probe_templates.account-check]"
+            )
         management_config = '''
 [management.admins.viewer]
 role = "viewer"
@@ -225,7 +229,7 @@ models = ["chat", "backup"]
 
     def test_admin_discovery_distinguishes_unobserved_empty_and_stale_samples(self):
         self.state["probe"][OLD] = "temporary"
-        self.start(management=True, quota_pointer=True)
+        self.start(management=True, quota_pointer=True, probe_template=True)
         headers = {"Authorization": "Bearer " + VIEWER}
 
         def snapshot():

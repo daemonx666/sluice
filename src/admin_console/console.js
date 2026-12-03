@@ -11,6 +11,8 @@ let preview = null;
 let running = false;
 let pending = null;
 let clusterSequence = 0;
+let clusterSnapshot = null;
+let publishing = false;
 
 const errors = {
   invalid_admin_key: "管理员 Key 无效。",
@@ -73,12 +75,22 @@ function setPreview(value) {
   text("config-apply", preview?.staging ? "保存待生效配置" : "应用");
 }
 
+function updatePublishButton() {
+  const revision = snapshot?.file_cluster_revision;
+  byId("cluster-publish").disabled = publishing || !clusterSnapshot
+    || !revision || revision === clusterSnapshot.desired.revision;
+}
+
 async function updateCluster(current) {
   const sequence = ++clusterSequence;
+  clusterSnapshot = null;
+  updatePublishButton();
   text("cluster-result", "正在读取节点状态…");
   try {
     const result = await api("cluster", { current });
     if (current !== session || sequence !== clusterSequence) return;
+    clusterSnapshot = result;
+    updatePublishButton();
     const dates = new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: "short", timeStyle: "medium" });
     rows("#cluster", result.nodes, (node) => [
       node.node_id, node.revision, dates.format(node.last_seen_unix_ms),
@@ -121,6 +133,7 @@ function render(data) {
   const operator = data.admin.role === "operator";
   show("cluster", data.cluster_enabled === true);
   show("cluster-link", data.cluster_enabled === true);
+  show("cluster-publish-actions", operator && data.cluster_enabled === true);
   if (data.cluster_enabled === true) void updateCluster(session);
   show("configuration", operator);
   show("config-link", operator);
@@ -159,6 +172,7 @@ byId("signout").addEventListener("click", () => {
   session.controller.abort();
   session = null;
   snapshot = null;
+  clusterSnapshot = null;
   pending = null;
   setPreview(null);
   byId("config-form").reset();
@@ -168,7 +182,7 @@ byId("signout").addEventListener("click", () => {
     document.querySelector(selector).replaceChildren();
   }
   show("config-pending", false);
-  for (const id of ["identity", "revision", "staged-revision", "summary", "config-result", "login-result", "notice", "cluster-result"]) text(id, "");
+  for (const id of ["identity", "revision", "staged-revision", "summary", "config-result", "login-result", "notice", "cluster-result", "cluster-publish-result"]) text(id, "");
   clearUsage();
   show("session", false);
   show("console", false);
@@ -292,8 +306,37 @@ byId("config-apply").addEventListener("click", () => {
 byId("config-rollback").addEventListener("click", () => {
   if (!running) confirm("rollback", { revision: snapshot.revision, allow_stage: true }, "回滚配置？", "上一版将写回配置文件。涉及模型和路由的回滚在重启时生效。");
 });
+async function publishRevision(body) {
+  const current = session;
+  publishing = true;
+  updatePublishButton();
+  text("cluster-publish-result", "正在发布…");
+  try {
+    await api("cluster/desired-revision", { body, current });
+    if (current === session) text("cluster-publish-result", "期望版本已发布。");
+  } catch (error) {
+    if (current === session) text("cluster-publish-result", error.message);
+  } finally {
+    if (current === session) await updateCluster(current);
+    publishing = false;
+    updatePublishButton();
+  }
+}
+
+byId("cluster-publish").addEventListener("click", () => {
+  if (byId("cluster-publish").disabled) return;
+  const revision = snapshot.file_cluster_revision;
+  const body = { revision, expected_generation: clusterSnapshot.desired.generation };
+  confirm("publish", body, "发布期望版本？", `目标为 ${revision}。节点继续运行，应用状态将在节点表更新。`);
+});
+
 dialog.addEventListener("close", () => {
   const candidate = pending;
   pending = null;
-  if (dialog.returnValue === "confirm" && candidate && session) void change(candidate.action, candidate.body);
+  if (dialog.returnValue !== "confirm" || !candidate || !session) return;
+  if (candidate.action === "publish") {
+    void publishRevision(candidate.body);
+  } else {
+    void change(candidate.action, candidate.body);
+  }
 });

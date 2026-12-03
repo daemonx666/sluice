@@ -27,7 +27,7 @@ pub struct Snapshot {
     nodes_pending_revision: usize,
 }
 
-fn revision(source: &str) -> Result<String, String> {
+pub(crate) fn revision(source: &str) -> Result<String, String> {
     let mut config: toml::Value =
         toml::from_str(source).map_err(|_| "invalid node configuration")?;
     let root = config.as_table_mut().ok_or("invalid node configuration")?;

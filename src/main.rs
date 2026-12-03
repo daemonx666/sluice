@@ -332,9 +332,10 @@ fn read_config_source(path: &std::path::Path) -> Result<String, String> {
 }
 
 fn parse_config(input: &str) -> Result<Config, String> {
-    let config: Config = toml::from_str(input).map_err(|err: toml::de::Error| {
+    let mut config: Config = toml::from_str(input).map_err(|err: toml::de::Error| {
         format!("invalid TOML configuration at bytes {:?}", err.span())
     })?;
+    config.resolve_probe_templates()?;
     config.validate(|name| env::var(name).is_ok_and(|value| !value.trim().is_empty()))?;
     Ok(config)
 }

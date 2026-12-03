@@ -1,0 +1,27 @@
+listen = "127.0.0.1:8080"
+
+[probe_templates.provider]
+interval_secs = 60
+models_path = "models"
+quota_path = "billing/quota"
+quota_remaining_pointer = "/account/remaining"
+
+[models]
+chat = [
+  { upstream = "primary", model = "provider-chat" },
+  { upstream = "secondary", model = "provider-chat" },
+]
+
+[upstreams.primary]
+base_url = "https://primary.example.com/v1"
+accounts = { a = "SLUICE_PRIMARY_KEY" }
+probe_template = "provider"
+
+[upstreams.secondary]
+base_url = "https://secondary.example.com/v1"
+accounts = { b = "SLUICE_SECONDARY_KEY" }
+probe_template = "provider"
+
+[callers.team]
+key_env = "SLUICE_CALLER_KEY"
+models = ["chat"]

@@ -31,6 +31,8 @@ pub struct Config {
     pub stripe: Option<crate::stripe::StripeConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
+    #[serde(default)]
+    pub probe_templates: BTreeMap<String, ProbeConfig>,
     pub models: BTreeMap<String, Vec<Target>>,
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default)]
@@ -64,6 +66,7 @@ pub struct Upstream {
     #[serde(default)]
     pub credential_generations: BTreeMap<String, String>,
     pub probe: Option<ProbeConfig>,
+    pub probe_template: Option<String>,
     #[serde(default)]
     pub models: BTreeMap<String, Profile>,
 }
@@ -108,6 +111,7 @@ impl Config {
             && self.deployments == other.deployments
             && self.stripe == other.stripe
             && self.traffic == other.traffic
+            && self.probe_templates == other.probe_templates
             && self.callers == other.callers
             && self.upstreams.len() == other.upstreams.len()
             && self.upstreams.iter().all(|(name, a)| {
@@ -116,6 +120,31 @@ impl Config {
                     .get(name)
                     .is_some_and(|b| a.base_url == b.base_url && a.probe == b.probe)
             })
+    }
+
+    pub fn resolve_probe_templates(&mut self) -> Result<(), String> {
+        for (name, probe) in &self.probe_templates {
+            if !valid_id(name) {
+                return Err("invalid probe template name".into());
+            }
+            probe.validate()?;
+        }
+        for (name, upstream) in &mut self.upstreams {
+            if let Some(template) = upstream.probe_template.take() {
+                if upstream.probe.is_some() {
+                    return Err(format!(
+                        "upstreams.{name} must choose either probe or probe_template"
+                    ));
+                }
+                upstream.probe = Some(
+                    self.probe_templates
+                        .get(&template)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown probe template for upstreams.{name}"))?,
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
@@ -461,6 +490,28 @@ mod tests {
 
     fn sample() -> Config {
         toml::from_str(include_str!("../sluice.example.toml")).unwrap()
+    }
+
+    #[test]
+    fn probe_templates_resolve_shared_settings_and_reject_ambiguous_references() {
+        let mut config: Config =
+            toml::from_str(include_str!("../examples/probe-templates.toml")).unwrap();
+        config.resolve_probe_templates().unwrap();
+        config.validate(|_| true).unwrap();
+        let primary = config.upstreams["primary"].probe.as_ref().unwrap();
+        assert!(config.upstreams["secondary"].probe.as_ref() == Some(primary));
+        assert_eq!(
+            primary.quota_remaining_pointer.as_deref(),
+            Some("/account/remaining")
+        );
+
+        let referenced = config.upstreams.get_mut("primary").unwrap();
+        referenced.probe_template = Some("provider".into());
+        assert!(config.resolve_probe_templates().is_err());
+        let referenced = config.upstreams.get_mut("primary").unwrap();
+        referenced.probe = None;
+        referenced.probe_template = Some("missing".into());
+        assert!(config.resolve_probe_templates().is_err());
     }
 
     #[test]
