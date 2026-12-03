@@ -10,6 +10,7 @@ let snapshot = null;
 let preview = null;
 let running = false;
 let pending = null;
+let clusterSequence = 0;
 
 const errors = {
   invalid_admin_key: "管理员 Key 无效。",
@@ -71,6 +72,23 @@ function setPreview(value) {
   byId("config-apply").disabled = running || !preview;
 }
 
+async function updateCluster(current) {
+  const sequence = ++clusterSequence;
+  text("cluster-result", "正在读取节点状态…");
+  try {
+    const result = await api("cluster", { current });
+    if (current !== session || sequence !== clusterSequence) return;
+    const dates = new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: "short", timeStyle: "medium" });
+    rows("#cluster", result.nodes, (node) => [
+      node.node_id, node.revision, dates.format(node.last_seen_unix_ms),
+    ], 3);
+    text("cluster-result", result.config_drift ? "各节点已应用的配置版本不一致。" : "");
+  } catch (error) {
+    if (current !== session || sequence !== clusterSequence) return;
+    text("cluster-result", error.message);
+  }
+}
+
 function render(data) {
   if (snapshot?.revision !== data.revision) setPreview(null);
   snapshot = data;
@@ -87,6 +105,9 @@ function render(data) {
   if (data.callers.some((caller) => caller.id === selected)) select.value = selected;
   byId("usage-query").disabled = !data.callers.length;
   const operator = data.admin.role === "operator";
+  show("cluster", data.cluster_enabled === true);
+  show("cluster-link", data.cluster_enabled === true);
+  if (data.cluster_enabled === true) void updateCluster(session);
   show("configuration", operator);
   show("config-link", operator);
 }
@@ -129,10 +150,10 @@ byId("signout").addEventListener("click", () => {
   byId("config-form").reset();
   byId("usage-form").reset();
   byId("usage-caller").replaceChildren();
-  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody"]) {
+  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody", "#cluster tbody"]) {
     document.querySelector(selector).replaceChildren();
   }
-  for (const id of ["identity", "revision", "summary", "config-result", "login-result", "notice"]) text(id, "");
+  for (const id of ["identity", "revision", "summary", "config-result", "login-result", "notice", "cluster-result"]) text(id, "");
   clearUsage();
   show("session", false);
   show("console", false);

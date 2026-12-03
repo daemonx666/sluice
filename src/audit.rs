@@ -18,6 +18,7 @@ pub struct Audit {
     pub account: String,
     pub model: String,
     pub attempts: usize,
+    dispatched_count: usize,
     pub admission: Admission,
     pub shared_admission: SharedAdmission,
     pub shared_order: Option<u64>,
@@ -37,6 +38,7 @@ pub struct Audit {
 
 impl Audit {
     pub fn new() -> Self {
+        crate::metrics::start();
         Self {
             id: Uuid::new_v4().to_string(),
             caller: String::new(),
@@ -45,6 +47,7 @@ impl Audit {
             account: String::new(),
             model: String::new(),
             attempts: 0,
+            dispatched_count: 0,
             admission: Admission::default(),
             shared_admission: SharedAdmission::default(),
             shared_order: None,
@@ -119,6 +122,7 @@ impl Audit {
     }
 
     pub fn dispatch_attempt(&mut self) {
+        self.dispatched_count = self.dispatched_count.saturating_add(1);
         if let Some(attempt) = self.attempt_rows.last_mut() {
             attempt.dispatched = true;
         }
@@ -149,6 +153,13 @@ impl Audit {
         self.admission = Admission::default();
         self.shared_admission = SharedAdmission::default();
         let elapsed = self.started.elapsed().as_millis() as u64;
+        crate::metrics::finish(
+            self.protocol,
+            status,
+            elapsed,
+            self.first_ms,
+            self.dispatched_count,
+        );
         let total_tokens = self
             .total
             .or_else(|| self.prompt?.checked_add(self.completion?))

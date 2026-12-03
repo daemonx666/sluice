@@ -40,6 +40,7 @@
       <nav aria-label="运维区域">
         <a href="#upstreams">上游账号</a>
         <a href="#models">模型</a>
+        <a href="#cluster" id="cluster-link" hidden>节点</a>
         <a href="#callers">调用方</a>
         <a href="#usage">用量</a>
         <a href="#configuration" id="config-link" hidden>变更</a>
@@ -58,6 +59,13 @@
         <div class="table-scroll" tabindex="0" role="region" aria-labelledby="models-title">
           <table><thead><tr><th scope="col">模型别名</th><th scope="col">目标</th></tr></thead><tbody></tbody></table>
         </div>
+      </section>
+      <section id="cluster" aria-labelledby="cluster-title" hidden>
+        <h2 id="cluster-title">网关节点</h2>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="cluster-title">
+          <table><thead><tr><th scope="col">节点</th><th scope="col">已应用配置版本</th><th scope="col">最近心跳</th></tr></thead><tbody></tbody></table>
+        </div>
+        <p id="cluster-result" role="status"></p>
       </section>
       <section id="callers" aria-labelledby="callers-title">
         <h2 id="callers-title">调用方</h2>

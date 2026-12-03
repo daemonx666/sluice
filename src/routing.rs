@@ -841,6 +841,7 @@ accounts = { c = "unused" }
         config.distributed_traffic = Some(crate::distributed_traffic::DistributedConfig {
             url_env: "REDIS_URL".into(),
             namespace: "test".into(),
+            node_id: None,
         });
         let key = SessionKey::new("team", "chat", "concurrent");
         let mut route = plain(&config);

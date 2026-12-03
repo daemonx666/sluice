@@ -247,8 +247,52 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revision,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts}),
+        json!({"revision":revision,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"cluster_enabled":g.cluster.is_some()}),
     )
+}
+
+pub async fn cluster(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, &headers, false, &id, "cluster") {
+        Ok(actor) => actor,
+        Err(error) => return error,
+    };
+    match tokio::time::timeout(
+        TIMEOUT,
+        crate::cluster::Cluster::snapshot(g.distributed_traffic.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(snapshot)) => {
+            audit(&actor, "cluster", "success", &id);
+            response(&id, StatusCode::OK, json!(snapshot))
+        }
+        _ => state_error(&id, &actor, "cluster", AdminError::Unavailable),
+    }
+}
+
+pub async fn metrics(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, &headers, false, &id, "metrics") {
+        Ok(actor) => actor,
+        Err(error) => return error,
+    };
+    audit(&actor, "metrics", "success", &id);
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::HeaderName::from_static("x-request-id"),
+                id.parse().expect("generated UUID"),
+            ),
+        ],
+        crate::metrics::render(),
+    )
+        .into_response()
 }
 
 struct UsageFilter {

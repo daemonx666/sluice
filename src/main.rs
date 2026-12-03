@@ -5,6 +5,7 @@ mod auth;
 mod bridge;
 mod budget_http;
 mod capabilities;
+mod cluster;
 mod config;
 mod credential;
 mod distributed_traffic;
@@ -13,6 +14,7 @@ mod gemini_cache;
 mod media_jobs;
 mod media_jobs_store;
 mod media_upload;
+mod metrics;
 mod pricing;
 mod probe;
 mod prompt_cache;
@@ -47,9 +49,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
     let path = env::var_os("SLUICE_CONFIG").unwrap_or_else(|| "sluice.toml".into());
     let path = std::path::PathBuf::from(path);
-    let config = read_config(&path)?;
+    let source = read_config_source(&path)?;
+    let config = parse_config(&source)?;
     let addr = config.listen;
+    let node = config
+        .distributed_traffic
+        .as_ref()
+        .map(|settings| cluster::Cluster::new(settings.node_id.clone(), &source).map(Arc::new))
+        .transpose()?;
     let mut gateway = gateway::Gateway::new(config)?;
+    gateway.cluster = node;
     if gateway.management.is_some() {
         gateway.admin_state = Some(admin_state::AdminState::new(path.clone()));
     }
@@ -63,6 +72,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let distributed = state.distributed_traffic.clone();
     let realtime_tasks = state.realtime_tasks.clone();
     let realtime_shutdown = state.realtime_cancel.clone();
+    let heartbeat = state
+        .cluster
+        .as_ref()
+        .zip(distributed.as_ref())
+        .map(|(node, shared)| {
+            tokio::spawn(Arc::clone(node).run(Arc::clone(shared), realtime_shutdown.clone()))
+        });
     let shutdown_tasks = realtime_tasks.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
@@ -72,6 +88,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/admin/console.css", get(admin_http::console))
         .route("/admin/console.js", get(admin_http::console))
         .route("/admin/v1/status", get(admin_http::status))
+        .route("/admin/v1/cluster", get(admin_http::cluster))
+        .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
         .route("/admin/v1/config/preview", post(admin_http::preview))
         .route("/admin/v1/config/apply", post(admin_http::apply))
@@ -134,6 +152,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .await?;
     realtime_tasks.wait().await;
+    if let Some(heartbeat) = heartbeat {
+        let _ = heartbeat.await;
+    }
     if let Some(shared) = distributed {
         shared.flush().await;
     }
@@ -146,9 +167,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn read_config(path: &std::path::Path) -> Result<Config, String> {
-    let input = fs::read_to_string(path).map_err(|_| "could not read SLUICE_CONFIG".to_owned())?;
-    parse_config(&input)
+fn read_config_source(path: &std::path::Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|_| "could not read SLUICE_CONFIG".to_owned())
 }
 
 fn parse_config(input: &str) -> Result<Config, String> {
@@ -173,11 +193,16 @@ fn start_reload(
                 if let Some(state) = &g.admin_state {
                     return state.reload(&g);
                 }
-                let config = read_config(&path)?;
+                let source = read_config_source(&path)?;
+                let config = parse_config(&source)?;
                 if !g.config.same_non_account_config(&config) {
                     return Err("non-account configuration changed; restart required".to_string());
                 }
-                g.routing.reload_accounts(&config)
+                g.routing.reload_accounts(&config)?;
+                if let Some(cluster) = &g.cluster {
+                    cluster.applied(&source);
+                }
+                Ok(())
             })
             .await;
             match result {

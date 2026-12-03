@@ -162,6 +162,9 @@ impl AdminState {
         self.checked(expected)?;
         if previous == source.as_bytes() {
             g.routing.apply_accounts(prepared);
+            if let Some(cluster) = &g.cluster {
+                cluster.applied(source);
+            }
             return Ok(preview);
         }
         atomic_write(&self.backup_path(), &previous, &mut false)?;
@@ -170,6 +173,9 @@ impl AdminState {
         let result = atomic_write(&self.path, source.as_bytes(), &mut renamed);
         if renamed {
             g.routing.apply_accounts(prepared);
+            if let Some(cluster) = &g.cluster {
+                cluster.applied(source);
+            }
         }
         result?;
         Ok(preview)
@@ -199,6 +205,10 @@ impl AdminState {
         if !g.config.same_non_account_config(&config) {
             return Err("non-account configuration changed; restart required".into());
         }
-        g.routing.reload_accounts(&config)
+        g.routing.reload_accounts(&config)?;
+        if let Some(cluster) = &g.cluster {
+            cluster.applied(source);
+        }
+        Ok(())
     }
 }

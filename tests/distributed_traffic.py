@@ -21,6 +21,7 @@ CALLER = "distributed-private-caller"
 LIMITED = "distributed-private-limited"
 ACCOUNT = "distributed-private-account"
 ACCOUNT_B = "distributed-private-account-b"
+VIEWER = "distributed-private-viewer"
 
 
 class MockUpstream(BaseHTTPRequestHandler):
@@ -144,13 +145,19 @@ class DistributedTraffic(unittest.TestCase):
         for log in self.logs:
             log.close()
 
-    def start_gateway(self, namespace):
+    def start_gateway(self, namespace, drift=False):
         port = free_port()
         upstream = self.server.server_address[1]
         config = f'''listen = "127.0.0.1:{port}"
 [distributed_traffic]
 url_env = "TEST_REDIS_URL"
 namespace = "{namespace}"
+node_id = "node-{port}"
+[usage]
+path = {json.dumps(str(Path(self.temp.name) / ("usage-" + str(port) + ".sqlite")))}
+[management.admins.viewer]
+role = "viewer"
+key_env = "DIST_VIEWER"
 [models]
 caller-model = [{{ upstream = "normal", model = "real" }}]
 model-limit = [{{ upstream = "normal", model = "real" }}]
@@ -190,11 +197,13 @@ max_concurrent = 1
 [traffic.accounts.account.a]
 requests_per_minute = 1
 '''
+        if drift:
+            config = config.replace("[traffic.models.model-limit]\nrequests_per_minute = 1", "[traffic.models.model-limit]\nrequests_per_minute = 2")
         path = Path(self.temp.name) / ("gateway-" + str(port) + ".toml")
         path.write_text(config)
         log = open(Path(self.temp.name) / ("gateway-" + str(port) + ".log"), "w+")
         self.logs.append(log)
-        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_ACCOUNT_B=ACCOUNT_B, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED,
+        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_ACCOUNT_B=ACCOUNT_B, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED, DIST_VIEWER=VIEWER,
                    TEST_REDIS_URL=f"redis://127.0.0.1:{self.redis_port}/0")
         proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
         self.procs.append(proc)
@@ -233,6 +242,77 @@ requests_per_minute = 1
     def calls(self):
         with self.server.lock:
             return list(self.server.calls)
+
+    def cluster(self, port):
+        status, _, raw = self.request(port, "GET", "/admin/v1/cluster", key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        return json.loads(raw)
+
+    def wait_cluster(self, port, predicate):
+        deadline = time.monotonic() + 15
+        while True:
+            snapshot = self.cluster(port)
+            if predicate(snapshot):
+                return snapshot
+            if time.monotonic() >= deadline:
+                self.fail("cluster did not reach expected state: " + json.dumps(snapshot))
+            time.sleep(0.05)
+
+    def test_cluster_node_heartbeat_drift_and_namespace_isolation(self):
+        for port in self.ports:
+            self.assertEqual(self.request(port, "GET", "/admin/v1/cluster", key=None)[0], 401)
+            snapshot = self.wait_cluster(port, lambda value: len(value["nodes"]) == 2)
+            self.assertFalse(snapshot["config_drift"])
+            self.assertEqual({node["node_id"] for node in snapshot["nodes"]}, {f"node-{p}" for p in self.ports})
+            self.assertEqual(len({node["revision"] for node in snapshot["nodes"]}), 1)
+            for node in snapshot["nodes"]:
+                self.assertTrue(node["instance"])
+                self.assertTrue(node["revision"])
+                self.assertGreater(node["last_seen_unix_ms"], 0)
+        changed = self.start_gateway("cluster-one", drift=True)
+        snapshot = self.wait_cluster(self.ports[0], lambda value: len(value["nodes"]) == 3 and value["config_drift"])
+        self.assertEqual(len({node["revision"] for node in snapshot["nodes"]}), 2)
+        isolated = self.start_gateway("cluster-two")
+        snapshot = self.wait_cluster(isolated, lambda value: len(value["nodes"]) == 1)
+        self.assertFalse(snapshot["config_drift"])
+        self.assertEqual(snapshot["nodes"][0]["node_id"], f"node-{isolated}")
+        self.assertEqual(len(self.cluster(self.ports[0])["nodes"]), 3)
+        changed_index = next(index for index, proc in enumerate(self.procs) if proc.args and str(changed) in str(self.logs[index].name))
+        self.procs[changed_index].terminate()
+        self.procs[changed_index].wait(timeout=5)
+        snapshot = self.wait_cluster(self.ports[0], lambda value: len(value["nodes"]) == 2 and not value["config_drift"])
+        self.assertNotIn(f"node-{changed}", [node["node_id"] for node in snapshot["nodes"]])
+
+    def test_viewer_metrics_show_aggregates_without_caller_secrets_or_request_id(self):
+        port = self.ports[0]
+        self.assertEqual(self.request(port, "GET", "/admin/v1/metrics", key=None)[0], 401)
+        self.assertEqual(self.request(port, "GET", "/admin/v1/metrics", key=CALLER)[0], 401)
+        status, headers, raw = self.chat(port, "caller-model")
+        self.assertEqual(status, 200, raw)
+        request_id = headers["x-request-id"]
+        self.assertEqual(self.request(port, "POST", "/v1/chat/completions",
+                                      {"model": "caller-model", "messages": []}, key="bad-client-key")[0], 401)
+        status, headers, raw = self.request(port, "GET", "/admin/v1/metrics", key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        self.assertIn("text/plain", headers.get("content-type", ""))
+        metrics = raw.decode()
+        for name in ("sluice_requests_total", "sluice_requests_in_flight", "sluice_upstream_dispatches_total"):
+            self.assertIn(name, metrics)
+        samples = [line for line in metrics.splitlines() if line and not line.startswith("#")]
+        for code in ("200", "401"):
+            matches = [line for line in samples if line.startswith("sluice_requests_total{") and
+                       'protocol="chat_completions"' in line and f'status="{code}"' in line]
+            self.assertTrue(matches, metrics)
+            self.assertGreater(float(matches[0].rsplit(None, 1)[1]), 0)
+        dispatches = [line for line in samples if line.startswith("sluice_upstream_dispatches_total{") and
+                      'protocol="chat_completions"' in line]
+        self.assertTrue(dispatches, metrics)
+        self.assertGreater(float(dispatches[0].rsplit(None, 1)[1]), 0)
+        for secret in (CALLER, LIMITED, ACCOUNT, ACCOUNT_B, VIEWER, request_id, "bad-client-key"):
+            self.assertNotIn(secret, metrics)
+        self.assertNotIn('caller="normal"', metrics)
+        self.assertNotIn('caller="limited"', metrics)
+        self.assertNotIn("request_id=", metrics)
 
     def test_cross_instance_rate_limits_for_caller_model_and_account(self):
         for alias, key, scope in (("caller-model", LIMITED, "caller"), ("model-limit", CALLER, "model"),

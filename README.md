@@ -216,9 +216,13 @@ key_env = "SLUICE_OBSERVER_KEY"
 | --- | --- |
 | `GET /admin/v1/status` | 读取配置 revision、模型、上游账号健康、权限和调用方 ID |
 | `GET /admin/v1/usage?caller=<调用方>` | 读取指定调用方用量，可按请求 ID 筛选 |
+| `GET /admin/v1/cluster` | 查看活跃节点、最后心跳和已应用配置版本差异 |
+| `GET /admin/v1/metrics` | 读取 Prometheus 请求、在途、上游出站与延迟指标 |
 | `POST /admin/v1/config/preview` | 将当前 revision 和完整配置作为 `{"revision":"…","toml":"…" }` 提交验证 |
 | `POST /admin/v1/config/apply` | 使用同样的请求体应用上游账号变更 |
 | `POST /admin/v1/config/rollback` | 将当前 revision 作为 `{"revision":"…"}` 提交，恢复上次保存的配置 |
+
+启用跨实例流控后，各节点每 5 秒向同命名空间报送心跳和已应用配置指纹，30 秒无心跳的实例从活跃列表中失效。运维台会显示版本差异。指纹计算忽略本地监听地址、SQLite 路径和节点标识。Prometheus 可用 Viewer Key 抓取指标，标签只含协议和状态。[Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
 
 管理 API 在线修改上游账号配置。模型、调用方和监听地址等改动在预览中报告 `restart_required`。应用和回滚拒绝过时的 revision，成功后同时更新运行中账号池和磁盘，旧版配置写入同目录的 `.sluice-admin-rollback` 后缀文件。部署时应协调外部文件编辑与管理写入。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 不返回配置正文或秘密。
 

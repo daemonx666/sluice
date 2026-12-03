@@ -3,6 +3,7 @@ listen = "127.0.0.1:8787"
 [distributed_traffic]
 url_env = "SLUICE_REDIS_URL"
 namespace = "team-gateway"
+node_id = "gateway-a"
 
 [upstreams.provider]
 base_url = "https://api.openai.com/v1"

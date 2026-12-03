@@ -112,6 +112,31 @@ class AdminConsole(unittest.TestCase):
         self.assert_no_saved_secret(page, OPERATOR)
         self.assertEqual(errors, [])
 
+    def test_cluster_nodes_and_config_drift_with_viewer_credentials(self):
+        page, errors = self.browser()
+        headers = {}
+        def status_route(route):
+            headers["status"] = route.request.headers.get("authorization")
+            response = route.fetch()
+            data = response.json()
+            data["cluster_enabled"] = True
+            route.fulfill(response=response, json=data)
+        def cluster_route(route):
+            headers["cluster"] = route.request.headers.get("authorization")
+            route.fulfill(status=200, json={"nodes": [
+                {"node_id": "node-a", "instance": "instance-a", "revision": "revision-a", "last_seen_unix_ms": 1760000000000},
+                {"node_id": "node-b", "instance": "instance-b", "revision": "revision-b", "last_seen_unix_ms": 1760000001000},
+            ], "config_drift": True})
+        page.route("**/admin/v1/status", status_route)
+        page.route("**/admin/v1/cluster", cluster_route)
+        self.login(page, VIEWER)
+        expect(page.locator("#cluster")).to_be_visible()
+        for value in ("node-a", "node-b", "revision-a", "revision-b"):
+            expect(page.locator("#cluster")).to_contain_text(value)
+        expect(page.locator("#cluster-result")).to_have_text("各节点已应用的配置版本不一致。")
+        self.assertEqual(headers, {"status": "Bearer " + VIEWER, "cluster": "Bearer " + VIEWER})
+        self.assertEqual(errors, [])
+
     def test_mobile_and_xss_in_account_data(self):
         page, errors = self.browser({"width": 375, "height": 812})
         payload = '<img src=x onerror="window.__sluice_xss=1">'

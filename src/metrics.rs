@@ -1,0 +1,189 @@
+use crate::capabilities::Protocol;
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    sync::{Mutex, OnceLock},
+};
+
+const BOUNDS_MS: [u64; 13] = [
+    10, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 90_000, 180_000, 600_000,
+];
+const BOUND_LABELS: [&str; 13] = [
+    "0.01", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "90", "180", "600",
+];
+
+#[derive(Clone, Default)]
+struct Histogram {
+    buckets: [u64; BOUNDS_MS.len()],
+    count: u64,
+    sum_ms: u128,
+}
+
+impl Histogram {
+    fn observe(&mut self, millis: u64) {
+        self.count = self.count.saturating_add(1);
+        self.sum_ms = self.sum_ms.saturating_add(u128::from(millis));
+        for (count, bound) in self.buckets.iter_mut().zip(BOUNDS_MS) {
+            if millis <= bound {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    fn render(&self, out: &mut String, name: &str, protocol: &str) {
+        for (bound, count) in BOUND_LABELS.iter().zip(self.buckets) {
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{protocol=\"{protocol}\",le=\"{bound}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{protocol=\"{protocol}\",le=\"+Inf\"}} {}",
+            self.count
+        );
+        let _ = writeln!(
+            out,
+            "{name}_sum{{protocol=\"{protocol}\"}} {}.{:03}",
+            self.sum_ms / 1000,
+            self.sum_ms % 1000
+        );
+        let _ = writeln!(
+            out,
+            "{name}_count{{protocol=\"{protocol}\"}} {}",
+            self.count
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProtocolMetrics {
+    requests: BTreeMap<u16, u64>,
+    dispatches: u64,
+    duration: Histogram,
+    first_byte: Histogram,
+}
+
+#[derive(Clone, Default)]
+struct Metrics {
+    inflight: u64,
+    protocols: BTreeMap<&'static str, ProtocolMetrics>,
+}
+
+impl Metrics {
+    fn start(&mut self) {
+        self.inflight = self.inflight.saturating_add(1);
+    }
+
+    fn finish(
+        &mut self,
+        protocol: Protocol,
+        status: u16,
+        elapsed_ms: u64,
+        first_ms: Option<u64>,
+        dispatched: usize,
+    ) {
+        self.inflight = self.inflight.saturating_sub(1);
+        let data = self.protocols.entry(protocol.name()).or_default();
+        let status = if (100..=599).contains(&status) {
+            status
+        } else {
+            0
+        };
+        let count = data.requests.entry(status).or_default();
+        *count = count.saturating_add(1);
+        data.dispatches = data
+            .dispatches
+            .saturating_add(u64::try_from(dispatched).unwrap_or(u64::MAX));
+        data.duration.observe(elapsed_ms);
+        if let Some(first) = first_ms {
+            data.first_byte.observe(first);
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# HELP sluice_requests_in_flight Requests currently being handled.\n# TYPE sluice_requests_in_flight gauge\n");
+        let _ = writeln!(out, "sluice_requests_in_flight {}", self.inflight);
+        out.push_str("# HELP sluice_requests_total Completed requests by protocol and HTTP status.\n# TYPE sluice_requests_total counter\n");
+        for (protocol, data) in &self.protocols {
+            for (status, count) in &data.requests {
+                let _ = writeln!(
+                    out,
+                    "sluice_requests_total{{protocol=\"{protocol}\",status=\"{status}\"}} {count}"
+                );
+            }
+        }
+        out.push_str("# HELP sluice_upstream_dispatches_total Requests actually dispatched upstream.\n# TYPE sluice_upstream_dispatches_total counter\n");
+        for (protocol, data) in &self.protocols {
+            let _ = writeln!(
+                out,
+                "sluice_upstream_dispatches_total{{protocol=\"{protocol}\"}} {}",
+                data.dispatches
+            );
+        }
+        out.push_str("# HELP sluice_request_duration_seconds Request duration in seconds.\n# TYPE sluice_request_duration_seconds histogram\n");
+        for (protocol, data) in &self.protocols {
+            data.duration
+                .render(&mut out, "sluice_request_duration_seconds", protocol);
+        }
+        out.push_str("# HELP sluice_first_byte_seconds Time to first upstream response byte in seconds.\n# TYPE sluice_first_byte_seconds histogram\n");
+        for (protocol, data) in &self.protocols {
+            data.first_byte
+                .render(&mut out, "sluice_first_byte_seconds", protocol);
+        }
+        out
+    }
+}
+
+fn metrics() -> &'static Mutex<Metrics> {
+    static METRICS: OnceLock<Mutex<Metrics>> = OnceLock::new();
+    METRICS.get_or_init(|| Mutex::new(Metrics::default()))
+}
+
+pub fn start() {
+    metrics().lock().unwrap_or_else(|e| e.into_inner()).start();
+}
+
+pub fn finish(
+    protocol: Protocol,
+    status: u16,
+    elapsed_ms: u64,
+    first_ms: Option<u64>,
+    dispatched: usize,
+) {
+    metrics()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(protocol, status, elapsed_ms, first_ms, dispatched);
+}
+
+pub fn render() -> String {
+    let snapshot = metrics().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    snapshot.render()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_fixed_buckets_and_missing_first_byte() {
+        let mut data = Metrics::default();
+        data.start();
+        data.start();
+        data.finish(Protocol::Responses, 200, 51, Some(10), 2);
+        data.finish(Protocol::Responses, 499, 3, None, 0);
+        let text = data.render();
+        assert!(text.contains("sluice_requests_in_flight 0\n"));
+        assert!(text.contains("sluice_requests_total{protocol=\"responses\",status=\"200\"} 1\n"));
+        assert!(text.contains("sluice_upstream_dispatches_total{protocol=\"responses\"} 2\n"));
+        assert!(text.contains(
+            "sluice_request_duration_seconds_bucket{protocol=\"responses\",le=\"0.05\"} 1\n"
+        ));
+        assert!(
+            text.contains("sluice_request_duration_seconds_sum{protocol=\"responses\"} 0.054\n")
+        );
+        assert!(text.contains("sluice_first_byte_seconds_count{protocol=\"responses\"} 1\n"));
+    }
+}

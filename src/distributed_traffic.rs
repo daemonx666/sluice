@@ -1,6 +1,6 @@
 use crate::traffic::{Limited, Limits, TrafficConfig};
 use redis::{Client, Script, aio::ConnectionManager};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 use tokio::{sync::OnceCell, time::timeout};
@@ -53,12 +53,39 @@ local requested=tonumber(ARGV[1])
 if old < requested then redis.call('PSETEX',KEYS[1],requested,'1') end
 return 1
 "#;
+const HEARTBEAT: &str = r#"
+local t=redis.call('TIME')
+local now=t[1]*1000+math.floor(t[2]/1000)
+local stale=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',now-30000,'LIMIT',0,256)
+for _,id in ipairs(stale) do redis.call('ZREM',KEYS[1],id); redis.call('HDEL',KEYS[2],id) end
+redis.call('ZADD',KEYS[1],now,ARGV[1]); redis.call('HSET',KEYS[2],ARGV[1],ARGV[2])
+redis.call('PEXPIRE',KEYS[1],60000); redis.call('PEXPIRE',KEYS[2],60000)
+return 1
+"#;
+const NODES: &str = r#"
+local t=redis.call('TIME')
+local now=t[1]*1000+math.floor(t[2]/1000)
+local stale=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',now-30000,'LIMIT',0,256)
+for _,id in ipairs(stale) do redis.call('ZREM',KEYS[1],id); redis.call('HDEL',KEYS[2],id) end
+local entries=redis.call('ZRANGEBYSCORE',KEYS[1],'(' .. string.format('%.0f',now-30000),'+inf','WITHSCORES','LIMIT',0,256)
+local result={}
+for i=1,#entries,2 do
+  local metadata=redis.call('HGET',KEYS[2],entries[i])
+  if not metadata then return redis.error_reply('missing node metadata') end
+  table.insert(result,metadata); table.insert(result,entries[i+1])
+end
+return result
+"#;
+const REMOVE_NODE: &str =
+    r#"redis.call('ZREM',KEYS[1],ARGV[1]); redis.call('HDEL',KEYS[2],ARGV[1]); return 1"#;
 
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DistributedConfig {
     pub url_env: String,
     pub namespace: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
 }
 
 impl DistributedConfig {
@@ -72,11 +99,44 @@ impl DistributedConfig {
                 .namespace
                 .bytes()
                 .all(|v| v.is_ascii_alphanumeric() || v == b'_' || v == b'-')
+            || self.node_id.as_ref().is_some_and(|s| !valid_node_id(s))
         {
             return Err("invalid distributed traffic configuration".into());
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClusterNode {
+    pub node_id: String,
+    pub instance: String,
+    pub revision: String,
+    pub last_seen_unix_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NodeMetadata {
+    node_id: String,
+    instance: String,
+    revision: String,
+}
+
+fn valid_node_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+fn valid_instance(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|uuid| uuid.to_string() == value)
+}
+fn valid_revision(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub struct Ticket<'a> {
@@ -181,6 +241,102 @@ impl DistributedTraffic {
             hashed(parts),
             kind
         )
+    }
+    fn node_keys(&self) -> (String, String) {
+        (
+            self.key("cluster", &["nodes"], "heartbeat"),
+            self.key("cluster", &["nodes"], "metadata"),
+        )
+    }
+    pub async fn heartbeat(
+        &self,
+        instance: &str,
+        node_id: &str,
+        revision: &str,
+    ) -> Result<(), SharedError> {
+        if !valid_instance(instance) || !valid_node_id(node_id) || !valid_revision(revision) {
+            return Err(SharedError::Unavailable);
+        }
+        let metadata = serde_json::to_string(&NodeMetadata {
+            node_id: node_id.into(),
+            instance: instance.into(),
+            revision: revision.into(),
+        })
+        .map_err(|_| SharedError::Unavailable)?;
+        let (index, data) = self.node_keys();
+        let mut manager = self.manager().await?;
+        let result = timeout(
+            OP_TIMEOUT,
+            Script::new(HEARTBEAT)
+                .key(index)
+                .key(data)
+                .arg(instance)
+                .arg(metadata)
+                .invoke_async::<i64>(&mut manager),
+        )
+        .await;
+        if matches!(result, Ok(Ok(1))) {
+            Ok(())
+        } else {
+            Err(SharedError::Unavailable)
+        }
+    }
+    pub async fn nodes(&self) -> Result<Vec<ClusterNode>, SharedError> {
+        let (index, data) = self.node_keys();
+        let mut manager = self.manager().await?;
+        let values = timeout(
+            OP_TIMEOUT,
+            Script::new(NODES)
+                .key(index)
+                .key(data)
+                .invoke_async::<Vec<String>>(&mut manager),
+        )
+        .await
+        .map_err(|_| SharedError::Unavailable)?
+        .map_err(|_| SharedError::Unavailable)?;
+        if values.len() % 2 != 0 || values.len() > 512 {
+            return Err(SharedError::Unavailable);
+        }
+        let mut nodes = Vec::with_capacity(values.len() / 2);
+        for row in values.as_chunks::<2>().0 {
+            let metadata: NodeMetadata =
+                serde_json::from_str(&row[0]).map_err(|_| SharedError::Unavailable)?;
+            let last_seen_unix_ms = row[1].parse().map_err(|_| SharedError::Unavailable)?;
+            if !valid_node_id(&metadata.node_id)
+                || !valid_instance(&metadata.instance)
+                || !valid_revision(&metadata.revision)
+            {
+                return Err(SharedError::Unavailable);
+            }
+            nodes.push(ClusterNode {
+                node_id: metadata.node_id,
+                instance: metadata.instance,
+                revision: metadata.revision,
+                last_seen_unix_ms,
+            });
+        }
+        Ok(nodes)
+    }
+    pub async fn remove_node(&self, instance: &str) -> Result<(), SharedError> {
+        if !valid_instance(instance) {
+            return Err(SharedError::Unavailable);
+        }
+        let (index, data) = self.node_keys();
+        let mut manager = self.manager().await?;
+        let result = timeout(
+            OP_TIMEOUT,
+            Script::new(REMOVE_NODE)
+                .key(index)
+                .key(data)
+                .arg(instance)
+                .invoke_async::<i64>(&mut manager),
+        )
+        .await;
+        if matches!(result, Ok(Ok(1))) {
+            Ok(())
+        } else {
+            Err(SharedError::Unavailable)
+        }
     }
     pub async fn rotation_ticket(&self, alias: &str) -> Result<u64, SharedError> {
         if alias.is_empty() || alias.len() > 512 || alias.chars().any(char::is_control) {
