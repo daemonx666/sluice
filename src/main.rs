@@ -239,6 +239,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/messages/count_tokens", post(gateway::messages_count))
         .route("/v1/bedrock/converse", post(gateway::bedrock_converse))
         .route(
+            "/v1/bedrock/model/{model}/invoke",
+            post(gateway::bedrock_invoke),
+        )
+        .route(
             "/v1/bedrock/converse-stream",
             post(gateway::bedrock_converse_stream),
         )

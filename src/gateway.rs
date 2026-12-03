@@ -531,6 +531,14 @@ pub async fn bedrock_converse_stream(State(g): State<Arc<Gateway>>, req: Request
     forward(&g, req, Operation::BedrockConverseStream, None).await
 }
 
+pub async fn bedrock_invoke(
+    State(g): State<Arc<Gateway>>,
+    Path(model): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::BedrockInvoke, Some(&model)).await
+}
+
 pub async fn bedrock_count_tokens(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::BedrockCountTokens, None).await
 }

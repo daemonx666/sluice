@@ -2,10 +2,11 @@ listen = "127.0.0.1:8080"
 
 [callers.app]
 key_env = "SLUICE_CALLER_KEY"
-models = ["bedrock-chat"]
+models = ["bedrock-chat", "titan-invoke"]
 
 [models]
 bedrock-chat = [{ upstream = "bedrock", model = "amazon.nova-lite-v1:0" }]
+titan-invoke = [{ upstream = "bedrock", model = "amazon.titan-text-express-v1" }]
 
 [upstreams.bedrock]
 base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
@@ -16,3 +17,7 @@ protocols = ["bedrock_converse"]
 tools = true
 streaming = true
 inputs = ["text", "image", "file"]
+
+[upstreams.bedrock.models."amazon.titan-text-express-v1"]
+protocols = ["bedrock_invoke"]
+inputs = ["text"]

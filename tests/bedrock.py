@@ -86,6 +86,14 @@ class BedrockMock(BaseHTTPRequestHandler):
             return
         if self.path.endswith("/count-tokens"):
             response = {"inputTokens": 3}
+        elif self.path.endswith("/invoke"):
+            if "anthropic_version" in body:
+                response = {"type": "message", "content": [{"type": "text", "text": "claude reply"}],
+                            "usage": {"input_tokens": 2, "output_tokens": 1}}
+            elif "prompt" in body:
+                response = {"generation": "llama reply", "prompt_token_count": 4, "generation_token_count": 1}
+            else:
+                response = {"inputTextTokenCount": 3, "results": [{"outputText": "titan reply", "tokenCount": 2}]}
         else:
             response = {"output": {"message": {"role": "assistant", "content": [{"text": "hello"}]}},
                         "stopReason": "end_turn", "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
@@ -124,7 +132,7 @@ base_url = "http://127.0.0.1:{upstream}"
 [upstreams.provider.accounts]
 a = {{ type = "aws_sigv4", region = "us-east-1", service = "bedrock", access_key_env = "BEDROCK_ACCESS", secret_key_env = "BEDROCK_SECRET", session_token_env = "BEDROCK_SESSION" }}
 [upstreams.provider.models.{json.dumps(ARN)}]
-protocols = ["bedrock_converse"]
+protocols = ["bedrock_converse", "bedrock_invoke"]
 inputs = ["text", "image"]
 tools = true
 streaming = true
@@ -269,6 +277,45 @@ tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, cached_inp
                 self.assertEqual(json.loads(raw), expected)
                 self.verify_signature(self.calls()[-1], ARN, operation, "application/json")
                 self.assertEqual(self.calls()[-1][2], {key: value for key, value in body.items() if key != "model"})
+
+    def test_native_invoke_selects_aws_model_and_preserves_payload_and_usage(self):
+        endpoint = "/v1/bedrock/model/main/invoke"
+        cases = [
+            ({"inputText": "native titan", "textGenerationConfig": {"maxTokenCount": 12}},
+             {"inputTextTokenCount": 3, "results": [{"outputText": "titan reply", "tokenCount": 2}]},
+             (3, 2, 5)),
+            ({"prompt": "native llama"},
+             {"generation": "llama reply", "prompt_token_count": 4, "generation_token_count": 1},
+             (4, 1, 5)),
+            ({"anthropic_version": "bedrock-2023-05-31",
+              "messages": [{"role": "user", "content": "native claude"}], "max_tokens": 12},
+             {"type": "message", "content": [{"type": "text", "text": "claude reply"}],
+              "usage": {"input_tokens": 2, "output_tokens": 1}}, (2, 1, 3)),
+        ]
+        for body, expected, tokens in cases:
+            with self.subTest(body=body):
+                status, headers, raw = self.request("POST", endpoint, body)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(json.loads(raw), expected)
+                call = self.calls()[-1]
+                self.verify_signature(call, ARN, "invoke", "application/json")
+                self.assertEqual(call[2], body)
+                row = self.row(headers["x-request-id"])
+                self.assertEqual((row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]), tokens)
+                self.assertEqual(row["charge"]["amount_micros"], tokens[2])
+
+    def test_native_invoke_rejects_ungranted_aliases_and_remote_media_before_dispatch(self):
+        for endpoint, body, key, expected in [
+            ("/v1/bedrock/model/main/invoke", {"inputText": "a"}, None, 401),
+            ("/v1/bedrock/model/unknown/invoke", {"inputText": "a"}, CALLER, 404),
+            ("/v1/bedrock/model/text-only/invoke", {"inputText": "a"}, CALLER, 400),
+            ("/v1/bedrock/model/main/invoke", {"inputImage": {"s3Location": {"uri": "s3://private/image"}}}, CALLER, 400),
+        ]:
+            with self.subTest(endpoint=endpoint, body=body):
+                before = len(self.calls())
+                status, _, raw = self.request("POST", endpoint, body, key=key)
+                self.assertEqual(status, expected, raw)
+                self.assertEqual(len(self.calls()), before)
 
     def test_image_and_tools_select_capable_profile(self):
         body = {"model": "choice", "messages": [{"role": "user", "content": [

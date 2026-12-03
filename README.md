@@ -38,6 +38,18 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 流式端点返回原生 `application/vnd.amazon.eventstream` 二进制帧。并发名额在流结束、失败或取消时释放。JSON 用量和流式 metadata 进入用量账本，常规输入及缓存读写计入总输入。缓存读写分别按配置费率计量，缺失写入费率时保留待对账用量。调用方媒体使用内联内容。[AWS ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html) · [AWS 提示词缓存](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
 
+### Amazon Bedrock InvokeModel
+
+`POST /v1/bedrock/model/{别名}/invoke` 接受模型原生 JSON。别名使用 `bedrock_invoke` 能力，网关沿用调用方权限、账号池、SigV4、用量与流控。启用图片输入时使用内联内容。Titan Text、Titan Embeddings、Meta Llama 与 Claude Messages 的已知用量字段进入账本，缺少可识别用量时保留待对账状态。[InvokeModel 接口](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html)
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_CALLER_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data '{"inputText":"Summarize the note.","textGenerationConfig":{"maxTokenCount":32}}' \
+  http://127.0.0.1:8080/v1/bedrock/model/titan-invoke/invoke
+```
+
 ### OpenAI 协议转换
 
 为候选目标配置 `convert_from = "chat_completions"`，可用声明了 `responses` 的上游响应 Chat Completions 请求。配置 `convert_from = "responses"`，可用声明了 `chat_completions` 的上游响应 Responses 请求，客户端需显式传 `store: false`。有可用原生候选时优先使用原生转发。

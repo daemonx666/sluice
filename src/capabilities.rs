@@ -22,6 +22,7 @@ pub enum Protocol {
     Messages,
     Gemini,
     BedrockConverse,
+    BedrockInvoke,
 }
 
 impl Protocol {
@@ -43,6 +44,7 @@ impl Protocol {
             Self::Messages => "messages",
             Self::Gemini => "gemini",
             Self::BedrockConverse => "bedrock_converse",
+            Self::BedrockInvoke => "bedrock_invoke",
         }
     }
 }
@@ -121,6 +123,11 @@ impl Requirements {
         if protocol == Protocol::ChatCompletions {
             return Self::chat(body, streaming);
         }
+        if protocol == Protocol::BedrockInvoke && body.get("anthropic_version").is_some() {
+            let mut result = Self::native(Protocol::Messages, body, streaming);
+            result.protocol = protocol;
+            return result;
+        }
         let mut result = Self {
             protocol,
             tools: false,
@@ -154,6 +161,7 @@ impl Requirements {
                                     })
                             }),
                             Protocol::ChatCompletions => true,
+                            Protocol::BedrockInvoke => tool.is_object(),
                             Protocol::Embeddings
                             | Protocol::Rerank
                             | Protocol::Images
@@ -193,6 +201,22 @@ impl Requirements {
                 }
             }
             Protocol::BedrockConverse => result.bedrock_request(body),
+            Protocol::BedrockInvoke => {
+                result.inputs.insert(Input::Text);
+                if ["inputImage", "image", "images"].iter().any(|key| {
+                    body.get(key)
+                        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                }) || [
+                    "/imageVariationParams/images",
+                    "/inPaintingParams/image",
+                    "/outPaintingParams/image",
+                ]
+                .iter()
+                .any(|path| body.pointer(path).is_some_and(|v| !v.is_null()))
+                {
+                    result.inputs.insert(Input::Image);
+                }
+            }
             Protocol::Moderations => match crate::protocol::Operation::moderation_inputs(body) {
                 Some((text, image)) => {
                     if text {
