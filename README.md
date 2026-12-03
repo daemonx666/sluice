@@ -669,6 +669,12 @@ SLUICE_CONFIG=/etc/sluice/postgres.toml sluice serve
 
 Responses 上下文、Gemini 缓存和媒体制品沿用独立存储。采用跨主机网关时，这些有状态入口需要固定归属。PostgreSQL 的备份和恢复由数据库备份工具负责。
 
+### 跨节点资源元数据
+
+[完整共享资源配置](examples/shared-postgres-resources.toml)在 PostgreSQL 账本之上独立启用 Responses、Gemini 缓存和媒体任务元数据的共享存储。各节点使用相同的资源配置、PostgreSQL schema 与 Redis 命名空间。公开资源 ID、调用方归属、固定上游账号与幂等规则继续适用。同一调用方对同一资源的续接、更新和删除共用 Redis 租约；Redis 失联或租约失效时停止受影响的操作。过期时间按数据库时钟判断。
+
+SQLite 资源配置仍独立可用。新建共享资源表从空表开始，已有 SQLite 上下文、缓存和任务需要等旧入口排空，或留在原节点服务到期。共享媒体任务继续使用供应商制品下载路径，长期制品由后续的共享对象存储批次承接。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。

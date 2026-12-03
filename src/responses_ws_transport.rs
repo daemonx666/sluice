@@ -1,9 +1,11 @@
 use crate::{
     audit::Audit,
     capabilities::{Profile, Requirements},
+    distributed_traffic::DistributedTraffic,
     prompt_cache::PromptCacheKey,
     protocol::Operation,
     realtime_transport::{MAX_FRAME_BYTES, Upstream},
+    response_context::ResourceLease,
     response_store::{ResponseStore, StoredResponse},
     routing::Candidate,
 };
@@ -12,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::{Instant, timeout, timeout_at};
@@ -29,6 +32,8 @@ pub struct Scope {
     pub base_url: String,
     pub store: Option<ResponseStore>,
     pub previous: Option<StoredResponse>,
+    pub(crate) lease: Option<ResourceLease>,
+    pub(crate) shared_resources: Option<Arc<DistributedTraffic>>,
 }
 
 struct Entry {
@@ -465,16 +470,101 @@ async fn server_event(
     rewrite_refs(value, state)
 }
 
+#[derive(Default)]
+struct ActiveLeases {
+    resources: HashMap<String, ResourceLease>,
+    lanes: HashMap<String, HashSet<String>>,
+}
+
+impl ActiveLeases {
+    fn live(&self) -> bool {
+        self.resources.values().all(ResourceLease::live)
+    }
+
+    fn register(&mut self, lane: String, id: String) {
+        self.lanes.entry(lane).or_default().insert(id);
+    }
+
+    fn release_lane(&mut self, lane: &str) {
+        let Some(released) = self.lanes.remove(lane) else {
+            return;
+        };
+        for id in released {
+            if !self.lanes.values().any(|refs| refs.contains(&id)) {
+                self.resources.remove(&id);
+            }
+        }
+    }
+}
+
+async fn protect_parent(
+    scope: &Scope,
+    state: &State,
+    first_or_next: &Value,
+    leases: &mut ActiveLeases,
+    deadline: Instant,
+) -> Result<(), ()> {
+    let Some(distributed) = &scope.shared_resources else {
+        return Ok(());
+    };
+    let Some(entry) = first_or_next
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .and_then(|id| state.by_public.get(id))
+        .and_then(|raw| state.by_raw.get(raw))
+        .filter(|entry| entry.persist)
+    else {
+        return Ok(());
+    };
+    let binding = &entry.binding;
+    let lane = if first_or_next.get("type").and_then(Value::as_str) == Some("response.steer") {
+        entry.lane.clone()
+    } else {
+        lane(first_or_next)?
+    };
+    if let Some(lease) = leases.resources.get(&binding.public_id) {
+        if !matches!(timeout_at(deadline, lease.confirm()).await, Ok(true)) {
+            return Err(());
+        }
+        leases.register(lane, binding.public_id.clone());
+        return Ok(());
+    }
+    let lease = timeout_at(
+        deadline,
+        distributed.lock_resource(&binding.caller, &binding.public_id),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    let store = scope.store.as_ref().ok_or(())?;
+    let found = timeout_at(deadline, store.lookup(&binding.caller, &binding.public_id))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    if found.as_ref() != Some(binding) {
+        return Err(());
+    }
+    leases
+        .resources
+        .insert(binding.public_id.clone(), ResourceLease::Shared(lease));
+    leases.register(lane, binding.public_id.clone());
+    Ok(())
+}
+
 pub async fn relay(
     mut client: WebSocket,
     mut upstream: Upstream,
     mut audit: Audit,
-    scope: Scope,
+    mut scope: Scope,
     mut first: Value,
     dispatch: crate::auth::DispatchAuth<'_>,
 ) {
     let mut state = State::new();
+    let mut leases = ActiveLeases::default();
     if let Some(previous) = scope.previous.clone() {
+        if let Some(lease) = scope.lease.take() {
+            leases.resources.insert(previous.public_id.clone(), lease);
+        }
         let ok = previous.caller == audit.caller
             && previous.alias == scope.alias
             && previous.upstream == scope.candidate.upstream
@@ -495,6 +585,19 @@ pub async fn relay(
             audit.finish(400, "responses_ws_invalid_context");
             return;
         }
+    }
+    if protect_parent(
+        &scope,
+        &state,
+        &first,
+        &mut leases,
+        Instant::now() + TIMEOUT,
+    )
+    .await
+    .is_err()
+    {
+        audit.finish(503, "resource_lease_unavailable");
+        return;
     }
     if prepare(&mut first, &mut state, &scope, &audit.caller).is_err() {
         audit.finish(400, "responses_ws_invalid_event");
@@ -519,8 +622,14 @@ pub async fn relay(
     let deadline = Instant::now() + TOTAL;
     let mut activity = Instant::now() + IDLE;
     let mut outcome = (200, "responses_ws_closed");
+    let mut lease_watch = tokio::time::interval(Duration::from_secs(1));
+    lease_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
+            _ = lease_watch.tick(), if !leases.resources.is_empty() => {
+                if !leases.live() { outcome=(503,"resource_lease_unavailable"); break; }
+            }
             _ = tokio::time::sleep_until(deadline.min(activity)) => { outcome=(200,"responses_ws_timeout"); break; }
             incoming=client.next() => {
                 let Some(Ok(message))=incoming else { break; };
@@ -530,20 +639,36 @@ pub async fn relay(
                         if !dispatch.allows(&audit.caller).await { outcome=(401,"invalid_api_key"); break; }
                         if text.len()>MAX_FRAME_BYTES { outcome=(400,"responses_ws_invalid_event"); break; }
                         let Ok(mut value)=serde_json::from_str::<Value>(&text) else { outcome=(400,"responses_ws_invalid_event"); break; };
+                        if protect_parent(&scope,&state,&value,&mut leases,deadline.min(Instant::now()+TIMEOUT)).await.is_err() {
+                            outcome=(503,"resource_lease_unavailable");break;
+                        }
                         if prepare(&mut value,&mut state,&scope,&audit.caller).is_err() { outcome=(400,"responses_ws_invalid_event"); break; }
                         Message::Text(value.to_string().into())
                     }
                     ClientMessage::Ping(v)=>Message::Ping(v), ClientMessage::Pong(v)=>Message::Pong(v), ClientMessage::Close(_)=>break,
                     ClientMessage::Binary(_)=>{outcome=(400,"responses_ws_invalid_event");break;}
                 };
+                if !leases.live() { outcome=(503,"resource_lease_unavailable"); break; }
                 if !matches!(timeout_at(deadline.min(Instant::now()+TIMEOUT),upstream.send(output)).await,Ok(Ok(()))) { outcome=(502,"responses_ws_upstream_error"); break; }
             }
             incoming=upstream.next() => {
+                if !leases.live() { outcome=(503,"resource_lease_unavailable"); break; }
+                let mut released_lane = None;
                 let output=match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if text.len()>MAX_FRAME_BYTES {outcome=(502,"responses_ws_upstream_error");break;}
                         let Ok(mut value)=serde_json::from_str::<Value>(&text) else {outcome=(502,"responses_ws_upstream_error");break;};
                         if server_event(&mut value,&mut state,&scope,&audit.caller,&mut usage).await.is_err() {outcome=(502,"responses_ws_upstream_error");break;}
+                        if !leases.live() { outcome=(503,"resource_lease_unavailable"); break; }
+                        released_lane = match value.get("type").and_then(Value::as_str) {
+                            Some("response.completed" | "response.incomplete" | "response.failed") => value
+                                .pointer("/response/id").and_then(Value::as_str)
+                                .and_then(|id| state.by_public.get(id))
+                                .and_then(|raw| state.by_raw.get(raw))
+                                .map(|entry| entry.lane.clone()),
+                            Some("error") => lane(&value).ok(),
+                            _ => None,
+                        };
                         audit.first_byte(); activity=Instant::now()+IDLE;
                         ClientMessage::Text(value.to_string().into())
                     }
@@ -552,6 +677,12 @@ pub async fn relay(
                     _=>{outcome=(502,"responses_ws_upstream_error");break;}
                 };
                 if !matches!(timeout_at(deadline.min(Instant::now()+TIMEOUT),client.send(output)).await,Ok(Ok(()))) {outcome=(499,"responses_ws_client_closed");break;}
+                if let Some(lane) = released_lane
+                    && !state.pending.contains_key(&lane)
+                    && !state.by_raw.values().any(|entry| entry.lane == lane && !entry.done)
+                {
+                    leases.release_lane(&lane);
+                }
             }
         }
     }

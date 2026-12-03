@@ -1,9 +1,16 @@
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use crate::usage_store::{
+    UsageConfig,
+    database::{Connection, PgConnection, Queries},
+};
+use rusqlite::{
+    Connection as SqliteConnection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior,
+    params,
+};
 use serde::Deserialize;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 const MAX_TTL_SECS: u64 = 2_592_000;
@@ -12,7 +19,10 @@ const CLEANUP_BATCH: i64 = 100;
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseStoreConfig {
+    #[serde(default)]
     pub path: PathBuf,
+    #[serde(default)]
+    pub shared_postgres: bool,
     #[serde(default = "default_ttl_secs")]
     pub ttl_secs: u64,
 }
@@ -24,10 +34,12 @@ fn default_ttl_secs() -> u64 {
 impl ResponseStoreConfig {
     pub fn validate(&self) -> Result<(), String> {
         let path = self.path.as_os_str();
-        if path.is_empty()
-            || path
-                .to_str()
-                .is_some_and(|s| s.trim().is_empty() || s == ":memory:" || s.starts_with("file:"))
+        if (self.shared_postgres && !path.is_empty())
+            || (!self.shared_postgres
+                && (path.is_empty()
+                    || path.to_str().is_some_and(|s| {
+                        s.trim().is_empty() || s == ":memory:" || s.starts_with("file:")
+                    })))
         {
             return Err("response store path must be a persistent file path".into());
         }
@@ -56,28 +68,31 @@ pub enum StoreError {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceKind {
+    Responses,
+    Gemini,
+}
+
 #[derive(Clone)]
 pub struct ResponseStore {
     connection: Arc<Mutex<Connection>>,
     ttl_secs: u64,
-}
-
-fn now() -> Result<i64, StoreError> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| StoreError::Unavailable)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| StoreError::Unavailable)
+    table: &'static str,
+    shared: bool,
 }
 
 impl ResponseStore {
     pub fn open(config: &ResponseStoreConfig) -> Result<Self, String> {
         config.validate()?;
+        if config.shared_postgres {
+            return Err("shared response store requires PostgreSQL".into());
+        }
         // URI filenames are disabled so configuration cannot select an in-memory database.
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut connection = Connection::open_with_flags(&config.path, flags)
+        let mut connection = SqliteConnection::open_with_flags(&config.path, flags)
             .map_err(|_| "failed to open response store".to_string())?;
         connection
             .busy_timeout(Duration::from_secs(3))
@@ -118,9 +133,45 @@ impl ResponseStore {
         tx.commit()
             .map_err(|_| "failed to commit response store migration".to_string())?;
         Ok(Self {
+            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            ttl_secs: config.ttl_secs,
+            table: "responses",
+            shared: false,
+        })
+    }
+
+    pub(crate) fn open_postgres(
+        config: &ResponseStoreConfig,
+        usage: &UsageConfig,
+        kind: ResourceKind,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        if !config.shared_postgres {
+            return Err("shared response store is not enabled".into());
+        }
+        let (table, ddl) = match kind {
+            ResourceKind::Responses => (
+                "sluice_responses",
+                "CREATE TABLE IF NOT EXISTS sluice_responses (public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL, expires_at BIGINT NOT NULL, metadata_json TEXT); CREATE INDEX IF NOT EXISTS sluice_responses_expires_at ON sluice_responses(expires_at)",
+            ),
+            ResourceKind::Gemini => (
+                "sluice_gemini_caches",
+                "CREATE TABLE IF NOT EXISTS sluice_gemini_caches (public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL, expires_at BIGINT NOT NULL, metadata_json TEXT); CREATE INDEX IF NOT EXISTS sluice_gemini_caches_expires_at ON sluice_gemini_caches(expires_at)",
+            ),
+        };
+        let pg = PgConnection::open(usage)?;
+        pg.init_resource(ddl)?;
+        let connection = Connection::Postgres(Box::new(pg));
+        Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             ttl_secs: config.ttl_secs,
+            table,
+            shared: true,
         })
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     pub async fn insert(&self, record: StoredResponse) -> Result<(), StoreError> {
@@ -141,14 +192,15 @@ impl ResponseStore {
         }
         let connection = Arc::clone(&self.connection);
         let ttl = self.ttl_secs;
+        let table = self.table;
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
-            let expires_at = now.checked_add(ttl as i64).ok_or(StoreError::Unavailable)?;
             let mut connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
-            let tx = connection.transaction().map_err(|_| StoreError::Unavailable)?;
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| StoreError::Unavailable)?;
+            let now = tx.resource_now().map_err(|_| StoreError::Unavailable)?;
+            let expires_at = now.checked_add(ttl as i64).ok_or(StoreError::Unavailable)?;
             tx.execute(
-                "INSERT INTO responses (public_id, upstream_id, caller, alias, upstream, account, model, base_url, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                &format!("INSERT INTO {table} (public_id, upstream_id, caller, alias, upstream, account, model, base_url, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
                 params![record.public_id, record.upstream_id, record.caller, record.alias,
                     record.upstream, record.account, record.model, record.base_url, expires_at],
             ).map_err(|error| match error {
@@ -156,8 +208,8 @@ impl ResponseStore {
                 _ => StoreError::Unavailable,
             })?;
             tx.execute(
-                "DELETE FROM responses WHERE public_id IN
-                 (SELECT public_id FROM responses WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)",
+                &format!("DELETE FROM {table} WHERE public_id IN
+                 (SELECT public_id FROM {table} WHERE expires_at <= ?1 ORDER BY expires_at LIMIT ?2)"),
                 params![now, CLEANUP_BATCH],
             ).map_err(|_| StoreError::Unavailable)?;
             tx.commit().map_err(|_| StoreError::Unavailable)
@@ -172,12 +224,13 @@ impl ResponseStore {
         let connection = Arc::clone(&self.connection);
         let caller = caller.to_owned();
         let public_id = public_id.to_owned();
+        let table = self.table;
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
             let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
+            let now = connection.resource_now().map_err(|_| StoreError::Unavailable)?;
             connection.query_row(
-                "SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url
-                 FROM responses WHERE caller = ?1 AND public_id = ?2 AND expires_at > ?3",
+                &format!("SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url
+                 FROM {table} WHERE caller = ?1 AND public_id = ?2 AND expires_at > ?3"),
                 params![caller, public_id, now],
                 |row| Ok(StoredResponse {
                     public_id: row.get(0)?, upstream_id: row.get(1)?, caller: row.get(2)?,
@@ -194,11 +247,12 @@ impl ResponseStore {
         let connection = Arc::clone(&self.connection);
         let caller = caller.to_owned();
         let public_id = public_id.to_owned();
+        let table = self.table;
         tokio::task::spawn_blocking(move || {
             let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
             connection
                 .execute(
-                    "DELETE FROM responses WHERE caller = ?1 AND public_id = ?2",
+                    &format!("DELETE FROM {table} WHERE caller = ?1 AND public_id = ?2"),
                     params![caller, public_id],
                 )
                 .map(|_| ())
@@ -232,12 +286,13 @@ impl ResponseStore {
         let metadata = encode_metadata(&metadata)?;
         let connection = Arc::clone(&self.connection);
         let ttl = self.ttl_secs;
+        let table = self.table;
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
+            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
+            let now = connection.resource_now().map_err(|_| StoreError::Unavailable)?;
             let expiry = now.checked_add(ttl as i64).ok_or(StoreError::Unavailable)?.min(provider_expires_at);
             if expiry <= now { return Err(StoreError::Conflict); }
-            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
-            connection.execute("INSERT INTO responses (public_id, upstream_id, caller, alias, upstream, account, model, base_url, expires_at, metadata_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            connection.execute(&format!("INSERT INTO {table} (public_id, upstream_id, caller, alias, upstream, account, model, base_url, expires_at, metadata_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),
                 params![record.public_id,record.upstream_id,record.caller,record.alias,record.upstream,record.account,record.model,record.base_url,expiry,metadata])
                 .map_err(|error| match error { rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ConstraintViolation => StoreError::Conflict, _ => StoreError::Unavailable })?;
             Ok(())
@@ -256,12 +311,13 @@ impl ResponseStore {
         let caller = caller.to_owned();
         let id = id.to_owned();
         let ttl = self.ttl_secs;
+        let table = self.table;
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
+            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
+            let now = connection.resource_now().map_err(|_| StoreError::Unavailable)?;
             let expiry = now.checked_add(ttl as i64).ok_or(StoreError::Unavailable)?.min(provider_expires_at);
             if expiry <= now { return Err(StoreError::Conflict); }
-            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
-            let changed = connection.execute("UPDATE responses SET metadata_json=?3, expires_at=?4 WHERE caller=?1 AND public_id=?2 AND metadata_json IS NOT NULL AND expires_at>?5", params![caller,id,metadata,expiry,now]).map_err(|_| StoreError::Unavailable)?;
+            let changed = connection.execute(&format!("UPDATE {table} SET metadata_json=?3, expires_at=?4 WHERE caller=?1 AND public_id=?2 AND metadata_json IS NOT NULL AND expires_at>?5"), params![caller,id,metadata,expiry,now]).map_err(|_| StoreError::Unavailable)?;
             if changed != 1 { return Err(StoreError::Conflict); }
             Ok(())
         }).await.map_err(|_| StoreError::Unavailable)?
@@ -278,10 +334,11 @@ impl ResponseStore {
         }
         let connection = Arc::clone(&self.connection);
         let caller = caller.to_owned();
+        let table = self.table;
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
             let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
-            let mut stmt = connection.prepare("SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url, metadata_json FROM responses WHERE caller=?1 AND metadata_json IS NOT NULL AND expires_at>?2 AND (?3 IS NULL OR public_id>?3) ORDER BY public_id ASC LIMIT ?4").map_err(|_| StoreError::Unavailable)?;
+            let now = connection.resource_now().map_err(|_| StoreError::Unavailable)?;
+            let mut stmt = connection.prepare(&format!("SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url, metadata_json FROM {table} WHERE caller=?1 AND metadata_json IS NOT NULL AND expires_at>?2 AND (CAST(?3 AS TEXT) IS NULL OR public_id>?3) ORDER BY public_id ASC LIMIT ?4")).map_err(|_| StoreError::Unavailable)?;
             let rows = stmt.query_map(params![caller,now,after,limit as i64], |row| {
                 let binding = StoredResponse { public_id:row.get(0)?, upstream_id:row.get(1)?, caller:row.get(2)?, alias:row.get(3)?, upstream:row.get(4)?, account:row.get(5)?, model:row.get(6)?, base_url:row.get(7)? };
                 let raw: String = row.get(8)?;
@@ -307,6 +364,11 @@ fn encode_metadata(metadata: &serde_json::Value) -> Result<String, StoreError> {
 
 #[cfg(test)]
 mod tests {
+
+    fn now() -> Result<i64, std::num::TryFromIntError> {
+        i64::try_from(crate::auth::unix_seconds().expect("test system clock"))
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -332,7 +394,7 @@ mod tests {
         let before = now().unwrap();
         let legacy = binding("legacy", "team-a");
         {
-            let conn = Connection::open(&path).unwrap();
+            let conn = SqliteConnection::open(&path).unwrap();
             conn.execute_batch("CREATE TABLE responses (
                 public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL,
                 alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL,
@@ -357,6 +419,7 @@ mod tests {
         let store = ResponseStore::open(&ResponseStoreConfig {
             path,
             ttl_secs: 3600,
+            shared_postgres: false,
         })
         .unwrap();
         assert_eq!(
@@ -413,21 +476,24 @@ mod tests {
         );
         let local_expiry = {
             let conn = store.connection.lock().unwrap();
-            let version: i64 = conn
+            let Connection::Sqlite(sqlite) = &*conn else {
+                panic!("expected SQLite");
+            };
+            let version: i64 = sqlite
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
             assert_eq!(version, 2);
             let capped: i64 = conn
                 .query_row(
                     "SELECT expires_at FROM responses WHERE public_id='cache-c'",
-                    [],
+                    [0i64; 0],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert!((local_before + 3600..=local_after + 3600).contains(&capped));
             conn.query_row(
                 "SELECT expires_at FROM responses WHERE public_id='cache-a'",
-                [],
+                [0i64; 0],
                 |row| row.get::<_, i64>(0),
             )
             .unwrap()
@@ -443,7 +509,7 @@ mod tests {
             let actual: i64 = conn
                 .query_row(
                     "SELECT expires_at FROM responses WHERE public_id='cache-a'",
-                    [],
+                    [0i64; 0],
                     |row| row.get(0),
                 )
                 .unwrap();

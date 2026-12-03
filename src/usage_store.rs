@@ -1,5 +1,5 @@
 mod budget;
-mod database;
+pub(crate) mod database;
 mod dispatch;
 mod extensions;
 mod identity;

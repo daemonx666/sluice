@@ -167,85 +167,7 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
         if kind != "table" {
             continue;
         }
-        let mut cols = sqlite
-            .prepare(&format!(
-                "PRAGMA table_info(\"{}\")",
-                name.replace('"', "\"\"")
-            ))
-            .map_err(|_| err())?;
-        let expected = cols
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(|_| err())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| err())?;
-        let mut pk: Vec<(i64, String)> = expected
-            .iter()
-            .filter(|(_, _, _, order)| *order > 0)
-            .map(|(name, _, _, order)| (*order, name.clone()))
-            .collect();
-        pk.sort_by_key(|(order, _)| *order);
-        let expected_columns = expected
-            .iter()
-            .map(|(name, ty, not_null, order)| {
-                let ty = match ty.as_str() {
-                    "INTEGER" => "bigint",
-                    "TEXT" => "text",
-                    "BLOB" => "bytea",
-                    _ => "unsupported",
-                };
-                (name.clone(), ty.to_owned(), *not_null != 0 || *order > 0)
-            })
-            .collect::<Vec<_>>();
-        let mut uniques = Vec::new();
-        let mut indexes = sqlite
-            .prepare(&format!(
-                "PRAGMA index_list(\"{}\")",
-                name.replace('"', "\"\"")
-            ))
-            .map_err(|_| err())?;
-        let list = indexes
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(|_| err())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| err())?;
-        for (index, unique, origin, partial) in list {
-            if unique == 0 || origin == "pk" {
-                continue;
-            }
-            let mut info = sqlite
-                .prepare(&format!(
-                    "PRAGMA index_info(\"{}\")",
-                    index.replace('"', "\"\"")
-                ))
-                .map_err(|_| err())?;
-            let columns = info
-                .query_map([], |row| row.get::<_, String>(2))
-                .map_err(|_| err())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|_| err())?;
-            uniques.push((columns, partial != 0));
-        }
-        verify_shape(
-            &mut tx,
-            name,
-            &expected_columns,
-            &pk.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
-            &uniques,
-        )?;
+        verify_sqlite_shape(&mut tx, &sqlite, name)?;
     }
     for (name, columns, pk) in [
         (
@@ -294,6 +216,114 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
         verify_shape(&mut tx, name, &columns, &pk, &[])?;
     }
     tx.commit().map_err(|_| err())
+}
+
+pub(super) fn verify_resource_schema(
+    tx: &mut postgres::Transaction<'_>,
+    trusted_ddl: &str,
+) -> Result<(), String> {
+    let err = |_| "invalid PostgreSQL resource schema".to_owned();
+    let sqlite = Connection::open_in_memory().map_err(err)?;
+    sqlite.execute_batch(trusted_ddl).map_err(err)?;
+    let mut statement = sqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .map_err(err)?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    for name in tables {
+        verify_sqlite_shape(tx, &sqlite, &name)?;
+    }
+    Ok(())
+}
+
+fn verify_sqlite_shape(
+    tx: &mut postgres::Transaction<'_>,
+    sqlite: &Connection,
+    name: &str,
+) -> Result<(), String> {
+    let err = || "incomplete PostgreSQL usage schema".to_owned();
+    let mut cols = sqlite
+        .prepare(&format!(
+            "PRAGMA table_info(\"{}\")",
+            name.replace('"', "\"\"")
+        ))
+        .map_err(|_| err())?;
+    let expected = cols
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|_| err())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| err())?;
+    let mut pk: Vec<(i64, String)> = expected
+        .iter()
+        .filter(|(_, _, _, order)| *order > 0)
+        .map(|(name, _, _, order)| (*order, name.clone()))
+        .collect();
+    pk.sort_by_key(|(order, _)| *order);
+    let expected_columns = expected
+        .iter()
+        .map(|(name, ty, not_null, order)| {
+            let ty = match ty.as_str() {
+                "INTEGER" | "BIGINT" => "bigint",
+                "TEXT" => "text",
+                "BLOB" | "BYTEA" => "bytea",
+                _ => "unsupported",
+            };
+            (name.clone(), ty.to_owned(), *not_null != 0 || *order > 0)
+        })
+        .collect::<Vec<_>>();
+    let mut uniques = Vec::new();
+    let mut indexes = sqlite
+        .prepare(&format!(
+            "PRAGMA index_list(\"{}\")",
+            name.replace('"', "\"\"")
+        ))
+        .map_err(|_| err())?;
+    let list = indexes
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|_| err())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| err())?;
+    for (index, unique, origin, partial) in list {
+        if unique == 0 || origin == "pk" {
+            continue;
+        }
+        let mut info = sqlite
+            .prepare(&format!(
+                "PRAGMA index_info(\"{}\")",
+                index.replace('"', "\"\"")
+            ))
+            .map_err(|_| err())?;
+        let columns = info
+            .query_map([], |row| row.get::<_, String>(2))
+            .map_err(|_| err())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| err())?;
+        uniques.push((columns, partial != 0));
+    }
+    verify_shape(
+        tx,
+        name,
+        &expected_columns,
+        &pk.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
+        &uniques,
+    )
 }
 
 fn verify_shape(

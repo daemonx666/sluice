@@ -1,4 +1,7 @@
-use crate::response_store::{ResponseStore, StoredResponse};
+use crate::{
+    distributed_traffic::{DistributedTraffic, SharedResourceLease},
+    response_store::{ResponseStore, StoredResponse},
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -10,8 +13,42 @@ use uuid::Uuid;
 #[derive(Default)]
 pub struct ResponseLocks(Mutex<HashMap<String, Weak<AsyncMutex<()>>>>);
 
+pub(crate) enum ResourceLease {
+    Local { _guard: OwnedMutexGuard<()> },
+    Shared(SharedResourceLease),
+}
+
+impl ResourceLease {
+    pub(crate) fn live(&self) -> bool {
+        match self {
+            Self::Local { .. } => true,
+            Self::Shared(key) => key.live(),
+        }
+    }
+
+    pub(crate) async fn confirm(&self) -> bool {
+        match self {
+            Self::Local { .. } => true,
+            Self::Shared(key) => key.confirm().await,
+        }
+    }
+}
+
 impl ResponseLocks {
-    pub async fn acquire(&self, id: &str) -> OwnedMutexGuard<()> {
+    pub(crate) async fn acquire(
+        &self,
+        caller: &str,
+        id: &str,
+        distributed: Option<&DistributedTraffic>,
+    ) -> Result<ResourceLease, ()> {
+        if let Some(distributed) = distributed {
+            return distributed
+                .lock_resource(caller, id)
+                .await
+                .map(ResourceLease::Shared)
+                .map_err(|_| ());
+        }
+
         let lock = {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(lock) = state.get(id).and_then(Weak::upgrade) {
@@ -23,7 +60,9 @@ impl ResponseLocks {
                 lock
             }
         };
-        lock.lock_owned().await
+        Ok(ResourceLease::Local {
+            _guard: lock.lock_owned().await,
+        })
     }
 }
 
@@ -41,7 +80,7 @@ pub struct ResponseContext {
     pub store: Option<ResponseStore>,
     created: Option<StoredResponse>,
     target: Option<StoredResponse>,
-    pub lease: Option<OwnedMutexGuard<()>>,
+    pub(crate) lease: Option<ResourceLease>,
 }
 
 impl ResponseContext {
@@ -85,6 +124,10 @@ impl ResponseContext {
     }
 
     pub async fn apply_reply(&mut self, value: &mut Value) -> Result<(), ()> {
+        if self.lease.as_ref().is_some_and(|lease| !lease.live()) {
+            return Err(());
+        }
+
         let response = if value.get("response").is_some_and(Value::is_object) {
             &mut value["response"]
         } else if value.get("object").and_then(Value::as_str) == Some("response")

@@ -5,11 +5,30 @@ use crate::traffic::{Limited, Limits, TrafficConfig};
 use redis::{Client, Script, aio::ConnectionManager};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::OnceCell, time::timeout};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(2);
+const RESOURCE_LEASE_MILLIS: u64 = 25_000;
+const RESOURCE_RENEWAL: Duration = Duration::from_secs(5);
+const RESOURCE_OWNED: &str = r#"
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('PTTL', KEYS[1]) <= 0 then return 0 end
+    if tonumber(ARGV[2]) > 0 then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
+    return 1
+"#;
+const RESOURCE_RELEASE: &str = r#"
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+    return redis.call('DEL', KEYS[1])
+"#;
+
 const ACQUIRE: &str = r#"
 local time = redis.call('TIME')
 local now = time[1]*1000 + math.floor(time[2]/1000)
@@ -213,6 +232,99 @@ pub struct DistributedTraffic {
     namespace: String,
     manager: Arc<OnceCell<ConnectionManager>>,
     releases: TaskTracker,
+}
+
+pub(crate) struct SharedResourceLease {
+    manager: ConnectionManager,
+    tasks: TaskTracker,
+    key: String,
+    token: String,
+    live: Arc<AtomicBool>,
+    stop: CancellationToken,
+}
+
+impl SharedResourceLease {
+    pub(crate) fn live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn confirm(&self) -> bool {
+        if !self.live() {
+            return false;
+        }
+        let result = resource_owned(&mut self.manager.clone(), &self.key, &self.token, 0).await;
+        if !result {
+            self.live.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    fn maintain(&self) {
+        let mut manager = self.manager.clone();
+        let key = self.key.clone();
+        let token = self.token.clone();
+        let live = Arc::clone(&self.live);
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(RESOURCE_RENEWAL) => {}
+                }
+                if !resource_owned(&mut manager, &key, &token, RESOURCE_LEASE_MILLIS).await {
+                    live.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        });
+    }
+}
+
+async fn resource_owned(
+    manager: &mut ConnectionManager,
+    key: &str,
+    token: &str,
+    renew_ms: u64,
+) -> bool {
+    let script = Script::new(RESOURCE_OWNED);
+    matches!(
+        timeout(
+            OP_TIMEOUT,
+            script
+                .key(key)
+                .arg(token)
+                .arg(renew_ms)
+                .invoke_async::<i64>(manager)
+        )
+        .await,
+        Ok(Ok(1)),
+    )
+}
+
+impl Drop for SharedResourceLease {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        let mut manager = self.manager.clone();
+        let key = self.key.clone();
+        let token = self.token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.tasks.spawn_on(
+                async move {
+                    let script = Script::new(RESOURCE_RELEASE);
+                    if timeout(
+                        OP_TIMEOUT,
+                        script.key(key).arg(token).invoke_async::<i64>(&mut manager),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!(event = "shared_resource_release_timeout");
+                    }
+                },
+                &handle,
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -771,6 +883,43 @@ impl DistributedTraffic {
 }
 
 impl DistributedTraffic {
+    pub(crate) async fn lock_resource(
+        &self,
+        caller: &str,
+        id: &str,
+    ) -> Result<SharedResourceLease, SharedError> {
+        let mut lease = SharedResourceLease {
+            manager: self.manager().await?,
+            tasks: self.releases.clone(),
+            key: self.key("managed-resource", &[caller, id], "lease"),
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            live: Arc::new(AtomicBool::new(false)),
+            stop: CancellationToken::new(),
+        };
+        loop {
+            let mut set = redis::cmd("SET");
+            set.arg(&lease.key)
+                .arg(&lease.token)
+                .arg("NX")
+                .arg("PX")
+                .arg(RESOURCE_LEASE_MILLIS);
+            match timeout(
+                OP_TIMEOUT,
+                set.query_async::<Option<String>>(&mut lease.manager),
+            )
+            .await
+            {
+                Ok(Ok(Some(result))) if result == "OK" => {
+                    lease.live.store(true, Ordering::Release);
+                    lease.maintain();
+                    return Ok(lease);
+                }
+                Ok(Ok(None)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => return Err(SharedError::Unavailable),
+            }
+        }
+    }
+
     pub async fn flush(&self) {
         self.releases.close();
         self.releases.wait().await;

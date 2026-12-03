@@ -144,13 +144,36 @@ async fn open(
         send_error(&mut client, err).await;
         return;
     }
+    let mut lease = None;
     let previous = match first.get("previous_response_id").filter(|id| !id.is_null()) {
         Some(value) => {
             let result = match (
                 g.response_store.as_ref(),
                 value.as_str().filter(|id| valid_public_id(id)),
             ) {
-                (Some(store), Some(id)) => timeout_at(deadline, store.lookup(&caller, id)).await,
+                (Some(store), Some(id)) => {
+                    if store.is_shared() {
+                        match timeout_at(
+                            deadline,
+                            g.response_locks
+                                .acquire(&caller, id, g.distributed_traffic.as_deref()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(acquired)) => lease = Some(acquired),
+                            _ => {
+                                let err = reject(
+                                    &mut audit,
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "resource_lease_unavailable",
+                                );
+                                send_error(&mut client, err).await;
+                                return;
+                            }
+                        }
+                    }
+                    timeout_at(deadline, store.lookup(&caller, id)).await
+                }
                 _ => Ok(Ok(None)),
             };
             match result {
@@ -226,8 +249,14 @@ async fn open(
         alias: alias.to_owned(),
         base_url: g.config.upstreams[&candidate.upstream].base_url.clone(),
         candidate,
+        shared_resources: g.distributed_traffic.clone().filter(|_| {
+            g.response_store
+                .as_ref()
+                .is_some_and(crate::response_store::ResponseStore::is_shared)
+        }),
         store: g.response_store.clone(),
         previous,
+        lease,
     };
     responses_ws_transport::relay(
         client,

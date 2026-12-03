@@ -1,10 +1,17 @@
-use crate::{media_jobs::VideoProvider, response_store::StoredResponse};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use crate::{
+    media_jobs::VideoProvider,
+    response_store::StoredResponse,
+    usage_store::{
+        UsageConfig,
+        database::{Connection, PgConnection, Queries, Row},
+    },
+};
+use rusqlite::{ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 const MAX_TTL: u64 = 2_592_000;
@@ -15,14 +22,21 @@ fn default_ttl_secs() -> u64 {
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JobConfig {
+    #[serde(default)]
     pub path: PathBuf,
+    #[serde(default)]
+    pub shared_postgres: bool,
     #[serde(default = "default_ttl_secs")]
     pub ttl_secs: u64,
     pub artifact_download: Option<crate::media_jobs::DownloadConfig>,
 }
 impl JobConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.path.as_os_str().is_empty()
+        if self.shared_postgres {
+            if !self.path.as_os_str().is_empty() {
+                return Err("shared media jobs must not configure a local path".into());
+            }
+        } else if self.path.as_os_str().is_empty()
             || self
                 .path
                 .to_str()
@@ -68,16 +82,10 @@ pub enum JobClaim {
 pub struct JobStore {
     connection: Arc<Mutex<Connection>>,
     ttl_secs: u64,
+    shared: bool,
 }
 
-fn now() -> Result<i64, JobError> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| JobError::Unavailable)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| JobError::Unavailable)
-}
-fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
+fn row(row: &Row<'_>) -> rusqlite::Result<JobRecord> {
     let state: String = row.get(8)?;
     let state = match state.as_str() {
         "pending" => JobState::Pending,
@@ -137,10 +145,13 @@ const SELECT: &str = "SELECT public_id,upstream_id,caller,alias,upstream,account
 impl JobStore {
     pub fn open(config: &JobConfig) -> Result<Self, String> {
         config.validate()?;
+        if config.shared_postgres {
+            return Err("shared media jobs require PostgreSQL usage store".into());
+        }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut connection = Connection::open_with_flags(&config.path, flags)
+        let mut connection = rusqlite::Connection::open_with_flags(&config.path, flags)
             .map_err(|_| "failed to open media jobs store".to_string())?;
         connection
             .busy_timeout(Duration::from_secs(3))
@@ -172,9 +183,35 @@ impl JobStore {
         tx.commit()
             .map_err(|_| "failed to commit media jobs migration".to_string())?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
             ttl_secs: config.ttl_secs,
+            shared: false,
         })
+    }
+
+    pub(crate) fn open_postgres(config: &JobConfig, usage: &UsageConfig) -> Result<Self, String> {
+        config.validate()?;
+        if !config.shared_postgres || !usage.postgres_enabled() {
+            return Err("shared media jobs require PostgreSQL usage store".into());
+        }
+        let connection = PgConnection::open(usage)?;
+        connection.init_resource("CREATE TABLE IF NOT EXISTS media_jobs (
+            public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL,
+            caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL,
+            model TEXT NOT NULL, base_url TEXT NOT NULL, state TEXT NOT NULL, digest TEXT NOT NULL,
+            idempotency_key TEXT, expires_at BIGINT NOT NULL, provider TEXT NOT NULL DEFAULT 'seedance',
+            UNIQUE(caller,idempotency_key)
+        ); CREATE INDEX IF NOT EXISTS media_jobs_expiry ON media_jobs(expires_at);")?;
+        let db = Connection::Postgres(Box::new(connection));
+        Ok(Self {
+            connection: Arc::new(Mutex::new(db)),
+            ttl_secs: config.ttl_secs,
+            shared: true,
+        })
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     pub async fn find(&self, caller: &str, key: &str) -> Result<Option<JobRecord>, JobError> {
@@ -182,8 +219,8 @@ impl JobStore {
         let caller = caller.to_owned();
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
             let conn = connection.lock().map_err(|_| JobError::Unavailable)?;
+            let now = conn.resource_now().map_err(|_| JobError::Unavailable)?;
             conn.query_row(
                 &format!("{SELECT} WHERE caller=?1 AND idempotency_key=?2 AND expires_at>?3"),
                 params![caller, key, now],
@@ -201,8 +238,8 @@ impl JobStore {
         let caller = caller.to_owned();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
-            let now = now()?;
             let conn = connection.lock().map_err(|_| JobError::Unavailable)?;
+            let now = conn.resource_now().map_err(|_| JobError::Unavailable)?;
             conn.query_row(
                 &format!("{SELECT} WHERE caller=?1 AND public_id=?2 AND expires_at>?3"),
                 params![caller, id, now],
@@ -242,9 +279,10 @@ impl JobStore {
         let connection = Arc::clone(&self.connection);
         let ttl = self.ttl_secs;
         tokio::task::spawn_blocking(move || {
-            let now = now()?; let expiry = now.checked_add(i64::try_from(ttl).map_err(|_| JobError::Unavailable)?).ok_or(JobError::Unavailable)?;
             let mut conn = connection.lock().map_err(|_| JobError::Unavailable)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| JobError::Unavailable)?;
+            let now = tx.resource_now().map_err(|_| JobError::Unavailable)?;
+            let expiry = now.checked_add(i64::try_from(ttl).map_err(|_| JobError::Unavailable)?).ok_or(JobError::Unavailable)?;
             if let Some(key) = &key {
                 let existing = tx.query_row(&format!("{SELECT} WHERE caller=?1 AND idempotency_key=?2 AND expires_at>?3"), params![binding.caller,key,now], row).optional().map_err(|_| JobError::Unavailable)?;
                 if let Some(existing) = existing {
@@ -279,8 +317,9 @@ impl JobStore {
         let id = id.to_owned();
         let upstream_id = upstream_id.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let now = now()?; let mut conn = connection.lock().map_err(|_| JobError::Unavailable)?;
+            let mut conn = connection.lock().map_err(|_| JobError::Unavailable)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| JobError::Unavailable)?;
+            let now = tx.resource_now().map_err(|_| JobError::Unavailable)?;
             let existing = tx.query_row(&format!("{SELECT} WHERE caller=?1 AND public_id=?2 AND expires_at>?3"), params![caller,id,now], row).optional().map_err(|_| JobError::Unavailable)?.ok_or(JobError::Conflict)?;
             match (existing.state, upstream_id.as_deref()) {
                 (JobState::Assigned, Some(upstream)) if existing.binding.upstream_id == upstream => return Ok(()),

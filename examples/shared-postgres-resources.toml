@@ -1,0 +1,59 @@
+listen = "127.0.0.1:8080"
+
+[distributed_traffic]
+url_env = "SLUICE_REDIS_URL"
+namespace = "sluice-postgres-resources"
+node_id = "gateway-a"
+
+[usage]
+backend = "postgres"
+postgres_url_env = "SLUICE_USAGE_POSTGRES_URL"
+
+[response_store]
+shared_postgres = true
+ttl_secs = 86400
+
+[gemini_cache]
+shared_postgres = true
+ttl_secs = 86400
+
+[media_jobs]
+shared_postgres = true
+ttl_secs = 86400
+
+[models]
+chat = [{ upstream = "chat", model = "chat-model" }]
+gemini = [{ upstream = "gemini", model = "gemini-model" }]
+video = [{ upstream = "video", model = "video-model" }]
+
+[upstreams.chat]
+base_url = "https://chat.example/v1"
+accounts = { primary = "SLUICE_CHAT_KEY" }
+
+[upstreams.chat.models.chat-model]
+protocols = ["responses", "responses_websocket"]
+inputs = ["text"]
+tools = true
+streaming = true
+
+[upstreams.gemini]
+base_url = "https://gemini.example/v1beta"
+accounts = { primary = "SLUICE_GEMINI_KEY" }
+
+[upstreams.gemini.models.gemini-model]
+protocols = ["gemini"]
+inputs = ["text"]
+tools = true
+streaming = true
+
+[upstreams.video]
+base_url = "https://video.example/api/v3"
+accounts = { primary = "SLUICE_VIDEO_KEY" }
+
+[upstreams.video.models.video-model]
+protocols = ["video_jobs"]
+inputs = ["text"]
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["chat", "gemini", "video"]

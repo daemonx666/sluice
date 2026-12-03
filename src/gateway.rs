@@ -15,7 +15,7 @@ use crate::{
     prompt_cache::PromptCacheKey,
     protocol::Operation,
     response_context::{ResponseContext, ResponseLocks, valid_public_id},
-    response_store::{ResponseStore, StoredResponse},
+    response_store::{ResourceKind, ResponseStore, StoredResponse},
     routing::{Candidate, NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
     stream,
@@ -106,12 +106,38 @@ impl Gateway {
             .as_ref()
             .map(|cfg| crate::admin_http::AdminAuth::load(cfg, &auth, budget_admin.as_deref()))
             .transpose()?;
+        let open_response_store = |store: &crate::response_store::ResponseStoreConfig,
+                                   kind: ResourceKind| {
+            if store.shared_postgres {
+                let usage = config
+                    .usage
+                    .as_ref()
+                    .ok_or("shared resources require PostgreSQL usage")?;
+                ResponseStore::open_postgres(store, usage, kind)
+            } else {
+                ResponseStore::open(store)
+            }
+        };
         let response_store = config
             .response_store
             .as_ref()
-            .map(ResponseStore::open)
+            .map(|store| open_response_store(store, ResourceKind::Responses))
             .transpose()?;
-        let media_jobs = config.media_jobs.as_ref().map(JobStore::open).transpose()?;
+        let media_jobs = config
+            .media_jobs
+            .as_ref()
+            .map(|store| {
+                if store.shared_postgres {
+                    let usage = config
+                        .usage
+                        .as_ref()
+                        .ok_or("shared resources require PostgreSQL usage")?;
+                    JobStore::open_postgres(store, usage)
+                } else {
+                    JobStore::open(store)
+                }
+            })
+            .transpose()?;
         let artifact_downloader = config
             .media_jobs
             .as_ref()
@@ -121,7 +147,7 @@ impl Gateway {
         let gemini_cache = config
             .gemini_cache
             .as_ref()
-            .map(ResponseStore::open)
+            .map(|store| open_response_store(store, ResourceKind::Gemini))
             .transpose()?;
         let distributed_traffic = config
             .distributed_traffic
@@ -797,8 +823,26 @@ async fn forward(
                 "cached_content_not_found",
             );
         }
-        lease = match timeout_at(deadline, g.response_locks.acquire(id)).await {
-            Ok(lease) => Some(lease),
+        lease = match timeout_at(
+            deadline,
+            g.response_locks.acquire(
+                name,
+                id,
+                g.distributed_traffic
+                    .as_deref()
+                    .filter(|_| store.is_shared()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => Some(lease),
+            Ok(Err(())) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "resource_lease_unavailable",
+                );
+            }
             Err(_) => return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "cache_busy"),
         };
         match timeout_at(deadline, store.lookup(name, id)).await {
@@ -828,8 +872,26 @@ async fn forward(
             return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
         };
         let store = job_store.expect("enabled media jobs");
-        lease = match timeout_at(deadline, g.response_locks.acquire(id)).await {
-            Ok(lease) => Some(lease),
+        lease = match timeout_at(
+            deadline,
+            g.response_locks.acquire(
+                name,
+                id,
+                g.distributed_traffic
+                    .as_deref()
+                    .filter(|_| store.is_shared()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => Some(lease),
+            Ok(Err(())) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "resource_lease_unavailable",
+                );
+            }
             Err(_) => return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "job_busy"),
         };
         let record = match timeout_at(deadline, store.lookup(name, id)).await {
@@ -880,8 +942,26 @@ async fn forward(
             };
             return reject(&mut audit, status, code);
         };
-        lease = match timeout_at(deadline, g.response_locks.acquire(id)).await {
-            Ok(lease) => Some(lease),
+        lease = match timeout_at(
+            deadline,
+            g.response_locks.acquire(
+                name,
+                id,
+                g.distributed_traffic
+                    .as_deref()
+                    .filter(|_| store.is_shared()),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => Some(lease),
+            Ok(Err(())) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "resource_lease_unavailable",
+                );
+            }
             Err(_) => {
                 return reject(
                     &mut audit,
@@ -1422,6 +1502,15 @@ async fn forward(
         } else {
             None
         };
+        if let Some(lease) = &context.lease
+            && !matches!(timeout_at(first_deadline, lease.confirm()).await, Ok(true))
+        {
+            return reject(
+                &mut audit,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "resource_lease_unavailable",
+            );
+        }
         let dispatch_status = match audit
             .persist_dispatch(g.usage.as_ref(), dispatch.digest(), first_deadline)
             .await
@@ -2349,6 +2438,13 @@ async fn complete(
             &mut audit,
             StatusCode::BAD_GATEWAY,
             "invalid_upstream_completion",
+        );
+    }
+    if context.lease.as_ref().is_some_and(|lease| !lease.live()) {
+        return reject(
+            &mut audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "resource_lease_unavailable",
         );
     }
     if let Some((store, binding, _)) = job_reply {

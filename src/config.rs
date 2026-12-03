@@ -339,31 +339,61 @@ impl Config {
                 }
             }
         }
+        let shared_resources = self
+            .response_store
+            .as_ref()
+            .is_some_and(|store| store.shared_postgres)
+            || self
+                .gemini_cache
+                .as_ref()
+                .is_some_and(|cache| cache.shared_postgres)
+            || self
+                .media_jobs
+                .as_ref()
+                .is_some_and(|jobs| jobs.shared_postgres);
+        if shared_resources
+            && !self
+                .usage
+                .as_ref()
+                .is_some_and(crate::usage_store::UsageConfig::postgres_enabled)
+        {
+            return Err("shared resources require PostgreSQL usage".into());
+        }
         if let Some(store) = &self.response_store {
             store.validate()?;
         }
         if let Some(cache) = &self.gemini_cache {
             cache.validate()?;
-            if self.usage.as_ref().is_some_and(|u| u.path == cache.path)
-                || self
-                    .response_store
-                    .as_ref()
-                    .is_some_and(|r| r.path == cache.path)
-                || self
-                    .media_jobs
-                    .as_ref()
-                    .is_some_and(|j| j.path == cache.path)
+            if !cache.shared_postgres
+                && (self.usage.as_ref().is_some_and(|u| u.path == cache.path)
+                    || self
+                        .response_store
+                        .as_ref()
+                        .is_some_and(|r| r.path == cache.path)
+                    || self
+                        .media_jobs
+                        .as_ref()
+                        .is_some_and(|j| j.path == cache.path))
             {
                 return Err("Gemini cache requires a separate SQLite file".into());
             }
         }
         if let Some(jobs) = &self.media_jobs {
             jobs.validate()?;
-            if self.usage.as_ref().is_some_and(|u| u.path == jobs.path)
-                || self
-                    .response_store
+            if jobs.shared_postgres
+                && jobs
+                    .artifact_download
                     .as_ref()
-                    .is_some_and(|r| r.path == jobs.path)
+                    .is_some_and(|download| download.retention.is_some())
+            {
+                return Err("shared media jobs do not support local artifact retention".into());
+            }
+            if !jobs.shared_postgres
+                && (self.usage.as_ref().is_some_and(|u| u.path == jobs.path)
+                    || self
+                        .response_store
+                        .as_ref()
+                        .is_some_and(|r| r.path == jobs.path))
             {
                 return Err("media jobs require a separate SQLite file".into());
             }

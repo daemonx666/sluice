@@ -9,14 +9,14 @@ use std::cell::{RefCell, RefMut};
 const MIGRATION_GATE: &str = "hashtextextended(current_schema()::text, 7214901123142871)";
 const WRITE_GATE: &str = "hashtextextended(current_schema()::text, 7214901123142872)";
 
-pub(super) struct PgConnection {
+pub(crate) struct PgConnection {
     client: RefCell<Option<postgres::Client>>,
     config: UsageConfig,
-    pub(super) authority: String,
+    pub(crate) authority: String,
 }
 
 impl PgConnection {
-    pub(super) fn open(config: &UsageConfig) -> std::result::Result<Self, String> {
+    pub(crate) fn open(config: &UsageConfig) -> std::result::Result<Self, String> {
         let mut client = pg_driver::open_postgres(config)?;
         pg_driver::initialize_postgres(&mut client)?;
         let authority = Self::join(&mut client)?;
@@ -76,7 +76,23 @@ impl PgConnection {
         result
     }
 
-    pub(super) fn ready(&self) -> Result<bool> {
+    pub(crate) fn init_resource(&self, ddl: &str) -> std::result::Result<(), String> {
+        let unavailable = |_| "PostgreSQL resource schema unavailable".to_string();
+        let mut client = self.client().map_err(unavailable)?;
+        let mut tx = client
+            .transaction()
+            .map_err(|_| "PostgreSQL resource schema unavailable".to_string())?;
+        tx.batch_execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(current_schema()::text, 7214901123142875))",
+        ).map_err(|_| "PostgreSQL resource schema lock unavailable".to_string())?;
+        tx.batch_execute(ddl)
+            .map_err(|_| "PostgreSQL resource schema unavailable".to_string())?;
+        pg_driver::verify_resource_schema(&mut tx, ddl)?;
+        tx.commit()
+            .map_err(|_| "PostgreSQL resource schema unavailable".to_string())
+    }
+
+    pub(crate) fn ready(&self) -> Result<bool> {
         let mut client = self.client()?;
         client.query_one(
             "SELECT EXISTS (SELECT 1 FROM sluice_usage_backend WHERE singleton=1 AND version=1 AND uuid=$1) AND NOT pg_is_in_recovery()",
@@ -97,20 +113,20 @@ impl Drop for PgConnection {
     }
 }
 
-pub(super) enum Connection {
+pub(crate) enum Connection {
     Sqlite(rusqlite::Connection),
     Postgres(Box<PgConnection>),
 }
 
 impl Connection {
-    pub(super) fn transaction(&mut self) -> Result<Transaction<'_>> {
+    pub(crate) fn transaction(&mut self) -> Result<Transaction<'_>> {
         match self {
             Self::Sqlite(db) => db.transaction().map(Transaction::Sqlite),
             Self::Postgres(db) => PgTransaction::begin(db, None).map(Transaction::Postgres),
         }
     }
 
-    pub(super) fn transaction_with_behavior(
+    pub(crate) fn transaction_with_behavior(
         &mut self,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
@@ -122,7 +138,7 @@ impl Connection {
         }
     }
 
-    pub(super) fn transaction_for_account(
+    pub(crate) fn transaction_for_account(
         &mut self,
         caller: &str,
         currency: &str,
@@ -150,7 +166,7 @@ impl Connection {
         }
     }
 
-    pub(super) fn dispatch_transaction(&mut self) -> Result<Option<Transaction<'_>>> {
+    pub(crate) fn dispatch_transaction(&mut self) -> Result<Option<Transaction<'_>>> {
         match self {
             Self::Sqlite(_) => Ok(None),
             Self::Postgres(db) => {
@@ -160,7 +176,7 @@ impl Connection {
     }
 }
 
-pub(super) struct PgTransaction<'a> {
+pub(crate) struct PgTransaction<'a> {
     db: &'a PgConnection,
     done: bool,
 }
@@ -205,13 +221,13 @@ impl Drop for PgTransaction<'_> {
     }
 }
 
-pub(super) enum Transaction<'a> {
+pub(crate) enum Transaction<'a> {
     Sqlite(rusqlite::Transaction<'a>),
     Postgres(PgTransaction<'a>),
 }
 
 impl Transaction<'_> {
-    pub(super) fn commit(self) -> Result<()> {
+    pub(crate) fn commit(self) -> Result<()> {
         match self {
             Self::Sqlite(tx) => tx.commit(),
             Self::Postgres(tx) => tx.commit(),
@@ -219,7 +235,7 @@ impl Transaction<'_> {
     }
 }
 
-pub(super) trait Params {
+pub(crate) trait Params {
     fn into_values(self) -> Result<Vec<Value>>;
 }
 
@@ -253,13 +269,13 @@ impl Params for &[&dyn ToSql] {
     }
 }
 
-pub(super) enum Row<'a> {
+pub(crate) enum Row<'a> {
     Sqlite(&'a rusqlite::Row<'a>),
     Postgres(&'a [Value]),
 }
 
 impl Row<'_> {
-    pub(super) fn get<I: TryInto<usize>, T: FromSql>(&self, index: I) -> Result<T> {
+    pub(crate) fn get<I: TryInto<usize>, T: FromSql>(&self, index: I) -> Result<T> {
         let index = index.try_into().map_err(|_| Error::InvalidColumnIndex(0))?;
         match self {
             Self::Sqlite(row) => row.get(index),
@@ -277,7 +293,7 @@ impl Row<'_> {
     }
 }
 
-pub(super) enum QuerySource<'a> {
+pub(crate) enum QuerySource<'a> {
     Sqlite(&'a rusqlite::Connection),
     Postgres(&'a PgConnection, bool),
 }
@@ -293,13 +309,13 @@ impl QuerySource<'_> {
     }
 }
 
-pub(super) enum Statement<'a> {
+pub(crate) enum Statement<'a> {
     Sqlite(rusqlite::Statement<'a>),
     Postgres(&'a PgConnection, bool, String),
 }
 
 impl Statement<'_> {
-    pub(super) fn execute(&mut self, params: impl Params) -> Result<usize> {
+    pub(crate) fn execute(&mut self, params: impl Params) -> Result<usize> {
         let values = params.into_values()?;
         match self {
             Self::Sqlite(stmt) => stmt.execute(rusqlite::params_from_iter(values)),
@@ -310,7 +326,7 @@ impl Statement<'_> {
         }
     }
 
-    pub(super) fn query_map<T>(
+    pub(crate) fn query_map<T>(
         &mut self,
         params: impl Params,
         mut map: impl FnMut(&Row<'_>) -> Result<T>,
@@ -334,8 +350,22 @@ impl Statement<'_> {
     }
 }
 
-pub(super) trait Queries {
+pub(crate) trait Queries {
     fn source(&self) -> QuerySource<'_>;
+
+    fn resource_now(&self) -> Result<i64> {
+        if self.is_postgres() {
+            self.query_row(
+                "SELECT floor(extract(epoch from clock_timestamp()))::bigint",
+                rusqlite::params![],
+                |row| row.get(0),
+            )
+        } else {
+            crate::auth::unix_seconds()
+                .and_then(|seconds| i64::try_from(seconds).ok())
+                .ok_or(Error::InvalidQuery)
+        }
+    }
 
     fn is_postgres(&self) -> bool {
         matches!(self.source(), QuerySource::Postgres(..))
