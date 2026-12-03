@@ -33,6 +33,9 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTEMPTS: usize = 4;
 const TOTAL: Duration = Duration::from_secs(90);
 const FIRST: Duration = Duration::from_secs(10);
+const IMAGE_FIRST: Duration = Duration::from_secs(120);
+const IMAGE_TOTAL: Duration = Duration::from_secs(180);
+const MAX_IMAGE_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Gateway {
     pub(crate) config: Config,
@@ -243,6 +246,14 @@ pub async fn rerank(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Rerank, None).await
 }
 
+pub async fn image_generate(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::ImageGenerate, None).await
+}
+
+pub async fn speech(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Speech, None).await
+}
+
 pub async fn responses(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Responses, None).await
 }
@@ -298,7 +309,12 @@ async fn forward(
 ) -> Response {
     let mut audit = Audit::new();
     audit.protocol = operation.protocol();
-    let deadline = Instant::now() + TOTAL;
+    let (first_timeout, total_timeout) = if operation == Operation::ImageGenerate {
+        (IMAGE_FIRST, IMAGE_TOTAL)
+    } else {
+        (FIRST, TOTAL)
+    };
+    let deadline = Instant::now() + total_timeout;
     let key_header = match operation.protocol() {
         Protocol::Messages => Some("x-api-key"),
         Protocol::Gemini => Some("x-goog-api-key"),
@@ -495,7 +511,9 @@ async fn forward(
         match timeout_at(deadline, store.reserve()).await {
             Ok(Ok(permit)) => {
                 audit.reserve_usage(permit);
-                if operation.is_billable() {
+                if operation.is_billable()
+                    && !matches!(operation, Operation::ImageGenerate | Operation::Speech)
+                {
                     audit.enable_pricing(g.pricing.clone());
                 }
             }
@@ -590,7 +608,7 @@ async fn forward(
             operation
         };
         let base_url = &g.config.upstreams[&candidate.upstream].base_url;
-        let first_deadline = deadline.min(Instant::now() + FIRST);
+        let first_deadline = deadline.min(Instant::now() + first_timeout);
         let resource_id = context
             .previous
             .as_ref()
@@ -623,6 +641,8 @@ async fn forward(
             header::ACCEPT,
             if streaming {
                 "text/event-stream"
+            } else if operation == Operation::Speech {
+                "audio/*, application/octet-stream"
             } else {
                 "application/json"
             },
@@ -886,6 +906,54 @@ async fn complete(
             ),
         };
     }
+    if operation == Operation::Speech {
+        let Some(content_type) = stream::audio_content_type(response.headers()) else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_audio_content_type",
+            );
+        };
+        let id = audit.id.clone();
+        return match stream::relay_audio(
+            response,
+            audit,
+            deadline,
+            first_deadline,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(body) => tagged(
+                (
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (
+                            header::CACHE_CONTROL,
+                            header::HeaderValue::from_static("no-store"),
+                        ),
+                        (
+                            header::X_CONTENT_TYPE_OPTIONS,
+                            header::HeaderValue::from_static("nosniff"),
+                        ),
+                    ],
+                    body,
+                )
+                    .into_response(),
+                &id,
+            ),
+            Err((mut audit, status)) => reject(
+                &mut audit,
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                "upstream_audio_failed",
+            ),
+        };
+    }
+    let max_bytes = if operation == Operation::ImageGenerate {
+        MAX_IMAGE_REPLY_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    };
     let mut data = Vec::new();
     loop {
         let until = if data.is_empty() {
@@ -894,7 +962,7 @@ async fn complete(
             deadline
         };
         match timeout_at(until, response.chunk()).await {
-            Ok(Ok(Some(chunk))) if data.len().saturating_add(chunk.len()) <= MAX_RESPONSE_BYTES => {
+            Ok(Ok(Some(chunk))) if data.len().saturating_add(chunk.len()) <= max_bytes => {
                 if !chunk.is_empty() {
                     audit.first_byte();
                 }

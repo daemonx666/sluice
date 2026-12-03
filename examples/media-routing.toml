@@ -1,0 +1,25 @@
+listen = "127.0.0.1:8787"
+
+[upstreams.media]
+base_url = "https://api.openai.com/v1"
+
+[upstreams.media.accounts]
+primary = "SLUICE_OPENAI_KEY"
+
+[upstreams.media.models."gpt-image-2.6-flare"]
+protocols = ["images"]
+
+[upstreams.media.models.gpt-4o-mini-tts]
+protocols = ["audio_speech"]
+
+[[models.team-images]]
+upstream = "media"
+model = "gpt-image-2.6-flare"
+
+[[models.team-speech]]
+upstream = "media"
+model = "gpt-4o-mini-tts"
+
+[callers.app]
+key_env = "SLUICE_APP_KEY"
+models = ["team-images", "team-speech"]

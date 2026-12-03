@@ -6,6 +6,8 @@ pub enum Operation {
     Chat,
     Embeddings,
     Rerank,
+    ImageGenerate,
+    Speech,
     Responses,
     ResponsesCount,
     ResponsesGet,
@@ -24,6 +26,8 @@ impl Operation {
             Self::Chat
                 | Self::Embeddings
                 | Self::Rerank
+                | Self::ImageGenerate
+                | Self::Speech
                 | Self::Responses
                 | Self::Messages
                 | Self::GeminiGenerate
@@ -36,6 +40,8 @@ impl Operation {
             Self::Chat => Protocol::ChatCompletions,
             Self::Embeddings => Protocol::Embeddings,
             Self::Rerank => Protocol::Rerank,
+            Self::ImageGenerate => Protocol::Images,
+            Self::Speech => Protocol::AudioSpeech,
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 Protocol::Responses
             }
@@ -58,6 +64,12 @@ impl Operation {
                 }
                 Self::Rerank => {
                     segments.push("rerank");
+                }
+                Self::ImageGenerate => {
+                    segments.extend(["images", "generations"]);
+                }
+                Self::Speech => {
+                    segments.extend(["audio", "speech"]);
                 }
                 Self::Responses => {
                     segments.push("responses");
@@ -117,10 +129,12 @@ impl Operation {
 
     pub fn streaming(self, input: &Value) -> Option<bool> {
         match self {
-            Self::Embeddings | Self::Rerank => match input.get("stream") {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
-                _ => None,
-            },
+            Self::Embeddings | Self::Rerank | Self::ImageGenerate | Self::Speech => {
+                match input.get("stream") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
+                    _ => None,
+                }
+            }
             Self::GeminiStream => Some(true),
             Self::GeminiGenerate
             | Self::GeminiCount
@@ -153,6 +167,19 @@ impl Operation {
                 }
                 _ => false,
             },
+            Self::ImageGenerate => {
+                body.get("prompt").is_some_and(text)
+                    && body
+                        .get("partial_images")
+                        .is_none_or(|v| v.is_null() || v.as_u64() == Some(0))
+            }
+            Self::Speech => {
+                body.get("input").is_some_and(text)
+                    && body.get("voice").is_some_and(text)
+                    && body
+                        .get("stream_format")
+                        .is_none_or(|v| v.is_null() || v.as_str() == Some("audio"))
+            }
             Self::Rerank => {
                 body.get("query").is_some_and(text)
                     && body
@@ -190,6 +217,24 @@ impl Operation {
         }
         match self {
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
+            Self::ImageGenerate => {
+                object.get("created").and_then(Value::as_u64).is_some()
+                    && object
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            !items.is_empty()
+                                && items.iter().all(|item| {
+                                    item.is_object()
+                                        && ["b64_json", "url"].iter().any(|key| {
+                                            item.get(*key)
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|s| !s.is_empty())
+                                        })
+                                })
+                        })
+            }
+            Self::Speech => false,
             Self::Embeddings => {
                 object.get("object").and_then(Value::as_str) == Some("list")
                     && object
@@ -268,7 +313,8 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
-            Self::Chat | Self::Embeddings => value.get("usage"),
+            Self::Chat | Self::Embeddings | Self::ImageGenerate => value.get("usage"),
+            Self::Speech => None,
             Self::Rerank => value.pointer("/meta/billed_units"),
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 value
@@ -284,6 +330,12 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
+            Self::Speech => return None,
+            Self::ImageGenerate => (
+                number("input_tokens"),
+                number("output_tokens"),
+                number("total_tokens"),
+            ),
             Self::Embeddings => {
                 let input = number("prompt_tokens");
                 (input, input.map(|_| 0), number("total_tokens"))
@@ -341,7 +393,9 @@ impl Operation {
                 .and_then(Value::as_u64),
             Protocol::Messages => number("cache_read_input_tokens"),
             Protocol::Gemini => number("cachedContentTokenCount"),
-            Protocol::Embeddings | Protocol::Rerank => None,
+            Protocol::Embeddings | Protocol::Rerank | Protocol::Images | Protocol::AudioSpeech => {
+                None
+            }
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -425,7 +479,9 @@ impl Operation {
                         })
                     })
             }
-            Self::Chat | Self::Embeddings | Self::Rerank => false,
+            Self::Chat | Self::Embeddings | Self::Rerank | Self::ImageGenerate | Self::Speech => {
+                false
+            }
         }
     }
 }
@@ -529,6 +585,42 @@ mod tests {
         );
         assert_eq!(
             Operation::Rerank.usage(&json!({"meta":{"billed_units":{"search_units":1}}})),
+            None
+        );
+    }
+    #[test]
+    fn synchronous_media_validation_and_usage() {
+        assert!(Operation::ImageGenerate.valid_request(&json!({"prompt":"a"})));
+        assert!(!Operation::ImageGenerate.valid_request(&json!({"prompt":"a","partial_images":1})));
+        assert_eq!(
+            Operation::ImageGenerate.streaming(&json!({"stream":true})),
+            None
+        );
+        assert!(Operation::ImageGenerate.valid_reply(
+            &json!({"created":1,"data":[{"b64_json":"YWJj","revised_prompt":"hello"}]})
+        ));
+        assert!(
+            Operation::ImageGenerate
+                .valid_reply(&json!({"created":1,"data":[{"url":"https://example.test/image"}]}))
+        );
+        assert!(!Operation::ImageGenerate.valid_reply(&json!({"created":1,"data":[{}]})));
+        assert_eq!(
+            Operation::ImageGenerate.usage(&json!({"usage":{"total_tokens":9}})),
+            Some(json!({"total_tokens":9}))
+        );
+        assert_eq!(
+            Operation::ImageGenerate
+                .usage(&json!({"usage":{"input_tokens":4,"output_tokens":5,"total_tokens":9}})),
+            Some(json!({"prompt_tokens":4,"completion_tokens":5,"total_tokens":9}))
+        );
+        assert!(Operation::Speech.valid_request(&json!({"input":"hello","voice":"alloy"})));
+        assert!(!Operation::Speech.valid_request(&json!({"input":"hello","voice":{"id":"v"}})));
+        assert!(
+            !Operation::Speech
+                .valid_request(&json!({"input":"hello","voice":"alloy","stream_format":"sse"}))
+        );
+        assert_eq!(
+            Operation::Speech.usage(&json!({"usage":{"input_tokens":1}})),
             None
         );
     }

@@ -8,6 +8,8 @@ pub enum Protocol {
     ChatCompletions,
     Embeddings,
     Rerank,
+    Images,
+    AudioSpeech,
     Responses,
     Messages,
     Gemini,
@@ -19,6 +21,8 @@ impl Protocol {
             Self::ChatCompletions => "chat_completions",
             Self::Embeddings => "embeddings",
             Self::Rerank => "rerank",
+            Self::Images => "images",
+            Self::AudioSpeech => "audio_speech",
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
@@ -127,7 +131,10 @@ impl Requirements {
                                     })
                             }),
                             Protocol::ChatCompletions => true,
-                            Protocol::Embeddings | Protocol::Rerank => false,
+                            Protocol::Embeddings
+                            | Protocol::Rerank
+                            | Protocol::Images
+                            | Protocol::AudioSpeech => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -138,7 +145,7 @@ impl Requirements {
             }
         }
         match protocol {
-            Protocol::Embeddings | Protocol::Rerank => {
+            Protocol::Embeddings | Protocol::Rerank | Protocol::Images | Protocol::AudioSpeech => {
                 result.inputs.insert(Input::Text);
             }
             Protocol::Responses => {

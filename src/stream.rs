@@ -1,7 +1,10 @@
 use crate::{bridge::BridgeStream, protocol::Operation, response_context::ResponseContext};
 use std::{io, time::Duration};
 
-use axum::body::Body;
+use axum::{
+    body::Body,
+    http::{HeaderMap, HeaderValue, header},
+};
 use bytes::Bytes;
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
@@ -366,6 +369,105 @@ pub async fn relay_bridged(
             match reader.next(deadline,&mut audit).await {
                 Ok(event) => next=event,
                 Err(error) => { audit.finish(stream_error_status(&error),"stream_error"); yield Err(error); break; }
+            }
+        }
+    };
+    Ok(Body::from_stream(stream))
+}
+
+pub fn audio_content_type(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let kind = value
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        kind.as_str(),
+        "audio/mpeg"
+            | "audio/mp3"
+            | "audio/ogg"
+            | "audio/opus"
+            | "audio/aac"
+            | "audio/mp4"
+            | "audio/flac"
+            | "audio/x-flac"
+            | "audio/wav"
+            | "audio/wave"
+            | "audio/x-wav"
+            | "audio/vnd.wave"
+            | "audio/pcm"
+            | "audio/l16"
+            | "application/ogg"
+            | "application/octet-stream"
+    )
+    .then(|| value.clone())
+}
+
+async fn audio_chunk(
+    response: &mut reqwest::Response,
+    deadline: Instant,
+) -> io::Result<Option<Bytes>> {
+    loop {
+        let chunk = timeout_at(deadline, response.chunk())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream audio timed out"))?
+            .map_err(|_| io::Error::other("upstream audio failed"))?;
+        match chunk {
+            Some(chunk) if chunk.is_empty() => continue,
+            chunk => return Ok(chunk),
+        }
+    }
+}
+
+pub async fn relay_audio(
+    mut response: reqwest::Response,
+    mut audit: crate::audit::Audit,
+    deadline: Instant,
+    first_deadline: Instant,
+    max_bytes: usize,
+) -> Result<Body, (Box<crate::audit::Audit>, u16)> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > max_bytes as u64)
+    {
+        return Err((Box::new(audit), 502));
+    }
+    let first = match audio_chunk(&mut response, first_deadline).await {
+        Ok(Some(bytes)) if bytes.len() <= max_bytes => bytes,
+        Ok(_) => return Err((Box::new(audit), 502)),
+        Err(error) => return Err((Box::new(audit), stream_error_status(&error))),
+    };
+    audit.first_byte();
+    let stream = async_stream::stream! {
+        let mut remaining = max_bytes - first.len();
+        yield Ok::<Bytes, io::Error>(first);
+        loop {
+            match audio_chunk(&mut response, deadline.min(Instant::now() + IDLE_TIMEOUT)).await {
+                Ok(Some(bytes)) if bytes.len() <= remaining => {
+                    remaining -= bytes.len();
+                    yield Ok(bytes);
+                }
+                Ok(None) => {
+                    audit.finish(200, "success");
+                    break;
+                }
+                Ok(Some(_)) => {
+                    audit.finish(502, "audio_too_large");
+                    yield Err(io::Error::new(io::ErrorKind::InvalidData, "upstream audio too large"));
+                    break;
+                }
+                Err(error) => {
+                    audit.finish(stream_error_status(&error), "audio_stream_error");
+                    yield Err(error);
+                    break;
+                }
             }
         }
     };

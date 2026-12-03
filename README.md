@@ -56,6 +56,12 @@ ttl_secs = 86400
 
 向量和重排共用调用方权限、账号池、流控和预算。仅按上游显式计量的输入 Token 估算。只返回搜索单元的重排请求保留原响应，Token 费用未知，预算可按现有对账 API 结算。模型报价应与对应供应商计费单位一致。
 
+### 同步图片与语音
+
+`POST /v1/images/generations` 使用 `images` 能力，返回上游 JSON 内的 base64 或图片地址。网关允许等待首字节最多 120 秒，整次请求限 180 秒，响应上限 32 MiB。`POST /v1/audio/speech` 使用 `audio_speech` 能力，允许内置语音名称；音频按字节转发，上限 16 MiB，下载结束和取消均释放在途名额。SSE、自定义语音资源和文件上传分别接入。[完整配置](examples/media-routing.toml)
+
+图片 Token 用量按上游提供的字段记录。图片和语音继续执行预算预留，媒体费用需按对应供应商计价后对账。
+
 ## 模型路由与账号恢复
 
 [双上游配置示例](examples/model-routing.toml)将一个公开别名映射到两个目标。两者健康时，普通文本请求按 3∶1 分流；工具调用、流式或图片请求只发往声明了对应能力的目标。所有别名继续共用上游账号池。
@@ -211,6 +217,7 @@ python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0
 /tmp/sluice-openai-sdk-venv/bin/python tests/openai_client.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/vector_api.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/media_api.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

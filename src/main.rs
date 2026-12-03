@@ -72,6 +72,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/embeddings", post(gateway::embeddings))
         .route("/v1/rerank", post(gateway::rerank))
         .route("/v2/rerank", post(gateway::rerank))
+        .route("/v1/images/generations", post(gateway::image_generate))
+        .route("/v1/audio/speech", post(gateway::speech))
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))
         .route(
