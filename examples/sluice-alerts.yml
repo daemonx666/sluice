@@ -40,7 +40,7 @@ groups:
       - alert: SluiceUpstreamAccountProblem
         expr: |
           max by (job, cluster, reason)
-            (sluice_upstream_accounts_problem{job="sluice",reason=~"credential_rejected|quota_exhausted|probe_unhealthy"}) > 0
+            (sluice_upstream_accounts_problem{job="sluice",reason=~"credential_rejected|quota_exhausted|probe_unhealthy|qualification_blocked"}) > 0
         for: 1m
         labels:
           severity: warning

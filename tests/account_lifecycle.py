@@ -57,6 +57,11 @@ class Upstream(BaseHTTPRequestHandler):
             return self.respond(429, {"error": "limited"})
         if action == "temporary":
             return self.respond(503, {"error": "temporary"})
+        if self.path == "/v1/entitlement":
+            plan = self.server.state["plan"]
+            if plan is None:
+                return self.respond(503, {"error": "temporary"})
+            return self.respond(200, {"subscription": {"tier": plan}})
         if self.path == "/v1/models":
             models = [] if action == "empty_catalog" else [{"id": "discovered-model"}]
             return self.respond(200, {"data": models})
@@ -101,7 +106,7 @@ class AccountLifecycle(unittest.TestCase):
         self.key = self.root / "upstream.key"
         self.key.write_text(OLD)
         self.config_path = self.root / "sluice.toml"
-        self.state = {"lock": threading.Lock(), "calls": [], "probe": {}, "chat": {},
+        self.state = {"lock": threading.Lock(), "calls": [], "probe": {}, "chat": {}, "plan": "trial",
                       "old_arrived": threading.Event(), "release_old": threading.Event()}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         self.server.daemon_threads = True
@@ -129,7 +134,7 @@ class AccountLifecycle(unittest.TestCase):
                 self.proc.kill()
                 self.proc.wait(timeout=3)
 
-    def config(self, enabled=True, probe=True, env_account=False, management=False, quota_pointer=False, probe_template=False):
+    def config(self, enabled=True, probe=True, env_account=False, management=False, quota_pointer=False, probe_template=False, qualification=False):
         address = self.server.server_address[1]
         account = '"TEST_LIFECYCLE_OLD"' if env_account else (
             '{ enabled = ' + str(enabled).lower() + ', key_file = ' + json.dumps(str(self.key)) + ' }')
@@ -140,6 +145,14 @@ class AccountLifecycle(unittest.TestCase):
             probe_config = 'probe_template = "account-check"\n' + probe_config.replace(
                 "[upstreams.primary.probe]", "[probe_templates.account-check]"
             )
+        if qualification:
+            probe_config += '''
+[upstreams.primary.probe.qualification]
+path = "entitlement"
+pointer = "/subscription/tier"
+expected = "pro"
+valid_secs = 3
+'''
         management_config = '''
 [management.admins.viewer]
 role = "viewer"
@@ -267,6 +280,35 @@ models = ["chat", "backup"]
         discovery, accounts = snapshot()
         self.assertEqual(discovery["a"]["configured_only"], ["actual-model"])
         self.assertIsNone(accounts["a"]["quota_remaining"])
+
+    def test_required_subscription_qualification_blocks_dispatch_until_verified(self):
+        self.start(management=True, qualification=True)
+        headers = {"Authorization": "Bearer " + VIEWER}
+
+        def qualification():
+            status, result = self.request("GET", "/admin/v1/status", headers=headers)
+            self.assertEqual(status, 200, result)
+            account = next(row for row in json.loads(result)["accounts"] if row["account"] == "a")
+            return account["qualification"]
+
+        self.wait_for(lambda: qualification() == "denied", "ineligible provider account")
+        status, metrics = self.request("GET", "/admin/v1/metrics", headers=headers)
+        self.assertEqual(status, 200)
+        self.assertIn(b'sluice_upstream_accounts_problem{reason="qualification_blocked"} 1\n', metrics)
+        self.assertEqual(self.chat(), 503)
+        self.assertEqual(self.calls("POST", OLD), [])
+        self.state["plan"] = "pro"
+        self.wait_for(lambda: qualification() == "qualified", "qualified provider account")
+        self.assertEqual(self.chat(), 200)
+        self.assertEqual(len(self.calls("POST", OLD)), 1)
+
+        self.state["plan"] = None
+        self.wait_for(lambda: qualification() == "expired", "qualification cache expiry")
+        self.assertEqual(self.chat(), 503)
+        self.assertEqual(len(self.calls("POST", OLD)), 1)
+        self.state["plan"] = "pro"
+        self.wait_for(lambda: qualification() == "qualified", "qualification recovery")
+        self.assertEqual(self.chat(), 200)
 
     def test_disabled_account_has_no_probe_or_forward_and_can_be_enabled(self):
         self.start(enabled=False)

@@ -63,6 +63,8 @@ struct Account {
     generation: Option<String>,
     rejected: bool,
     exhausted: bool,
+    qualification_ttl: Option<Duration>,
+    qualification_result: Option<(bool, Instant)>,
     probe_version: u64,
     last_probe: Option<&'static str>,
     models: Vec<String>,
@@ -144,6 +146,7 @@ impl Upstream {
             account.credential.is_some()
                 && !account.rejected
                 && !account.exhausted
+                && account.qualified_for_request(now)
                 && !account.cooldown.is_some_and(|c| c.active(now))
                 && !tried
                     .iter()
@@ -183,6 +186,11 @@ impl Upstream {
             .all(|a| a.credential.is_none() || a.rejected)
         {
             return Err("credentials_rejected");
+        }
+        if self.accounts.iter().all(|account| {
+            account.credential.is_none() || account.rejected || !account.qualified_for_request(now)
+        }) {
+            return Err("account_not_qualified");
         }
         if self.accounts.iter().any(|a| a.exhausted) {
             return Err("account_quota_exhausted");
@@ -676,6 +684,7 @@ accounts = { c = "unused" }
             crate::probe::ProbeResult::Healthy {
                 models: vec!["m1".into()],
                 remaining: Some(2.0),
+                qualified: None,
             },
         );
         assert!(!routing.probe_current(&snapshot));
@@ -693,7 +702,10 @@ accounts = { c = "unused" }
         let selected = routing.probe_candidates("first").remove(0);
         routing.apply_probe(
             &selected,
-            crate::probe::ProbeResult::Exhausted { models: vec![] },
+            crate::probe::ProbeResult::Exhausted {
+                models: vec![],
+                qualified: None,
+            },
         );
         let snapshot = routing.probe_candidates("first").remove(0);
         routing.apply_probe(&snapshot, crate::probe::ProbeResult::Temporary);
@@ -704,6 +716,7 @@ accounts = { c = "unused" }
             crate::probe::ProbeResult::Healthy {
                 models: vec![],
                 remaining: Some(1.0),
+                qualified: None,
             },
         );
         assert!(routing.dispatchable(&selected));
@@ -910,7 +923,8 @@ accounts = { c = "unused" }
             &old,
             crate::probe::ProbeResult::Healthy {
                 models: vec![],
-                remaining: None
+                remaining: None,
+                qualified: None,
             }
         ));
     }

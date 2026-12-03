@@ -115,7 +115,11 @@ function render(data) {
   show("config-pending", data.config_pending);
   const unavailable = data.accounts.filter((account) => account.state !== "available").length;
   text("summary", `${data.accounts.length} 个账号 · ${unavailable} 个不可用`);
-  rows("#accounts", data.accounts, (a) => [a.account, a.upstream, a.state, a.probe, a.quota_remaining, a.models.join("、")], 6);
+  const qualification = { pending: "资格待确认", denied: "资格不符", expired: "资格已过期" };
+  rows("#accounts", data.accounts, (a) => [
+    a.account, a.upstream, a.state === "qualification_blocked" ? qualification[a.qualification] : a.state,
+    a.probe, a.quota_remaining, a.models.join("、"),
+  ], 6);
   const discovery = data.model_discovery.filter((account) => account.state !== "disabled");
   const formats = { fresh: "已采集", stale: "上次样本", unobserved: "未采集" };
   rows("#model-discovery", discovery, (account) => [

@@ -34,6 +34,39 @@ pub struct ProbeConfig {
     pub quota_path: Option<String>,
     #[serde(default)]
     pub quota_remaining_pointer: Option<String>,
+    pub qualification: Option<QualificationConfig>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct QualificationConfig {
+    path: String,
+    pointer: String,
+    expected: Option<String>,
+    pub valid_secs: u64,
+}
+
+impl QualificationConfig {
+    fn validate(&self) -> bool {
+        valid_path(&self.path)
+            && valid_json_pointer(&self.pointer)
+            && (1..=604_800).contains(&self.valid_secs)
+            && self.expected.as_deref().is_none_or(|value| {
+                !value.is_empty()
+                    && value.len() <= 256
+                    && value.trim() == value
+                    && !value.chars().any(char::is_control)
+            })
+    }
+
+    fn parse(&self, body: &[u8]) -> Option<bool> {
+        let document: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let value = document.pointer(&self.pointer)?;
+        match self.expected.as_deref() {
+            Some(expected) => value.as_str().map(|known| known == expected),
+            None => value.as_bool(),
+        }
+    }
 }
 
 fn default_models_path() -> String {
@@ -53,17 +86,24 @@ impl ProbeConfig {
         if self
             .quota_remaining_pointer
             .as_deref()
-            .is_some_and(|pointer| self.quota_path.is_none() || !valid_quota_pointer(pointer))
+            .is_some_and(|pointer| self.quota_path.is_none() || !valid_json_pointer(pointer))
         {
             return Err(
                 "quota_remaining_pointer requires quota_path and a valid JSON pointer".into(),
             );
         }
+        if self
+            .qualification
+            .as_ref()
+            .is_some_and(|settings| !settings.validate())
+        {
+            return Err("invalid probe qualification".into());
+        }
         Ok(())
     }
 }
 
-fn valid_quota_pointer(pointer: &str) -> bool {
+fn valid_json_pointer(pointer: &str) -> bool {
     pointer.starts_with('/')
         && pointer.len() <= 512
         && !pointer.chars().any(char::is_control)
@@ -86,18 +126,30 @@ fn valid_path(path: &str) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct QualificationSample {
+    pub qualified: bool,
+    pub unix_seconds: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeResult {
     Healthy {
         models: Vec<String>,
         remaining: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualified: Option<QualificationSample>,
     },
     Rejected,
     QuotaUnavailable {
         models: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualified: Option<QualificationSample>,
     },
     Exhausted {
         models: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualified: Option<QualificationSample>,
     },
     Temporary,
     RateLimited {
@@ -253,21 +305,41 @@ async fn probe(
         },
         Err(result) => return result,
     };
-    let remaining = if let Some(path) = &config.quota_path {
-        let body = match get(g, candidate, base_url, path, false).await {
-            Ok(body) => body,
-            Err(ProbeResult::Temporary) => return ProbeResult::QuotaUnavailable { models },
+    let qualified = if let Some(qualification) = &config.qualification {
+        match get(g, candidate, base_url, &qualification.path, false).await {
+            Ok(body) => qualification.parse(&body).and_then(|qualified| {
+                Some(QualificationSample {
+                    qualified,
+                    unix_seconds: crate::auth::unix_seconds()?,
+                })
+            }),
+            Err(ProbeResult::Temporary) => None,
             Err(result) => return result,
-        };
-        match parse_quota(&body, config.quota_remaining_pointer.as_deref()) {
-            Some(0.0) => return ProbeResult::Exhausted { models },
-            Some(value) => Some(value),
-            None => return ProbeResult::QuotaUnavailable { models },
         }
     } else {
         None
     };
-    ProbeResult::Healthy { models, remaining }
+    let remaining = if let Some(path) = &config.quota_path {
+        let body = match get(g, candidate, base_url, path, false).await {
+            Ok(body) => body,
+            Err(ProbeResult::Temporary) => {
+                return ProbeResult::QuotaUnavailable { models, qualified };
+            }
+            Err(result) => return result,
+        };
+        match parse_quota(&body, config.quota_remaining_pointer.as_deref()) {
+            Some(0.0) => return ProbeResult::Exhausted { models, qualified },
+            Some(value) => Some(value),
+            None => return ProbeResult::QuotaUnavailable { models, qualified },
+        }
+    } else {
+        None
+    };
+    ProbeResult::Healthy {
+        models,
+        remaining,
+        qualified,
+    }
 }
 
 async fn get(
@@ -434,6 +506,19 @@ mod tests {
         }
     }
     #[test]
+    fn qualification_accepts_explicit_boolean_or_configured_subscription_value() {
+        let mut config: QualificationConfig =
+            toml::from_str("path='account'\npointer='/plan'\nvalid_secs=30").unwrap();
+        assert!(config.validate());
+        assert_eq!(config.parse(br#"{"plan":false}"#), Some(false));
+        assert_eq!(config.parse(br#"{"plan":"pro"}"#), None);
+        config.expected = Some("pro".into());
+        assert_eq!(config.parse(br#"{"plan":"pro"}"#), Some(true));
+        assert_eq!(config.parse(br#"{"plan":"trial"}"#), Some(false));
+        assert_eq!(config.parse(br#"{"error":"unavailable"}"#), None);
+    }
+
+    #[test]
     fn bounded_models_and_quota_are_validated() {
         assert_eq!(
             parse_models(br#"{"data":[{"id":"a"},{"id":"a"},{"id":"b"}]}"#),
@@ -443,9 +528,9 @@ mod tests {
         assert_eq!(parse_quota(br#"{"remaining":0}"#, None), Some(0.0));
         assert!(parse_quota(br#"{"remaining":-1}"#, None).is_none());
         assert!(parse_quota(br#"{"remaining":"10"}"#, None).is_none());
-        assert!(valid_quota_pointer("/quota/balance~1credits"));
-        assert!(!valid_quota_pointer("/quota/~2"));
-        assert!(!valid_quota_pointer("quota/remaining"));
+        assert!(valid_json_pointer("/quota/balance~1credits"));
+        assert!(!valid_json_pointer("/quota/~2"));
+        assert!(!valid_json_pointer("quota/remaining"));
         let nested = br#"{"quota":{"balance/credits":2.5,"string":"10"}}"#;
         assert_eq!(
             parse_quota(nested, Some("/quota/balance~1credits")),

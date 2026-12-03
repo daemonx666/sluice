@@ -544,7 +544,8 @@ streaming = true
     def test_rejected_account_problem_gauge_uses_only_fixed_reason_labels(self):
         port = self.ports[0]
         before = self.metrics(port)
-        for reason in ("credential_rejected", "quota_exhausted", "probe_unhealthy"):
+        reasons = {"credential_rejected", "quota_exhausted", "probe_unhealthy", "qualification_blocked"}
+        for reason in reasons:
             self.assertRegex(before, r'(?m)^sluice_upstream_accounts_problem\{reason="' + reason + r'"\}\s+0(?:\.0+)?\s*$')
         self.server.actions["Bearer " + ACCOUNT] = "unauthorized"
         status, _, raw = self.chat(port, "caller-model")
@@ -552,11 +553,10 @@ streaming = true
         metrics = self.metrics(port)
         self.assertRegex(metrics, r'(?m)^sluice_upstream_accounts_problem\{reason="credential_rejected"\}\s+1(?:\.0+)?\s*$')
         samples = [line for line in metrics.splitlines() if line.startswith("sluice_upstream_accounts_problem{")]
-        self.assertEqual(len(samples), 3)
-        self.assertEqual({re.search(r'reason="([^"]+)"', line).group(1) for line in samples},
-                         {"credential_rejected", "quota_exhausted", "probe_unhealthy"})
+        self.assertEqual(len(samples), len(reasons))
+        self.assertEqual({re.search(r'reason="([^"]+)"', line).group(1) for line in samples}, reasons)
         for line in samples:
-            self.assertRegex(line, r'^sluice_upstream_accounts_problem\{reason="(?:credential_rejected|quota_exhausted|probe_unhealthy)"\}\s+[0-9.]+$')
+            self.assertRegex(line, r'^sluice_upstream_accounts_problem\{reason="(?:credential_rejected|quota_exhausted|probe_unhealthy|qualification_blocked)"\}\s+[0-9.]+$')
             for secret in (CALLER, LIMITED, ACCOUNT, ACCOUNT_B, VIEWER):
                 self.assertNotIn(secret, line)
 

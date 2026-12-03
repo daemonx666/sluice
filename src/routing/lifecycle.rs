@@ -17,6 +17,7 @@ pub struct AccountStatus {
     pub models: Vec<String>,
     pub model_sample_age_seconds: Option<u64>,
     pub quota_remaining: Option<f64>,
+    pub qualification: Option<&'static str>,
 }
 
 impl Account {
@@ -27,6 +28,8 @@ impl Account {
             generation: None,
             rejected: false,
             exhausted: false,
+            qualification_ttl: None,
+            qualification_result: None,
             probe_version: 0,
             last_probe: None,
             models: Vec::new(),
@@ -35,6 +38,21 @@ impl Account {
             cooldown: None,
         }
     }
+    fn qualification_status(&self, now: Instant) -> Option<&'static str> {
+        self.qualification_ttl
+            .map(|_| match self.qualification_result {
+                None => "pending",
+                Some((false, _)) => "denied",
+                Some((true, until)) if until > now => "qualified",
+                Some((true, _)) => "expired",
+            })
+    }
+
+    pub(super) fn qualified_for_request(&self, now: Instant) -> bool {
+        self.qualification_status(now)
+            .is_none_or(|status| status == "qualified")
+    }
+
     pub(super) fn candidate(&self, upstream: &str, model: &str) -> Option<Candidate> {
         Some(Candidate {
             upstream: upstream.into(),
@@ -74,6 +92,11 @@ pub(super) fn load_accounts(
                 .map(Arc::new);
             let mut account = Account::new(id, cred);
             account.generation = upstream.credential_generations.get(id).cloned();
+            account.qualification_ttl = upstream
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.qualification.as_ref())
+                .map(|config| super::Duration::from_secs(config.valid_secs));
             Ok(account)
         })
         .collect()
@@ -168,6 +191,8 @@ impl Routing {
                     "disabled"
                 } else if account.rejected {
                     "rejected"
+                } else if !account.qualified_for_request(now) {
+                    "qualification_blocked"
                 } else if account.exhausted {
                     "exhausted"
                 } else if pool.cooldown.is_some_and(|v| v.active(now))
@@ -187,6 +212,7 @@ impl Routing {
                         .model_sample_at
                         .map(|at| now.saturating_duration_since(at).as_secs()),
                     quota_remaining: account.quota_remaining,
+                    qualification: account.qualification_status(now),
                 });
             }
         }
@@ -216,6 +242,7 @@ impl Routing {
                 a.matches(c)
                     && !a.rejected
                     && !a.exhausted
+                    && a.qualified_for_request(now)
                     && !a.cooldown.is_some_and(|v| v.active(now))
             })
     }
@@ -243,21 +270,27 @@ impl Routing {
         if a.probe_version != c.probe_version || a.rejected {
             return false;
         }
-        let (outcome, models, remaining) = match result {
-            ProbeResult::Healthy { models, remaining } => {
+        let (outcome, models, remaining, qualified) = match result {
+            ProbeResult::Healthy {
+                models,
+                remaining,
+                qualified,
+            } => {
                 a.exhausted = false;
-                ("healthy", Some(models), remaining)
+                ("healthy", Some(models), remaining, qualified)
             }
-            ProbeResult::Exhausted { models } => {
+            ProbeResult::Exhausted { models, qualified } => {
                 a.exhausted = true;
-                ("exhausted", Some(models), Some(0.0))
+                ("exhausted", Some(models), Some(0.0), qualified)
             }
             ProbeResult::Rejected => {
                 a.rejected = true;
-                ("rejected", None, None)
+                ("rejected", None, None, None)
             }
-            ProbeResult::Temporary => ("temporary", None, None),
-            ProbeResult::QuotaUnavailable { models } => ("quota_unavailable", Some(models), None),
+            ProbeResult::Temporary => ("temporary", None, None, None),
+            ProbeResult::QuotaUnavailable { models, qualified } => {
+                ("quota_unavailable", Some(models), None, qualified)
+            }
             ProbeResult::RateLimited { scope, duration } => {
                 let cooldown = Instant::now()
                     .checked_add(duration)
@@ -267,11 +300,24 @@ impl Routing {
                     Scope::Upstream => &mut pool.cooldown,
                 };
                 *slot = Some(slot.map_or(cooldown, |previous| previous.longer(cooldown)));
-                ("rate_limited", None, None)
+                ("rate_limited", None, None, None)
             }
         };
         a.probe_version = a.probe_version.wrapping_add(1);
         a.quota_remaining = remaining;
+        if let (Some(sample), Some(ttl), Some(wall_now)) =
+            (qualified, a.qualification_ttl, crate::auth::unix_seconds())
+            && sample.unix_seconds <= wall_now.saturating_add(5)
+        {
+            let now = Instant::now();
+            let previous = a.qualification_status(now);
+            let age = super::Duration::from_secs(wall_now.saturating_sub(sample.unix_seconds));
+            a.qualification_result = Some((sample.qualified, now + ttl.saturating_sub(age)));
+            let current = a.qualification_status(now);
+            if previous != current {
+                tracing::info!(event="account_qualification",upstream=%c.upstream,account=%c.account,previous,current);
+            }
+        }
         if let Some(mut models) = models {
             a.model_sample_at = Some(Instant::now());
             models.sort_unstable();

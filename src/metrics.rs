@@ -167,11 +167,13 @@ pub fn render(
     let mut rejected = 0;
     let mut exhausted = 0;
     let mut unhealthy = 0;
+    let mut qualification_blocked = 0;
     for account in accounts {
         match account.state {
             "rejected" => rejected += 1,
             "exhausted" => exhausted += 1,
             "disabled" => {}
+            "qualification_blocked" => qualification_blocked += 1,
             _ if matches!(
                 account.probe,
                 Some("temporary" | "rate_limited" | "quota_unavailable")
@@ -187,6 +189,7 @@ pub fn render(
         ("credential_rejected", rejected),
         ("quota_exhausted", exhausted),
         ("probe_unhealthy", unhealthy),
+        ("qualification_blocked", qualification_blocked),
     ] {
         let _ = writeln!(
             out,

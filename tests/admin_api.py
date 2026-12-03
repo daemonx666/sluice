@@ -199,9 +199,8 @@ key_env = "MANAGEMENT_OPERATOR_KEY"
         for name in ("sluice_cluster_state_available", "sluice_cluster_config_drift", "sluice_cluster_active_nodes"):
             self.assertNotIn(name, metrics)
         samples = [line for line in metrics.splitlines() if line.startswith("sluice_upstream_accounts_problem{")]
-        self.assertEqual(len(samples), 3)
-        for reason in ("credential_rejected", "quota_exhausted", "probe_unhealthy"):
-            self.assertIn('sluice_upstream_accounts_problem{reason="' + reason + '"} 0', samples)
+        reasons = ("credential_rejected", "quota_exhausted", "probe_unhealthy", "qualification_blocked")
+        self.assertCountEqual(samples, [f'sluice_upstream_accounts_problem{{reason="{reason}"}} 0' for reason in reasons])
         for secret in (VIEWER, OPERATOR, CALLER_A, CALLER_B, ACCOUNT_A, ACCOUNT_B):
             self.assertNotIn(secret, metrics)
 
