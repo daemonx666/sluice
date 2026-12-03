@@ -50,6 +50,10 @@ ttl_secs = 86400
 
 使用 `store: true` 创建可续聊的响应。后续传回 Sluice 返回的 `resp_sluice_…` 作为 `previous_response_id`，并使用同一调用方 Key 和模型别名。也可通过 `GET /v1/responses/{id}` 查询，或通过 `DELETE /v1/responses/{id}` 删除。过期、已删除、未知或其他调用方所有的标识返回 404。续聊、查询和删除固定使用原账号，原账号暂不可用时返回 503。运维可轮换同一账号的凭证，迁移到不同的供应商身份时应使用新的账号 ID。网关原样转发 `store` 字段。仅当配置了 SQLite 且请求显式指定 `store: true`，网关才登记本地映射；其余请求由供应商决定是否保存，无法通过 Sluice 的资源接口续接或查询。映射的有效期还受上游实际留存时间约束。
 
+### Responses WebSocket
+
+`GET /v1/responses` 使用调用方 Bearer Key 升级，第一条 `response.create` 声明模型别名。上游模型须声明 `responses_websocket` 及流式能力。按 `stream_id` 保留原生流和函数事件，同一连接支持通过公开响应 ID 续接。显式 `store: false` 的响应标识仅在当前连接有效；开启 `response_store` 后，可通过 `store: true` 在新连接或 HTTP Responses 中续接。连接到首选账号后保持该账号，关闭后释放并发名额。[配置示例](examples/responses-websocket.toml) · [Responses WebSocket 协议](https://developers.openai.com/api/docs/guides/websocket-mode)
+
 ### 向量与重排
 
 `POST /v1/embeddings` 支持 OpenAI SDK，保留字符串、Token 数组和 float/base64 编码。模型需声明 `embeddings`。Cohere V2 重排使用 `POST /v2/rerank` 或 `POST /v1/rerank`，共用 `rerank` 能力及响应格式。上游 `base_url` 带目标版本（Cohere 为 `https://api.cohere.com/v2`），网关追加操作路径。[完整配置](examples/vector-routing.toml)
@@ -245,6 +249,7 @@ python3 -B tests/video_jobs.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/realtime_ws.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/gemini_cache.py
 python3 -B tests/tool_cache.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/responses_ws.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

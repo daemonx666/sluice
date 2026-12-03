@@ -16,6 +16,8 @@ pub enum Protocol {
     VideoJobs,
     Realtime,
     Responses,
+    #[serde(rename = "responses_websocket")]
+    ResponsesWebSocket,
     Messages,
     Gemini,
 }
@@ -34,6 +36,7 @@ impl Protocol {
             Self::VideoJobs => "video_jobs",
             Self::Realtime => "realtime",
             Self::Responses => "responses",
+            Self::ResponsesWebSocket => "responses_websocket",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
         }
@@ -104,6 +107,12 @@ impl Requirements {
         self.protocol
     }
 
+    pub fn responses_websocket(body: &Value) -> Self {
+        let mut requirements = Self::native(Protocol::Responses, body, true);
+        requirements.protocol = Protocol::ResponsesWebSocket;
+        requirements
+    }
+
     pub fn native(protocol: Protocol, body: &Value, streaming: bool) -> Self {
         if protocol == Protocol::ChatCompletions {
             return Self::chat(body, streaming);
@@ -127,7 +136,7 @@ impl Requirements {
                 Some(tools) => {
                     for tool in tools {
                         let supported = match protocol {
-                            Protocol::Responses => {
+                            Protocol::Responses | Protocol::ResponsesWebSocket => {
                                 tool.get("type").and_then(Value::as_str) == Some("function")
                             }
                             Protocol::Messages => tool.is_object() && tool.get("type").is_none(),
@@ -204,7 +213,7 @@ impl Requirements {
                     }
                 }
             }
-            Protocol::Responses => {
+            Protocol::Responses | Protocol::ResponsesWebSocket => {
                 if let Some(instructions) = body.get("instructions") {
                     result.text_value(instructions);
                 }
@@ -629,5 +638,28 @@ mod tests {
         profile.streaming = false;
         assert_eq!(req.mismatch(&profile), Some("unsupported_streaming"));
         assert_eq!(req.mismatch_optional(None), Some("unsupported_protocol"));
+    }
+    #[test]
+    fn responses_websocket_requires_separate_profile_and_streaming() {
+        let body = json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test"}]}],"tools":[{"type":"function","name":"f"}]});
+        let req = Requirements::responses_websocket(&body);
+        let http_profile = full_profile(Protocol::Responses);
+        let mut ws_profile = full_profile(Protocol::ResponsesWebSocket);
+        assert_eq!(req.mismatch(&http_profile), Some("unsupported_protocol"));
+        assert_eq!(req.mismatch(&ws_profile), None);
+        ws_profile.streaming = false;
+        assert_eq!(req.mismatch(&ws_profile), Some("unsupported_streaming"));
+        ws_profile.streaming = true;
+        ws_profile.inputs.remove(&Input::Image);
+        assert_eq!(req.mismatch(&ws_profile), Some("unsupported_input"));
+        let direct = Requirements::native(Protocol::ResponsesWebSocket, &body, true);
+        assert_eq!(
+            direct.mismatch(&full_profile(Protocol::ResponsesWebSocket)),
+            None
+        );
+        assert_eq!(
+            serde_json::to_string(&Protocol::ResponsesWebSocket).unwrap(),
+            "\"responses_websocket\""
+        );
     }
 }

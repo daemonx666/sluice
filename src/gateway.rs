@@ -1,5 +1,6 @@
 pub(crate) mod cache;
 pub(crate) mod realtime;
+pub(crate) mod responses_socket;
 
 use crate::{
     audit::Audit,

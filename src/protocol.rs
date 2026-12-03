@@ -757,7 +757,7 @@ impl Operation {
             Protocol::ChatCompletions => source
                 .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(Value::as_u64),
-            Protocol::Responses => source
+            Protocol::Responses | Protocol::ResponsesWebSocket => source
                 .pointer("/input_tokens_details/cached_tokens")
                 .and_then(Value::as_u64),
             Protocol::Messages => number("cache_read_input_tokens"),

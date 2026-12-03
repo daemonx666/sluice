@@ -1,0 +1,28 @@
+listen = "127.0.0.1:8787"
+
+[response_store]
+path = "./responses.sqlite"
+ttl_secs = 86400
+
+[upstreams.openai]
+base_url = "https://api.openai.com/v1"
+
+[upstreams.openai.accounts]
+primary = "SLUICE_OPENAI_KEY"
+
+[upstreams.openai.models."gpt-5.6"]
+protocols = ["responses", "responses_websocket"]
+inputs = ["text", "image"]
+tools = true
+streaming = true
+
+[[models.team-responses]]
+upstream = "openai"
+model = "gpt-5.6"
+
+[callers.app]
+key_env = "SLUICE_APP_KEY"
+models = ["team-responses"]
+
+[traffic.models.team-responses]
+max_concurrent = 4

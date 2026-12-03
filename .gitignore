@@ -7,3 +7,6 @@
 /gemini-cache.sqlite
 /gemini-cache.sqlite-wal
 /gemini-cache.sqlite-shm
+/responses.sqlite
+/responses.sqlite-wal
+/responses.sqlite-shm

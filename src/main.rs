@@ -19,6 +19,7 @@ mod protocol;
 mod realtime_transport;
 mod response_context;
 mod response_store;
+mod responses_ws_transport;
 mod routing;
 mod routing_policy;
 mod stream;
@@ -96,7 +97,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "/v1/media/jobs/{job_id}/artifact",
             get(gateway::job_artifact),
         )
-        .route("/v1/responses", post(gateway::responses))
+        .route(
+            "/v1/responses",
+            get(gateway::responses_socket::upgrade).post(gateway::responses),
+        )
         .route("/v1/responses/input_tokens", post(gateway::responses_count))
         .route(
             "/v1/responses/{response_id}",

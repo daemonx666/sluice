@@ -4,10 +4,10 @@ use super::{
 };
 use crate::{
     audit::Audit,
-    capabilities::Requirements,
+    capabilities::{Profile, Requirements},
     protocol::Operation,
     realtime_transport::{self, ConnectError, MAX_FRAME_BYTES},
-    routing::{RouteRequest, Scope},
+    routing::{Candidate, RouteRequest, Scope},
 };
 use axum::{
     extract::{OriginalUri, State, ws::WebSocketUpgrade},
@@ -60,46 +60,81 @@ pub async fn upgrade(
         session: None,
         pinned: None,
     };
+    let Connected {
+        socket,
+        audit,
+        candidate,
+        profile,
+    } = match connect_upstream(&g, &route, audit, Operation::Realtime, deadline).await {
+        Ok(connected) => connected,
+        Err(response) => return *response,
+    };
+    let id = audit.id.clone();
+    let cancellation = g.realtime_cancel.clone();
+    let token = g.realtime_tasks.token();
+    let response = ws
+            .max_frame_size(MAX_FRAME_BYTES)
+            .max_message_size(MAX_FRAME_BYTES)
+            .max_write_buffer_size(MAX_FRAME_BYTES * 2)
+            .on_upgrade(move |client| async move {
+                let _token = token;
+                tokio::select! {
+                    _ = cancellation.cancelled() => {}
+                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model) => {}
+                }
+            });
+    tagged(response, &id)
+}
+
+pub(super) struct Connected {
+    pub socket: realtime_transport::Upstream,
+    pub audit: Audit,
+    pub candidate: Candidate,
+    pub profile: Profile,
+}
+
+pub(super) async fn connect_upstream(
+    g: &Gateway,
+    route: &RouteRequest<'_>,
+    mut audit: Audit,
+    operation: Operation,
+    deadline: Instant,
+) -> Result<Connected, Box<Response>> {
     if let Some(store) = &g.usage {
         match timeout_at(deadline, store.reserve()).await {
             Ok(Ok(permit)) => audit.reserve_usage(permit),
             _ => {
-                return reject(
+                return Err(Box::new(reject(
                     &mut audit,
                     StatusCode::SERVICE_UNAVAILABLE,
                     "usage_store_unavailable",
-                );
+                )));
             }
         }
     }
     let mut tried = HashSet::new();
     let mut reserved_budget = false;
     while tried.len() < MAX_ATTEMPTS && Instant::now() < deadline {
-        let candidate = match next_candidate(&g, &route, &tried, &mut audit) {
-            Ok(candidate) => candidate,
-            Err(response) => return *response,
-        };
+        let candidate = next_candidate(g, route, &tried, &mut audit)?;
         if !reserved_budget {
-            if let Err(response) = reserve_caller_budget(&g, &mut audit, deadline).await {
-                return *response;
-            }
+            reserve_caller_budget(g, &mut audit, deadline).await?;
             reserved_budget = true;
         }
         start_attempt(&mut audit, &mut tried, &candidate);
         let upstream = &g.config.upstreams[&candidate.upstream];
-        let Some(endpoint) = Operation::Realtime.path(&upstream.base_url, &candidate.model) else {
-            return reject(
+        let Some(endpoint) = operation.path(&upstream.base_url, &candidate.model) else {
+            return Err(Box::new(reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,
                 "invalid_upstream_request",
-            );
+            )));
         };
         let Ok(mut request) = g.client.get(endpoint).build() else {
-            return reject(
+            return Err(Box::new(reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,
                 "invalid_upstream_request",
-            );
+            )));
         };
         let first_deadline = deadline.min(Instant::now() + FIRST);
         match timeout_at(
@@ -148,11 +183,11 @@ pub async fn upgrade(
             }
             Err(ConnectError::Timeout) => {
                 audit.attempt("realtime_connect_timeout", 504, None);
-                return reject(
+                return Err(Box::new(reject(
                     &mut audit,
                     StatusCode::GATEWAY_TIMEOUT,
                     "realtime_connect_timeout",
-                );
+                )));
             }
             Err(ConnectError::Transport) => {
                 g.routing
@@ -162,11 +197,11 @@ pub async fn upgrade(
             }
             Err(ConnectError::Status(status)) => {
                 audit.attempt("realtime_upstream_rejected", status.as_u16(), None);
-                return reject(
+                return Err(Box::new(reject(
                     &mut audit,
                     StatusCode::BAD_GATEWAY,
                     "realtime_upstream_rejected",
-                );
+                )));
             }
         };
         candidate
@@ -175,25 +210,16 @@ pub async fn upgrade(
             .await;
         audit.attempt("realtime_connected", 101, None);
         let profile = upstream.models[&candidate.model].clone();
-        let id = audit.id.clone();
-        let cancellation = g.realtime_cancel.clone();
-        let token = g.realtime_tasks.token();
-        let response = ws
-            .max_frame_size(MAX_FRAME_BYTES)
-            .max_message_size(MAX_FRAME_BYTES)
-            .max_write_buffer_size(MAX_FRAME_BYTES * 2)
-            .on_upgrade(move |client| async move {
-                let _token = token;
-                tokio::select! {
-                    _ = cancellation.cancelled() => {}
-                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model) => {}
-                }
-            });
-        return tagged(response, &id);
+        return Ok(Connected {
+            socket,
+            audit,
+            candidate,
+            profile,
+        });
     }
-    reject(
+    Err(Box::new(reject(
         &mut audit,
         StatusCode::SERVICE_UNAVAILABLE,
         "no_available_upstream",
-    )
+    )))
 }

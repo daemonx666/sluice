@@ -1,0 +1,559 @@
+use crate::{
+    audit::Audit,
+    capabilities::{Profile, Requirements},
+    prompt_cache::PromptCacheKey,
+    protocol::Operation,
+    realtime_transport::{MAX_FRAME_BYTES, Upstream},
+    response_store::{ResponseStore, StoredResponse},
+    routing::Candidate,
+};
+use axum::extract::ws::{Message as ClientMessage, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::Message;
+
+const MAX_IDS: usize = 1024;
+const TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(120);
+const TOTAL: Duration = Duration::from_secs(30 * 60);
+
+pub struct Scope {
+    pub profile: Profile,
+    pub alias: String,
+    pub candidate: Candidate,
+    pub base_url: String,
+    pub store: Option<ResponseStore>,
+    pub previous: Option<StoredResponse>,
+}
+
+struct Entry {
+    binding: StoredResponse,
+    lane: String,
+    persist: bool,
+    done: bool,
+}
+struct Pending {
+    persist: bool,
+    parent: Option<String>,
+}
+struct State {
+    by_raw: HashMap<String, Entry>,
+    by_public: HashMap<String, String>,
+    pending: HashMap<String, Pending>,
+    calls: HashSet<String>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            by_raw: HashMap::new(),
+            by_public: HashMap::new(),
+            pending: HashMap::new(),
+            calls: HashSet::new(),
+        }
+    }
+    fn add(&mut self, entry: Entry) -> Result<(), ()> {
+        if self.by_raw.len() >= MAX_IDS
+            || self.by_raw.contains_key(&entry.binding.upstream_id)
+            || self.by_public.contains_key(&entry.binding.public_id)
+        {
+            return Err(());
+        }
+        self.by_public.insert(
+            entry.binding.public_id.clone(),
+            entry.binding.upstream_id.clone(),
+        );
+        self.by_raw.insert(entry.binding.upstream_id.clone(), entry);
+        Ok(())
+    }
+}
+
+fn lane(value: &Value) -> Result<String, ()> {
+    match value.get("stream_id") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s))
+            if !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control) =>
+        {
+            Ok(s.clone())
+        }
+        _ => Err(()),
+    }
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
+}
+fn raw_parent(
+    value: &mut Value,
+    state: &State,
+    expected_lane: Option<&str>,
+) -> Result<Option<String>, ()> {
+    let Some(parent) = value.get("previous_response_id").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = state
+        .by_public
+        .get(parent.as_str().ok_or(())?)
+        .ok_or(())?
+        .clone();
+    let entry = state.by_raw.get(&raw).ok_or(())?;
+    if expected_lane.is_some_and(|lane| entry.lane != lane) {
+        return Err(());
+    }
+    value["previous_response_id"] = Value::String(raw.clone());
+    Ok(Some(raw))
+}
+fn allowed_request(value: &Value, profile: &Profile) -> bool {
+    if Operation::Responses.external_context(value) {
+        return false;
+    }
+    let requirements =
+        if value.get("input").is_none() && value.get("generate") == Some(&Value::Bool(false)) {
+            let mut warmup = value.clone();
+            warmup["input"] = json!([]);
+            Requirements::responses_websocket(&warmup)
+        } else {
+            Requirements::responses_websocket(value)
+        };
+    requirements.mismatch(profile).is_none()
+}
+
+pub fn valid_first(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("response.create")
+        && lane(value).is_ok()
+        && value.get("stream").is_none()
+        && !Operation::Responses.external_context(value)
+        && value
+            .get("input")
+            .is_none_or(|input| valid_input_refs(input, &HashSet::new()))
+}
+
+fn valid_input_refs(value: &Value, calls: &HashSet<String>) -> bool {
+    match value {
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            if matches!(kind, Some("reasoning" | "item_reference"))
+                || map.contains_key("previous_response_id")
+                || map.contains_key("response_id")
+            {
+                return false;
+            }
+            if matches!(kind, Some("function_call" | "function_call_output"))
+                && !map
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| calls.contains(id))
+            {
+                return false;
+            }
+            if map.contains_key("id")
+                && matches!(
+                    kind,
+                    Some("message" | "function_call" | "function_call_output" | "reasoning")
+                )
+            {
+                return false;
+            }
+            map.values().all(|value| valid_input_refs(value, calls))
+        }
+        Value::Array(items) => items.iter().all(|value| valid_input_refs(value, calls)),
+        _ => true,
+    }
+}
+fn record_calls(value: &Value, calls: &mut HashSet<String>) -> Result<(), ()> {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("function_call")
+                && let Some(id) = map.get("call_id").and_then(Value::as_str)
+            {
+                if !valid_id(id) || (calls.len() >= MAX_IDS && !calls.contains(id)) {
+                    return Err(());
+                }
+                calls.insert(id.to_owned());
+            }
+            for value in map.values() {
+                record_calls(value, calls)?;
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                record_calls(value, calls)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn prepare(value: &mut Value, state: &mut State, scope: &Scope, caller: &str) -> Result<(), ()> {
+    if !value.is_object() || value.to_string().len() > MAX_FRAME_BYTES {
+        return Err(());
+    }
+    let kind = value.get("type").and_then(Value::as_str).ok_or(())?;
+    match kind {
+        "response.create" => {
+            if value.get("stream").is_some()
+                || value
+                    .get("background")
+                    .is_some_and(|v| v != false && !v.is_null())
+            {
+                return Err(());
+            }
+            let lane = lane(value)?;
+            if state.pending.len() >= MAX_IDS
+                || state.pending.contains_key(&lane)
+                || value.get("model").and_then(Value::as_str) != Some(&scope.alias)
+                || !allowed_request(value, &scope.profile)
+                || value
+                    .get("input")
+                    .is_some_and(|input| !valid_input_refs(input, &state.calls))
+            {
+                return Err(());
+            }
+            let persist = match value.get("store") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(v)) => *v,
+                _ => return Err(()),
+            };
+            if persist && scope.store.is_none() {
+                return Err(());
+            }
+            let parent = raw_parent(value, state, None)?;
+            let cache = PromptCacheKey::take(Operation::Responses, value)?;
+            if let Some(cache) = cache {
+                cache.apply(
+                    value,
+                    Operation::Responses,
+                    caller,
+                    &scope.alias,
+                    &scope.candidate,
+                );
+            }
+            value["model"] = json!(scope.candidate.model);
+            state.pending.insert(lane, Pending { persist, parent });
+        }
+        "response.steer" => {
+            if value.as_object().is_none_or(|v| {
+                v.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "type" | "previous_response_id" | "input" | "stream_id"
+                    )
+                })
+            }) {
+                return Err(());
+            }
+            let expected = value.get("stream_id").map(|_| lane(value)).transpose()?;
+            let parent = raw_parent(value, state, expected.as_deref())?.ok_or(())?;
+            if state.by_raw.get(&parent).is_none_or(|e| e.done)
+                || !allowed_request(value, &scope.profile)
+                || value
+                    .get("input")
+                    .is_some_and(|input| !valid_input_refs(input, &state.calls))
+            {
+                return Err(());
+            }
+        }
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+fn rewrite_refs(value: &mut Value, state: &State) -> Result<(), ()> {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if matches!(key.as_str(), "response_id" | "previous_response_id")
+                    && !value.is_null()
+                {
+                    let raw = value.as_str().ok_or(())?;
+                    let entry = state.by_raw.get(raw).ok_or(())?;
+                    *value = json!(entry.binding.public_id);
+                } else {
+                    rewrite_refs(value, state)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_refs(item, state)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct Usage {
+    prompt: u64,
+    output: u64,
+    total: u64,
+    cached: u64,
+    valid: bool,
+    cache_valid: bool,
+    count: usize,
+}
+impl Usage {
+    fn new() -> Self {
+        Self {
+            prompt: 0,
+            output: 0,
+            total: 0,
+            cached: 0,
+            valid: true,
+            cache_valid: true,
+            count: 0,
+        }
+    }
+    fn add(&mut self, value: &Value) {
+        self.count += 1;
+        if let Some(v) = Operation::Responses.usage(value) {
+            let totals = v
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .zip(v.get("completion_tokens").and_then(Value::as_u64))
+                .zip(v.get("total_tokens").and_then(Value::as_u64));
+            if let Some(((p, o), t)) = totals.and_then(|((p, o), t)| {
+                self.prompt
+                    .checked_add(p)
+                    .zip(self.output.checked_add(o))
+                    .zip(self.total.checked_add(t))
+            }) {
+                self.prompt = p;
+                self.output = o;
+                self.total = t;
+            } else {
+                self.valid = false;
+            }
+            if let Some(cached) = v
+                .get("cached_input_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|n| self.cached.checked_add(n))
+            {
+                self.cached = cached;
+            } else {
+                self.cache_valid = false;
+            }
+        } else {
+            self.valid = false;
+        }
+    }
+    fn apply(&self, audit: &mut Audit, state: &State) {
+        if self.count > 0
+            && self.valid
+            && state.pending.is_empty()
+            && state
+                .by_raw
+                .values()
+                .all(|v| v.done || v.binding.public_id.is_empty())
+        {
+            let mut value = json!({"prompt_tokens":self.prompt,"completion_tokens":self.output,"total_tokens":self.total});
+            if self.cache_valid {
+                value["cached_input_tokens"] = json!(self.cached);
+            }
+            audit.usage(&value);
+        }
+    }
+}
+
+async fn server_event(
+    value: &mut Value,
+    state: &mut State,
+    scope: &Scope,
+    caller: &str,
+    usage: &mut Usage,
+) -> Result<(), ()> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(())?
+        .to_owned();
+    if kind == "response.created" {
+        let lane = lane(value)?;
+        let raw = value
+            .pointer("/response/id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_id(id))
+            .ok_or(())?
+            .to_owned();
+        let previous = value
+            .pointer("/response/previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let pending = state.pending.remove(&lane);
+        let persist = if let Some(pending) = pending {
+            if previous != pending.parent && previous.is_some() {
+                return Err(());
+            }
+            pending.persist
+        } else {
+            let previous = previous
+                .as_ref()
+                .and_then(|id| state.by_raw.get(id))
+                .filter(|e| e.lane == lane)
+                .ok_or(())?;
+            previous.persist
+        };
+        let binding = StoredResponse {
+            public_id: format!("resp_sluice_{}", uuid::Uuid::new_v4().simple()),
+            upstream_id: raw.clone(),
+            caller: caller.into(),
+            alias: scope.alias.clone(),
+            upstream: scope.candidate.upstream.clone(),
+            account: scope.candidate.account.clone(),
+            model: scope.candidate.model.clone(),
+            base_url: scope.base_url.clone(),
+        };
+        if state.by_raw.len() >= MAX_IDS || state.by_raw.contains_key(&raw) {
+            return Err(());
+        }
+        if persist {
+            let store = scope.store.as_ref().ok_or(())?;
+            timeout(TIMEOUT, store.insert(binding.clone()))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+        }
+        state.add(Entry {
+            binding,
+            lane,
+            persist,
+            done: false,
+        })?;
+    }
+    if matches!(
+        kind.as_str(),
+        "response.completed" | "response.incomplete" | "response.failed"
+    ) {
+        let raw = value
+            .pointer("/response/id")
+            .and_then(Value::as_str)
+            .ok_or(())?;
+        let entry = state.by_raw.get_mut(raw).ok_or(())?;
+        if entry.done {
+            return Err(());
+        }
+        entry.done = true;
+        usage.add(value);
+    }
+    record_calls(value, &mut state.calls)?;
+    if kind == "error" {
+        if let Ok(lane) = lane(value) {
+            state.pending.remove(&lane);
+        }
+        usage.valid = false;
+    }
+    if let Some(error) = value.get_mut("error") {
+        *error = json!({"type":"server_error","code":"upstream_responses_websocket_error","message":"upstream Responses WebSocket error"});
+    }
+    if let Some(error) = value.pointer_mut("/response/error")
+        && !error.is_null()
+    {
+        *error = json!({"code":"upstream_response_failed","message":"upstream response failed"});
+    }
+    if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
+        if let Some(raw) = response.get("id").and_then(Value::as_str) {
+            response["id"] = json!(state.by_raw.get(raw).ok_or(())?.binding.public_id);
+        }
+        if response.get("model").is_some() {
+            response["model"] = json!(scope.alias);
+        }
+    }
+    rewrite_refs(value, state)
+}
+
+pub async fn relay(
+    mut client: WebSocket,
+    mut upstream: Upstream,
+    mut audit: Audit,
+    scope: Scope,
+    mut first: Value,
+) {
+    let mut state = State::new();
+    if let Some(previous) = scope.previous.clone() {
+        let ok = previous.caller == audit.caller
+            && previous.alias == scope.alias
+            && previous.upstream == scope.candidate.upstream
+            && previous.account == scope.candidate.account
+            && previous.model == scope.candidate.model
+            && previous.base_url == scope.base_url;
+        let initial_lane = lane(&first).unwrap_or_default();
+        if !ok
+            || state
+                .add(Entry {
+                    binding: previous,
+                    lane: initial_lane,
+                    persist: true,
+                    done: true,
+                })
+                .is_err()
+        {
+            audit.finish(400, "responses_ws_invalid_context");
+            return;
+        }
+    }
+    if prepare(&mut first, &mut state, &scope, &audit.caller).is_err() {
+        audit.finish(400, "responses_ws_invalid_event");
+        return;
+    }
+    if !matches!(
+        timeout(
+            TIMEOUT,
+            upstream.send(Message::Text(first.to_string().into()))
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        audit.finish(502, "responses_ws_upstream_error");
+        return;
+    }
+    let mut usage = Usage::new();
+    let deadline = Instant::now() + TOTAL;
+    let mut activity = Instant::now() + IDLE;
+    let mut outcome = (200, "responses_ws_closed");
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline.min(activity)) => { outcome=(200,"responses_ws_timeout"); break; }
+            incoming=client.next() => {
+                let Some(Ok(message))=incoming else { break; };
+                activity=Instant::now()+IDLE;
+                let output=match message {
+                    ClientMessage::Text(text) => {
+                        if text.len()>MAX_FRAME_BYTES { outcome=(400,"responses_ws_invalid_event"); break; }
+                        let Ok(mut value)=serde_json::from_str::<Value>(&text) else { outcome=(400,"responses_ws_invalid_event"); break; };
+                        if prepare(&mut value,&mut state,&scope,&audit.caller).is_err() { outcome=(400,"responses_ws_invalid_event"); break; }
+                        Message::Text(value.to_string().into())
+                    }
+                    ClientMessage::Ping(v)=>Message::Ping(v), ClientMessage::Pong(v)=>Message::Pong(v), ClientMessage::Close(_)=>break,
+                    ClientMessage::Binary(_)=>{outcome=(400,"responses_ws_invalid_event");break;}
+                };
+                if !matches!(timeout_at(deadline.min(Instant::now()+TIMEOUT),upstream.send(output)).await,Ok(Ok(()))) { outcome=(502,"responses_ws_upstream_error"); break; }
+            }
+            incoming=upstream.next() => {
+                let output=match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.len()>MAX_FRAME_BYTES {outcome=(502,"responses_ws_upstream_error");break;}
+                        let Ok(mut value)=serde_json::from_str::<Value>(&text) else {outcome=(502,"responses_ws_upstream_error");break;};
+                        if server_event(&mut value,&mut state,&scope,&audit.caller,&mut usage).await.is_err() {outcome=(502,"responses_ws_upstream_error");break;}
+                        audit.first_byte(); activity=Instant::now()+IDLE;
+                        ClientMessage::Text(value.to_string().into())
+                    }
+                    Some(Ok(Message::Ping(v)))=>ClientMessage::Ping(v), Some(Ok(Message::Pong(v)))=>ClientMessage::Pong(v),
+                    Some(Ok(Message::Close(_)))=>break,
+                    _=>{outcome=(502,"responses_ws_upstream_error");break;}
+                };
+                if !matches!(timeout_at(deadline.min(Instant::now()+TIMEOUT),client.send(output)).await,Ok(Ok(()))) {outcome=(499,"responses_ws_client_closed");break;}
+            }
+        }
+    }
+    usage.apply(&mut audit, &state);
+    audit.finish(outcome.0, outcome.1);
+    let close_timeout = Duration::from_millis(500);
+    let _ = tokio::join!(
+        timeout(close_timeout, upstream.close(None)),
+        timeout(close_timeout, client.close())
+    );
+}
