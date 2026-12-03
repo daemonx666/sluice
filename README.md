@@ -344,7 +344,24 @@ key_env = "SLUICE_OPS_KEY"
 [management.admins.observer]
 role = "viewer"
 key_env = "SLUICE_OBSERVER_KEY"
+
+[management.admins.deployer]
+role = "operator"
+key_env = "SLUICE_DEPLOYER_KEY"
+write_scopes = ["deployment"]
 ```
+
+为 Operator 配置 `write_scopes` 后，管理写入按范围授权。省略字段沿用原有 Operator 权限；空数组只保留管理读权限。受限 Key 的 `GET /admin/v1/status` 返回 `admin.write_scopes`，越权调用返回 403 和 `insufficient_admin_scope`。
+
+| 范围 | 操作 |
+| --- | --- |
+| `deployment` | 即时或后台部署、核对未知部署状态 |
+| `finance` | 调整钱包、创建退款、管理兑换码、导入账单 |
+| `identity` | 管理团队、成员、成员角色、邀请和 Key 归属 |
+| `extensions` | 登记、切换、回滚和调用 HTTP 扩展 |
+| `configuration` | 预览配置、发布集群期望版本 |
+
+原始 TOML 的应用、暂存与回滚需要未限制写范围的 Operator。管理 MCP 的读取权限继续沿用现有 Key 和 OAuth 作用域。
 
 | 方法和入口 | 用途 |
 | --- | --- |
@@ -669,7 +686,7 @@ curl --fail-with-body --silent --show-error \
 
 可通过 `[deployment_jobs]` 启用。SQLite 单节点配置独立的 `path`，例如 `/var/lib/sluice/deployment-jobs.sqlite`，常规 `sluice backup` 会包含该数据库。共享节点配置 `shared_postgres = true`，使用同一个 PostgreSQL 账本实例，并保持部署目标与管理员配置一致。共享队列随 PostgreSQL 备份。
 
-Operator 向 `POST /admin/v1/model-deployments/{id}/{action}/jobs` 提交原模型请求体和 `Idempotency-Key`。收到 202 后，任何管理角色都可跟随 `Location` 查询状态。同管理员、部署目标和幂等键重放返回原任务。同一目标的同一模型在后台队列中仅允许一个待执行或执行中的任务。后台执行沿用动作权限和白名单，到实际出站前再次校验目标和管理员角色。
+Operator 向 `POST /admin/v1/model-deployments/{id}/{action}/jobs` 提交原模型请求体和 `Idempotency-Key`。收到 202 后，任何管理角色都可跟随 `Location` 查询状态。同管理员、部署目标和幂等键重放返回原任务。同一目标的同一模型在后台队列中仅允许一个待执行或执行中的任务。后台执行沿用动作权限和白名单，到实际出站前再次校验目标、管理员写入范围和提交时的 Key 指纹。未绑定提交凭证的旧版待执行任务和已轮换 Key 的待执行任务进入 `failed`。核对后可用当前 Key 和新幂等键重新提交。
 
 任务状态为 `queued`、`running`、`succeeded`、`failed` 或 `unknown`。进程异常退出后，超过六分钟的执行中任务进入 `unknown`，继续锁住该目标模型的后台操作。Operator 核对模型库存、运行状态和旧执行节点后，通过 `POST /admin/v1/deployment-jobs/{id}/resolve` 提交 `{"status":"succeeded"}` 或 `{"status":"failed"}`，解除阻塞后才可用新幂等键提交。管理日志以任务 ID 关联状态。原同步接口继续提供相同操作。
 

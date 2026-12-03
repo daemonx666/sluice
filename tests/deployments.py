@@ -11,6 +11,7 @@ import admin_api as fixture
 
 VIEWER, OPERATOR = fixture.VIEWER, fixture.OPERATOR
 CALLER = fixture.CALLER_A
+DEPLOYER = "deployment-scoped-private-operator"
 BASE = "/admin/v1/model-deployments"
 
 
@@ -93,10 +94,23 @@ allow_http = true
 base_url = "http://127.0.0.1:{self.model_server.server_address[1]}"
 managed_models = ["gemma4"]
 '''
+            if self._testMethodName == "test_background_rotated_operator_cannot_dispatch_queued_job":
+                config = config.replace('managed_models = ["gemma4"]',
+                                        'managed_models = ["gemma4", "other-model"]')
             if self._testMethodName.startswith("test_background_"):
                 config += f'''
 [deployment_jobs]
 path = {json.dumps(str(self.path.parent / "deployment-jobs.sqlite"))}
+'''
+            if self._testMethodName in (
+                "test_background_deployment_scope_limits_operator_writes",
+                "test_background_rotated_operator_cannot_dispatch_queued_job",
+            ):
+                config += '''
+[management.admins.deployer]
+role = "operator"
+key_env = "TEST_DEPLOYMENT_SCOPED_KEY"
+write_scopes = ["deployment"]
 '''
             if self._testMethodName == "test_serving_engines_models_health_and_no_mutations":
                 for engine in ("vllm", "sglang"):
@@ -108,15 +122,20 @@ key_env = "TEST_DEPLOYMENT_ENGINE_KEY"
 '''
             self.path.write_text(config)
             self.deployments_configured = True
-        original = os.environ.get("TEST_DEPLOYMENT_ENGINE_KEY")
-        os.environ["TEST_DEPLOYMENT_ENGINE_KEY"] = "dedicated-deployment-key"
+        credentials = {
+            "TEST_DEPLOYMENT_ENGINE_KEY": "dedicated-deployment-key",
+            "TEST_DEPLOYMENT_SCOPED_KEY": getattr(self, "deployment_scoped_key", DEPLOYER),
+        }
+        previous = {key: os.environ.get(key) for key in credentials}
+        os.environ.update(credentials)
         try:
             fixture.AdminAPI.start_process(self)
         finally:
-            if original is None:
-                os.environ.pop("TEST_DEPLOYMENT_ENGINE_KEY", None)
-            else:
-                os.environ["TEST_DEPLOYMENT_ENGINE_KEY"] = original
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def calls(self):
         with self.model_server.lock:
@@ -222,6 +241,63 @@ key_env = "TEST_DEPLOYMENT_ENGINE_KEY"
         self.assertNotEqual(retry_id, job_id)
         self.wait_job(retry_id, "succeeded")
         self.assertEqual([call[1] for call in self.calls()], ["/api/pull", "/api/generate"])
+
+    def test_background_deployment_scope_limits_operator_writes(self):
+        status, _, raw = self.request("GET", "/admin/v1/status", key=DEPLOYER)
+        self.assertEqual(status, 200, raw)
+        state = json.loads(raw)
+        self.assertEqual(state["admin"]["write_scopes"], ["deployment"])
+        revision = state["revision"]
+        original_config = self.path.read_text()
+        denied = (
+            ("/admin/v1/wallet/adjustments", {"caller": "a", "reference": "scoped-wallet-test",
+                                               "delta_micros": 30}),
+            ("/admin/v1/config/apply", {"revision": revision, "toml": original_config}),
+            ("/admin/v1/extensions/example/invoke", {"input": {"test": "scope"}}),
+        )
+        for path, body in denied:
+            with self.subTest(path=path):
+                status, _, raw = self.request("POST", path, body, DEPLOYER)
+                self.assertEqual(status, 403, raw)
+                self.assertEqual(json.loads(raw)["error"]["code"], "insufficient_admin_scope")
+        self.assertEqual(self.path.read_text(), original_config)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.server.calls, [])
+
+        status, _, raw = self.action("pull", key=DEPLOYER)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self.calls()[-1][1], "/api/pull")
+        status, raw = self.submit_job(action="load", key=DEPLOYER,
+                                      idempotency="scoped-deployment-test")
+        self.assertEqual(status, 202, raw)
+        job_id = json.loads(raw)["job"]["id"]
+        self.wait_job(job_id, "succeeded")
+        self.assertEqual([call[1] for call in self.calls()], ["/api/pull", "/api/generate"])
+
+    def test_background_rotated_operator_cannot_dispatch_queued_job(self):
+        self.model_server.hold_mutations.set()
+        try:
+            status, raw = self.submit_job(key=DEPLOYER, idempotency="rotation-running")
+            self.assertEqual(status, 202, raw)
+            running_id = json.loads(raw)["job"]["id"]
+            self.assertTrue(self.model_server.mutation_entered.wait(timeout=4))
+            self.wait_job(running_id, "running")
+            status, raw = self.submit_job(model="other-model", key=DEPLOYER,
+                                          idempotency="rotation-queued")
+            self.assertEqual(status, 202, raw)
+            queued_id = json.loads(raw)["job"]["id"]
+            self.wait_job(queued_id, "queued")
+            self.assertEqual(len(self.calls()), 1)
+            self.stop_process()
+        finally:
+            self.model_server.release_mutation.set()
+        self.deployment_scoped_key = "deployment-scoped-rotated-private-operator"
+        self.start_process()
+        self.assertEqual(self.request("GET", "/admin/v1/status", key=DEPLOYER)[0], 401)
+        self.assertEqual(self.request("GET", "/admin/v1/status", key=self.deployment_scoped_key)[0], 200)
+        self.assertEqual(self.wait_job(queued_id, "failed")["id"], queued_id)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0][3]["model"], "gemma4")
 
     def test_listing_models_running_and_viewer_auth(self):
         self.assertEqual(self.request("GET", BASE, key=None)[0], 401)

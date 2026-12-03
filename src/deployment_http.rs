@@ -426,13 +426,22 @@ async fn submit(
         Err((status, code)) => return fail(&id, &actor, audit_action, status, code),
     };
     if let Some((store, idempotency_key)) = pending {
+        let Some(target_fingerprint) = job_fingerprint(&g, &actor, target) else {
+            return fail(
+                &id,
+                &actor,
+                audit_action,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "deployment_jobs_unavailable",
+            );
+        };
         let submission = NewJob {
             actor: actor.clone(),
             target: target_id,
             model: input.model,
             action,
             idempotency_key,
-            target_fingerprint: fingerprint(target),
+            target_fingerprint,
         };
         return match store.enqueue(submission).await {
             Ok(job) => {
@@ -505,10 +514,14 @@ fn prepare_action(
         })
 }
 
-fn fingerprint(target: &DeploymentTarget) -> String {
-    let identity =
+fn job_fingerprint(g: &Gateway, actor: &str, target: &DeploymentTarget) -> Option<String> {
+    let key_digest = g.management.as_ref()?.key_digest(actor)?;
+    let destination =
         json!({"engine": target.engine, "base_url": target.base_url, "key_env": target.key_env});
-    crate::admin_state::revision(identity.to_string().as_bytes())
+    let mut binding = b"sluice.deployment.job.v2\0".to_vec();
+    binding.extend_from_slice(destination.to_string().as_bytes());
+    binding.extend_from_slice(&key_digest);
+    Some(crate::admin_state::revision(&binding))
 }
 
 fn job_response(request_id: &str, status: StatusCode, job: Job) -> Response {
@@ -687,19 +700,28 @@ pub async fn resolve_job(
     }
 }
 
-fn job_request(g: &Gateway, job: &Job) -> Option<reqwest::RequestBuilder> {
-    let actor = g.config.management.as_ref()?.admins.get(&job.actor)?;
-    if actor.role != admin_http::Role::Operator {
-        return None;
+fn job_request(g: &Gateway, job: &Job) -> Result<reqwest::RequestBuilder, &'static str> {
+    let actor = g
+        .config
+        .management
+        .as_ref()
+        .and_then(|settings| settings.admins.get(&job.actor))
+        .ok_or("administrator_unavailable")?;
+    if !actor.allows_write("deployment_enqueue") {
+        return Err("insufficient_admin_scope");
     }
-    let target = g.config.deployments.get(&job.target)?;
-    if target.engine != Engine::Ollama
-        || !target.managed_models.contains(&job.model)
-        || fingerprint(target) != job.target_fingerprint
-    {
-        return None;
+    let target = g
+        .config
+        .deployments
+        .get(&job.target)
+        .ok_or("deployment_not_found")?;
+    if target.engine != Engine::Ollama || !target.managed_models.contains(&job.model) {
+        return Err("model_not_managed");
     }
-    prepare_action(g, target, &job.action, &job.model).ok()
+    if job_fingerprint(g, &job.actor, target).as_deref() != Some(job.target_fingerprint.as_str()) {
+        return Err("deployment_binding_changed");
+    }
+    prepare_action(g, target, &job.action, &job.model).map_err(|(_, reason)| reason)
 }
 
 pub async fn run_jobs(g: Arc<Gateway>) {
@@ -721,17 +743,21 @@ pub async fn run_jobs(g: Arc<Gateway>) {
                     "failed"
                 } else if Instant::now() >= deadline {
                     "unknown"
-                } else if let Some(request) = job_request(&g, &job) {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => "unknown",
-                        result = timeout_at(deadline, exchange(request)) => match result {
-                            Ok(Ok(value)) if value.is_object() && value.get("error").is_none_or(Value::is_null) => "succeeded",
-                            _ => "unknown",
-                        },
-                    }
                 } else {
-                    "failed"
+                    match job_request(&g, &job) {
+                        Ok(request) => tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => "unknown",
+                            result = timeout_at(deadline, exchange(request)) => match result {
+                                Ok(Ok(value)) if value.is_object() && value.get("error").is_none_or(Value::is_null) => "succeeded",
+                                _ => "unknown",
+                            },
+                        },
+                        Err(reason) => {
+                            tracing::warn!(event = "deployment_job_rejected", job_id = %job.id, reason);
+                            "failed"
+                        }
+                    }
                 };
                 if store.finish(&job.id, outcome).await.is_err() {
                     tracing::error!(event = "deployment_job_finish_unavailable", job_id = %job.id, outcome);

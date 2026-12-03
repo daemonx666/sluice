@@ -35,6 +35,7 @@ pub struct ManagementConfig {
 pub struct AdminSpec {
     pub role: Role,
     pub key_env: String,
+    write_scopes: Option<BTreeSet<WriteScope>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -42,6 +43,52 @@ pub struct AdminSpec {
 pub enum Role {
     Viewer,
     Operator,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum WriteScope {
+    Deployment,
+    Finance,
+    Identity,
+    Extensions,
+    Configuration,
+}
+
+impl WriteScope {
+    fn for_action(action: &str) -> Option<Self> {
+        match action {
+            "deployment_modify" | "deployment_enqueue" | "deployment_job_resolve" => {
+                Some(Self::Deployment)
+            }
+            "wallet_adjust"
+            | "wallet_refund_create"
+            | "voucher_create"
+            | "voucher_revoke"
+            | "provider_bill_import" => Some(Self::Finance),
+            "identity_team_create"
+            | "identity_team_revoke"
+            | "identity_member_create"
+            | "identity_member_revoke"
+            | "identity_key_bind"
+            | "identity_key_revoke"
+            | "identity_invitation_issue"
+            | "identity_team_role_set" => Some(Self::Identity),
+            "extension_install" | "extension_activate" | "extension_rollback"
+            | "extension_invoke" => Some(Self::Extensions),
+            "preview" | "cluster_desired_revision" => Some(Self::Configuration),
+            _ => None,
+        }
+    }
+}
+
+impl AdminSpec {
+    pub(crate) fn allows_write(&self, action: &str) -> bool {
+        self.role == Role::Operator
+            && self.write_scopes.as_ref().is_none_or(|scopes| {
+                WriteScope::for_action(action).is_some_and(|scope| scopes.contains(&scope))
+            })
+    }
 }
 
 fn valid_id(value: &str) -> bool {
@@ -69,6 +116,7 @@ impl ManagementConfig {
                 || spec.key_env.trim() != spec.key_env
                 || spec.key_env.chars().any(char::is_control)
                 || !secret_exists(&spec.key_env)
+                || (spec.role != Role::Operator && spec.write_scopes.is_some())
             {
                 return Err("invalid management administrator configuration".into());
             }
@@ -115,6 +163,13 @@ impl AdminAuth {
             credentials,
             mcp_oauth,
         })
+    }
+
+    pub(crate) fn key_digest(&self, actor: &str) -> Option<crate::auth::IssuedKeyDigest> {
+        self.credentials
+            .iter()
+            .find(|(id, _, _)| id == actor)
+            .map(|(_, _, key)| crate::auth::secret_digest(key))
     }
 
     pub(crate) fn identify(&self, headers: &HeaderMap) -> Option<(&str, Role)> {
@@ -216,6 +271,17 @@ pub(crate) fn authenticate(
     if operator && role != Role::Operator {
         audit(actor, action, "forbidden", id);
         return Err(error(id, StatusCode::FORBIDDEN, "insufficient_admin_role"));
+    }
+    let constrained_action = operator || (role == Role::Operator && action == "extension_invoke");
+    if constrained_action
+        && g.config
+            .management
+            .as_ref()
+            .and_then(|settings| settings.admins.get(actor))
+            .is_none_or(|spec| !spec.allows_write(action))
+    {
+        audit(actor, action, "insufficient_scope", id);
+        return Err(error(id, StatusCode::FORBIDDEN, "insufficient_admin_scope"));
     }
     Ok((actor.to_owned(), role))
 }
@@ -345,11 +411,22 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
         .collect();
     let accounts = g.routing.account_status();
     let discovery = model_discovery(&g.config, &accounts);
+    let mut admin = json!({"id":actor,"role":role});
+    if role == Role::Operator
+        && let Some(scopes) = g
+            .config
+            .management
+            .as_ref()
+            .and_then(|settings| settings.admins.get(&actor))
+            .and_then(|spec| spec.write_scopes.as_ref())
+    {
+        admin["write_scopes"] = json!(scopes);
+    }
     audit(&actor, "status", "success", &id);
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
     )
 }
 
@@ -698,5 +775,24 @@ mod tests {
             toml::from_str("[admins.ops]\nrole='operator'\nkey_env='OPS_KEY'").unwrap();
         assert!(config.validate(&|key| key == "OPS_KEY").is_ok());
         assert!(config.validate(&|_| false).is_err());
+    }
+    #[test]
+    fn selected_operator_scopes_only_admit_explicit_actions() {
+        let spec: AdminSpec = toml::from_str(
+            "role='operator'\nkey_env='KEY'\nwrite_scopes=['deployment','configuration']",
+        )
+        .unwrap();
+        assert!(spec.allows_write("deployment_enqueue"));
+        assert!(spec.allows_write("deployment_job_resolve"));
+        assert!(spec.allows_write("preview"));
+        assert!(!spec.allows_write("wallet_adjust"));
+        assert!(!spec.allows_write("apply"));
+        assert!(!spec.allows_write("stage"));
+        assert!(!spec.allows_write("rollback"));
+        assert!(!spec.allows_write("extension_invoke"));
+        assert!(!spec.allows_write("future_operation"));
+        let legacy: AdminSpec = toml::from_str("role='operator'\nkey_env='KEY'").unwrap();
+        assert!(legacy.allows_write("apply"));
+        assert!(legacy.allows_write("wallet_adjust"));
     }
 }
