@@ -22,6 +22,7 @@ impl Account {
         Self {
             name: name.into(),
             credential,
+            generation: None,
             rejected: false,
             exhausted: false,
             probe_version: 0,
@@ -36,6 +37,7 @@ impl Account {
             account: self.name.clone(),
             model: model.into(),
             credential: Arc::clone(self.credential.as_ref()?),
+            generation: self.generation.clone(),
             probe_version: self.probe_version,
             converted: false,
             pending_session: None,
@@ -43,6 +45,7 @@ impl Account {
     }
     pub(super) fn matches(&self, c: &Candidate) -> bool {
         self.name == c.account
+            && self.generation == c.generation
             && self
                 .credential
                 .as_ref()
@@ -61,7 +64,9 @@ pub(super) fn load_accounts(name: &str, upstream: &UpstreamConfig) -> Result<Vec
                 .transpose()
                 .map_err(|_| format!("could not load upstreams.{name}.accounts.{id}"))?
                 .map(Arc::new);
-            Ok(Account::new(id, cred))
+            let mut account = Account::new(id, cred);
+            account.generation = upstream.credential_generations.get(id).cloned();
+            Ok(account)
         })
         .collect()
 }
@@ -81,6 +86,23 @@ impl Routing {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if loaded.keys().ne(state.upstreams.keys()) {
             return Err("upstream topology changed".into());
+        }
+        for (name, accounts) in &loaded {
+            let old = &state.upstreams[name].accounts;
+            for new in accounts {
+                if let Some(previous) = old.iter().find(|a| a.name == new.name)
+                    && new.generation.is_some()
+                    && new.generation == previous.generation
+                    && let (Some(old_credential), Some(new_credential)) =
+                        (&previous.credential, &new.credential)
+                    && !old_credential.equivalent(new_credential)
+                {
+                    return Err(format!(
+                        "credential generation must change for upstreams.{name}.accounts.{}",
+                        new.name
+                    ));
+                }
+            }
         }
         Ok(PreparedAccounts(loaded))
     }
@@ -105,7 +127,7 @@ impl Routing {
                         (None, None) => true,
                         _ => false,
                     };
-                    if same {
+                    if same && old.generation == new.generation {
                         pool.accounts.push(old);
                         continue;
                     }
@@ -195,17 +217,16 @@ impl Routing {
             })
     }
 
-    pub fn apply_probe(&self, c: &Candidate, result: ProbeResult) {
+    pub fn apply_probe(&self, c: &Candidate, result: ProbeResult) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = state
-            .upstreams
-            .get_mut(&c.upstream)
-            .expect("probe upstream");
+        let Some(pool) = state.upstreams.get_mut(&c.upstream) else {
+            return false;
+        };
         let Some(a) = pool.accounts.iter_mut().find(|a| a.matches(c)) else {
-            return;
+            return false;
         };
         if a.probe_version != c.probe_version || a.rejected {
-            return;
+            return false;
         }
         let (outcome, models, remaining) = match result {
             ProbeResult::Healthy { models, remaining } => {
@@ -247,5 +268,6 @@ impl Routing {
             tracing::warn!(event="account_alert",upstream=%c.upstream,account=%c.account,previous=a.last_probe,outcome);
         }
         a.last_probe = Some(outcome);
+        true
     }
 }

@@ -52,6 +52,8 @@ fn default_weight() -> NonZeroU16 {
 pub struct Upstream {
     pub base_url: String,
     pub accounts: BTreeMap<String, AccountSpec>,
+    #[serde(default)]
+    pub credential_generations: BTreeMap<String, String>,
     pub probe: Option<ProbeConfig>,
     #[serde(default)]
     pub models: BTreeMap<String, Profile>,
@@ -193,6 +195,31 @@ impl Config {
                 probe
                     .validate()
                     .map_err(|e| format!("upstreams.{name}.probe: {e}"))?;
+                if probe.shared && self.distributed_traffic.is_none() {
+                    return Err(format!(
+                        "shared probe requires distributed traffic for upstreams.{name}"
+                    ));
+                }
+                if probe.shared
+                    && upstream.accounts.iter().any(|(id, spec)| {
+                        spec.enabled() && !upstream.credential_generations.contains_key(id)
+                    })
+                {
+                    return Err(format!(
+                        "shared probe requires generations for all enabled accounts in upstreams.{name}"
+                    ));
+                }
+            }
+            for (account, generation) in &upstream.credential_generations {
+                if !upstream.accounts.contains_key(account)
+                    || generation.is_empty()
+                    || generation.len() > 64
+                    || !generation
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                {
+                    return Err(format!("invalid credential generation in upstreams.{name}"));
+                }
             }
             for (account, spec) in &upstream.accounts {
                 if !valid_id(account) {

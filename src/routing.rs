@@ -15,6 +15,7 @@ pub struct Candidate {
     pub account: String,
     pub model: String,
     pub credential: Arc<Credential>,
+    pub generation: Option<String>,
     pub converted: bool,
     probe_version: u64,
     pending_session: Option<PendingSessionBinding>,
@@ -26,7 +27,8 @@ struct PendingSessionBinding {
     previous: Option<(usize, String)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     Account,
     Upstream,
@@ -57,6 +59,7 @@ impl Cooldown {
 struct Account {
     name: String,
     credential: Option<Arc<Credential>>,
+    generation: Option<String>,
     rejected: bool,
     exhausted: bool,
     probe_version: u64,
@@ -872,5 +875,34 @@ accounts = { c = "unused" }
             Err(NoRoute::ContextConflict)
         ));
         assert!(routing.confirm_session(&b).is_ok());
+    }
+    #[test]
+    fn probe_candidate_with_old_generation_is_stale() {
+        let (routing, config) = fixture();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.upstreams.get_mut("first").unwrap().accounts[0].generation = Some("v1".into());
+        }
+        let old = routing
+            .next_with_order(
+                &plain(&config),
+                &HashSet::new(),
+                &mut Admission::default(),
+                Some(0),
+            )
+            .candidate
+            .unwrap();
+        assert_eq!(old.generation.as_deref(), Some("v1"));
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.upstreams.get_mut("first").unwrap().accounts[0].generation = Some("v2".into());
+        }
+        assert!(!routing.apply_probe(
+            &old,
+            crate::probe::ProbeResult::Healthy {
+                models: vec![],
+                remaining: None
+            }
+        ));
     }
 }

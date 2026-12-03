@@ -14,10 +14,10 @@ local id, attempt, charged = ARGV[1],ARGV[2],ARGV[3] == '1'
 local ttl = 1860000
 local upstream_cooling = redis.call('PTTL',KEYS[8])
 if upstream_cooling == -1 then return {5,0,0} end
-if upstream_cooling >= 0 then return {4,1,0} end
+if upstream_cooling >= 0 then return {4,1,math.max(1,upstream_cooling)} end
 local account_cooling = redis.call('PTTL',KEYS[9])
 if account_cooling == -1 then return {5,0,0} end
-if account_cooling >= 0 then return {4,2,0} end
+if account_cooling >= 0 then return {4,2,math.max(1,account_cooling)} end
 for i=1,6,2 do
   redis.call('ZREMRANGEBYSCORE',KEYS[i],'-inf',now-60000)
   redis.call('ZREMRANGEBYSCORE',KEYS[i+1],'-inf',now)
@@ -50,9 +50,48 @@ const COOLDOWN: &str = r#"
 local old=redis.call('PTTL',KEYS[1])
 if old == -1 then return -1 end
 local requested=tonumber(ARGV[1])
+redis.call('INCR',KEYS[2])
 if old < requested then redis.call('PSETEX',KEYS[1],requested,'1') end
 return 1
 "#;
+// Epoch keys deliberately have no TTL: resetting an epoch could make a stale lease or sample valid again.
+const POLL_PROBE: &str = r#"
+local upstream_cool=redis.call('PTTL',KEYS[5])
+local account_cool=redis.call('PTTL',KEYS[6])
+if upstream_cool == -1 or account_cool == -1 then return redis.error_reply('invalid cooldown') end
+if upstream_cool >= 0 or account_cool >= 0 then return {0,'',''} end
+local ue=redis.call('GET',KEYS[3]) or '0'
+local ae=redis.call('GET',KEYS[4]) or '0'
+if redis.call('EXISTS',KEYS[2]) == 1 then
+  if redis.call('PTTL',KEYS[2]) == -1 then return redis.error_reply('invalid sample expiry') end
+  local v=redis.call('HMGET',KEYS[2],'token','result','ue','ae')
+  if not v[1] or not v[2] or not v[3] or not v[4] then return redis.error_reply('invalid probe sample') end
+  if string.len(v[2]) > 1048576 then return redis.error_reply('probe sample too large') end
+  if v[3] == ue and v[4] == ae then return {2,v[1],v[2]} end
+end
+if redis.call('EXISTS',KEYS[1]) == 1 then
+  if redis.call('PTTL',KEYS[1]) == -1 then return redis.error_reply('invalid lease expiry') end
+  return {0,'',''}
+end
+redis.call('HSET',KEYS[1],'token',ARGV[1],'ue',ue,'ae',ae)
+redis.call('PEXPIRE',KEYS[1],12000)
+return {1,ARGV[1],''}
+"#;
+const COMPLETE_PROBE: &str = r#"
+local lease=redis.call('HMGET',KEYS[1],'token','ue','ae')
+if not lease[1] or lease[1] ~= ARGV[1] then return 0 end
+local ue=redis.call('GET',KEYS[3]) or '0'
+local ae=redis.call('GET',KEYS[4]) or '0'
+local upstream_cool=redis.call('PTTL',KEYS[5])
+local account_cool=redis.call('PTTL',KEYS[6])
+if upstream_cool == -1 or account_cool == -1 then return redis.error_reply('invalid cooldown') end
+if not lease[2] or not lease[3] or lease[2] ~= ue or lease[3] ~= ae or upstream_cool >= 0 or account_cool >= 0 then
+  redis.call('DEL',KEYS[1]); return 0
+end
+redis.call('HSET',KEYS[2],'token',ARGV[1],'result',ARGV[2],'ue',ue,'ae',ae)
+redis.call('PEXPIRE',KEYS[2],ARGV[3]); redis.call('DEL',KEYS[1]); return 1
+"#;
+const INVALIDATE_PROBE: &str = r#"redis.call('INCR',KEYS[1]); return 1"#;
 const HEARTBEAT: &str = r#"
 local t=redis.call('TIME')
 local now=t[1]*1000+math.floor(t[2]/1000)
@@ -149,8 +188,20 @@ pub struct Ticket<'a> {
 #[derive(Debug)]
 pub enum SharedError {
     Limited(Limited),
-    Cooling { upstream: bool },
+    Cooling { upstream: bool, remaining_ms: u64 },
     Unavailable,
+}
+
+pub struct ProbeKey<'a> {
+    pub upstream: &'a str,
+    pub account: &'a str,
+    pub generation: &'a str,
+}
+#[derive(Debug)]
+pub enum ProbeAction {
+    Run(String),
+    Sample { token: String, result: String },
+    Wait,
 }
 
 #[derive(Clone)]
@@ -187,6 +238,14 @@ fn hashed(parts: &[&str]) -> String {
     }
     result
 }
+fn ttl_millis(duration: Duration) -> Result<u64, SharedError> {
+    let millis = duration.as_nanos().div_ceil(1_000_000);
+    if !(1..=2_592_000_000).contains(&millis) {
+        return Err(SharedError::Unavailable);
+    }
+    Ok(millis as u64)
+}
+
 fn limits(value: Option<&Limits>) -> (u32, u32) {
     value.map_or((0, 0), |v| {
         (
@@ -369,25 +428,140 @@ impl DistributedTraffic {
         {
             return Err(SharedError::Unavailable);
         }
-        let millis = duration
-            .as_millis()
-            .checked_add(u128::from(
-                !duration.subsec_nanos().is_multiple_of(1_000_000),
-            ))
-            .ok_or(SharedError::Unavailable)?;
-        if millis == 0 || millis > 2_592_000_000 {
-            return Err(SharedError::Unavailable);
-        }
-        let key = match scope {
-            crate::routing::Scope::Upstream => self.key("upstream", &[upstream], "cooldown"),
-            crate::routing::Scope::Account => self.key("account", &[upstream, account], "cooldown"),
+        let millis = ttl_millis(duration)?;
+        let (key, epoch) = match scope {
+            crate::routing::Scope::Upstream => (
+                self.key("upstream", &[upstream], "cooldown"),
+                self.key("upstream", &[upstream], "probe_epoch"),
+            ),
+            crate::routing::Scope::Account => (
+                self.key("account", &[upstream, account], "cooldown"),
+                self.key("account", &[upstream, account], "probe_epoch"),
+            ),
         };
         let mut manager = self.manager().await?;
         match timeout(
             OP_TIMEOUT,
             Script::new(COOLDOWN)
                 .key(key)
-                .arg(millis as u64)
+                .key(epoch)
+                .arg(millis)
+                .invoke_async::<i64>(&mut manager),
+        )
+        .await
+        {
+            Ok(Ok(1)) => Ok(()),
+            _ => Err(SharedError::Unavailable),
+        }
+    }
+    fn probe_keys(&self, key: &ProbeKey<'_>) -> Result<[String; 6], SharedError> {
+        if [key.upstream, key.account, key.generation]
+            .iter()
+            .any(|value| {
+                value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+            })
+        {
+            return Err(SharedError::Unavailable);
+        }
+        Ok([
+            self.key(
+                "probe",
+                &[key.upstream, key.account, key.generation],
+                "lease",
+            ),
+            self.key(
+                "probe",
+                &[key.upstream, key.account, key.generation],
+                "sample",
+            ),
+            self.key("upstream", &[key.upstream], "probe_epoch"),
+            self.key("account", &[key.upstream, key.account], "probe_epoch"),
+            self.key("upstream", &[key.upstream], "cooldown"),
+            self.key("account", &[key.upstream, key.account], "cooldown"),
+        ])
+    }
+    pub async fn poll_probe(&self, key: ProbeKey<'_>) -> Result<ProbeAction, SharedError> {
+        let keys = self.probe_keys(&key)?;
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut manager = self.manager().await?;
+        let script = Script::new(POLL_PROBE);
+        let mut invoke = script.prepare_invoke();
+        for key in keys {
+            invoke.key(key);
+        }
+        let result = timeout(
+            OP_TIMEOUT,
+            invoke
+                .arg(&token)
+                .invoke_async::<(u8, String, String)>(&mut manager),
+        )
+        .await
+        .map_err(|_| SharedError::Unavailable)?
+        .map_err(|_| SharedError::Unavailable)?;
+        match result {
+            (0, _, _) => Ok(ProbeAction::Wait),
+            (1, returned, _) if returned == token => Ok(ProbeAction::Run(token)),
+            (2, token, result) if valid_instance(&token) && result.len() <= 1024 * 1024 => {
+                Ok(ProbeAction::Sample { token, result })
+            }
+            _ => Err(SharedError::Unavailable),
+        }
+    }
+    pub async fn complete_probe(
+        &self,
+        key: ProbeKey<'_>,
+        token: &str,
+        result: &str,
+        interval: Duration,
+    ) -> Result<bool, SharedError> {
+        if !valid_instance(token) || result.len() > 1024 * 1024 {
+            return Err(SharedError::Unavailable);
+        }
+        let millis = ttl_millis(interval)?;
+        let keys = self.probe_keys(&key)?;
+        let mut manager = self.manager().await?;
+        let script = Script::new(COMPLETE_PROBE);
+        let mut invoke = script.prepare_invoke();
+        for key in keys {
+            invoke.key(key);
+        }
+        match timeout(
+            OP_TIMEOUT,
+            invoke
+                .arg(token)
+                .arg(result)
+                .arg(millis)
+                .invoke_async::<i64>(&mut manager),
+        )
+        .await
+        {
+            Ok(Ok(1)) => Ok(true),
+            Ok(Ok(0)) => Ok(false),
+            _ => Err(SharedError::Unavailable),
+        }
+    }
+    pub async fn invalidate_probe(
+        &self,
+        upstream: &str,
+        account: &str,
+        scope: crate::routing::Scope,
+    ) -> Result<(), SharedError> {
+        if [upstream, account].iter().any(|value| {
+            value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+        }) {
+            return Err(SharedError::Unavailable);
+        }
+        let key = match scope {
+            crate::routing::Scope::Upstream => self.key("upstream", &[upstream], "probe_epoch"),
+            crate::routing::Scope::Account => {
+                self.key("account", &[upstream, account], "probe_epoch")
+            }
+        };
+        let mut manager = self.manager().await?;
+        match timeout(
+            OP_TIMEOUT,
+            Script::new(INVALIDATE_PROBE)
+                .key(key)
                 .invoke_async::<i64>(&mut manager),
         )
         .await
@@ -494,8 +668,14 @@ impl DistributedTraffic {
         pending.keys = None;
         if scope == 4 {
             return match kind {
-                1 => Err(SharedError::Cooling { upstream: true }),
-                2 => Err(SharedError::Cooling { upstream: false }),
+                1 => Err(SharedError::Cooling {
+                    upstream: true,
+                    remaining_ms: seconds,
+                }),
+                2 => Err(SharedError::Cooling {
+                    upstream: false,
+                    remaining_ms: seconds,
+                }),
                 _ => Err(SharedError::Unavailable),
             };
         }

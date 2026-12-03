@@ -12,6 +12,15 @@ base_url = "https://api.openai.com/v1"
 account-a = "SLUICE_PROVIDER_KEY_A"
 account-b = "SLUICE_PROVIDER_KEY_B"
 
+[upstreams.provider.credential_generations]
+account-a = "a-1"
+account-b = "b-1"
+
+[upstreams.provider.probe]
+shared = true
+interval_secs = 60
+models_path = "models"
+
 [[models.team-chat]]
 upstream = "provider"
 model = "gpt-5.6"

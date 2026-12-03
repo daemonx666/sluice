@@ -149,14 +149,26 @@ impl Gateway {
         })
     }
     async fn backoff(&self, candidate: &Candidate, scope: Scope, duration: Option<Duration>) {
-        if self.routing.backoff(candidate, scope, duration)
-            && let Some((shared, duration)) = self.distributed_traffic.as_ref().zip(duration)
-            && shared
-                .publish_cooldown(&candidate.upstream, &candidate.account, scope, duration)
-                .await
-                .is_err()
-        {
-            tracing::warn!(event="distributed_cooldown_publish_failed", upstream=%candidate.upstream, account=%candidate.account);
+        if !self.routing.backoff(candidate, scope, duration) {
+            return;
+        }
+        let Some(shared) = &self.distributed_traffic else {
+            return;
+        };
+        let operation = match duration {
+            Some(duration) => {
+                shared
+                    .publish_cooldown(&candidate.upstream, &candidate.account, scope, duration)
+                    .await
+            }
+            None => {
+                shared
+                    .invalidate_probe(&candidate.upstream, &candidate.account, scope)
+                    .await
+            }
+        };
+        if operation.is_err() {
+            tracing::warn!(event="distributed_account_state_publish_failed", upstream=%candidate.upstream, account=%candidate.account);
         }
     }
 }
@@ -1351,7 +1363,17 @@ async fn next_candidate(
             Ok(Err(SharedError::Limited(limit))) => {
                 return Err(Box::new(traffic_rejection(audit, limit)));
             }
-            Ok(Err(SharedError::Cooling { upstream })) => {
+            Ok(Err(SharedError::Cooling {
+                upstream,
+                remaining_ms,
+            })) => {
+                let scope = if upstream {
+                    Scope::Upstream
+                } else {
+                    Scope::Account
+                };
+                g.routing
+                    .backoff(&candidate, scope, Some(Duration::from_millis(remaining_ms)));
                 if upstream {
                     excluded_accounts.extend(
                         g.config.upstreams[&candidate.upstream]

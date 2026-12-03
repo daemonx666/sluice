@@ -136,6 +136,8 @@ ttl_secs = 86400
 
 为使用同一套别名、调用方和账号命名的网关实例配置相同 `[distributed_traffic]`。Redis URL 通过环境变量读取；同一部署使用相同 `namespace`，独立部署使用不同命名空间。每次出站前，Redis 原子检查并记录调用方、模型和账号的 60 秒窗口及并发名额。释放操作跟随请求或连接结束；异常退出遗留的租约由 Redis 到期清理。同一个别名在各节点按共享顺序轮询账号，有期限的上游和账号冷却也通过 Redis 生效。显式会话和持久资源继续优先使用原账号；会话绑定、凭证永久拒绝和探测结果暂由各节点维护。Redis 不可用时请求返回 503，`/readyz` 返回 503。`/healthz` 仍反映进程存活。[完整配置](examples/distributed-traffic.toml)
 
+共享探测可在上游探测配置用 `shared = true` 开启，并为每个启用账号设置 `credential_generations`。在一个 Redis 命名空间内，同代账号共用限时租约和探测结果。换证时更新账号代次，旧代次样本不会用于新凭据。业务冷却、认证失败和迟到探测按版本校验。[配置示例](examples/distributed-traffic.toml)
+
 ## 用量与排障
 
 业务响应带 `x-request-id`。服务向标准错误输出 JSON 日志。通过 `fields.request_id` 关联每条 `upstream_attempt` 和唯一的 `request_completed`；借助账号 ID、实际模型、失败原因和恢复时间定位切换。完成事件按调用方记录首包及总延迟、尝试数、上游报告的 token 用量。没有上报的计数按未知处理。流式用量取决于上游是否发送 usage 事件；可用时客户端可设置 `stream_options.include_usage`。

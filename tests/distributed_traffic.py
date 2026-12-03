@@ -30,6 +30,25 @@ class MockUpstream(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_GET(self):
+        auth = self.headers.get("Authorization")
+        with self.server.lock:
+            self.server.probe_calls.append((self.path, auth))
+            index = sum(path == "/v1/models" for path, _ in self.server.probe_calls)
+            block = self.path == "/v1/models" and self.server.probe_block_from is not None and index >= self.server.probe_block_from
+        if block:
+            self.server.probe_blocked.set()
+            self.server.probe_release.wait(8)
+        result = {"data": [{"id": "discovered-model"}]} if self.path == "/v1/models" else {"remaining": 10}
+        data = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        if self.path == "/v1/quota":
+            self.server.probe_quota_sent.set()
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with self.server.lock:
@@ -108,6 +127,11 @@ class DistributedTraffic(unittest.TestCase):
         self.server.calls = []
         self.server.mode = "ok"
         self.server.actions = {}
+        self.server.probe_calls = []
+        self.server.probe_block_from = None
+        self.server.probe_blocked = threading.Event()
+        self.server.probe_release = threading.Event()
+        self.server.probe_quota_sent = threading.Event()
         self.server.entered = threading.Event()
         self.server.release = threading.Event()
         self.server.first_sent = threading.Event()
@@ -121,6 +145,7 @@ class DistributedTraffic(unittest.TestCase):
 
     def stop_server(self):
         self.server.release.set()
+        self.server.probe_release.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -145,7 +170,7 @@ class DistributedTraffic(unittest.TestCase):
         for log in self.logs:
             log.close()
 
-    def start_gateway(self, namespace, drift=False):
+    def start_gateway(self, namespace, drift=False, probe_generation=None):
         port = free_port()
         upstream = self.server.server_address[1]
         config = f'''listen = "127.0.0.1:{port}"
@@ -197,6 +222,27 @@ max_concurrent = 1
 [traffic.accounts.account.a]
 requests_per_minute = 1
 '''
+        if probe_generation is not None:
+            config = config.replace('[models]\n', '[models]\nprobed-model = [{ upstream = "probed", model = "real" }]\n', 1)
+            config = config.replace('models = ["caller-model", "model-limit", "account-limit", "hold"]',
+                                    'models = ["caller-model", "model-limit", "account-limit", "hold", "probed-model"]')
+            config += f"""
+[upstreams.probed]
+base_url = "http://127.0.0.1:{upstream}/v1"
+[upstreams.probed.accounts]
+a = "DIST_ACCOUNT"
+[upstreams.probed.credential_generations]
+a = "{probe_generation}"
+[upstreams.probed.probe]
+shared = true
+interval_secs = 2
+quota_path = "quota"
+[upstreams.probed.models.real]
+protocols = ["chat_completions"]
+inputs = ["text"]
+tools = false
+streaming = true
+"""
         if drift:
             config = config.replace("[traffic.models.model-limit]\nrequests_per_minute = 1", "[traffic.models.model-limit]\nrequests_per_minute = 2")
         path = Path(self.temp.name) / ("gateway-" + str(port) + ".toml")
@@ -313,6 +359,68 @@ requests_per_minute = 1
         self.assertNotIn('caller="normal"', metrics)
         self.assertNotIn('caller="limited"', metrics)
         self.assertNotIn("request_id=", metrics)
+
+    def probe_account(self, port):
+        status, _, raw = self.request(port, "GET", "/admin/v1/status", key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        return next(item for item in json.loads(raw)["accounts"] if item["upstream"] == "probed" and item["account"] == "a")
+
+    def wait_probe_account(self, port, predicate):
+        deadline = time.monotonic() + 5
+        while True:
+            account = self.probe_account(port)
+            if predicate(account):
+                return account
+            if time.monotonic() >= deadline:
+                self.fail("probe state did not converge: " + json.dumps(account))
+            time.sleep(0.02)
+
+    def test_shared_probe_is_reused_by_other_node_with_same_generation(self):
+        self.server.probe_block_from = 1
+        first = self.start_gateway("probe-cluster", probe_generation="v1")
+        self.assertTrue(self.server.probe_blocked.wait(5))
+        second = self.start_gateway("probe-cluster", probe_generation="v1")
+        with self.server.lock:
+            self.assertEqual(self.server.probe_calls.count(("/v1/models", "Bearer " + ACCOUNT)), 1)
+        self.server.probe_release.set()
+        for port in (first, second):
+            account = self.wait_probe_account(port, lambda row: "discovered-model" in row["models"])
+            self.assertEqual(account["state"], "available")
+        with self.server.lock:
+            self.assertEqual(self.server.probe_calls.count(("/v1/models", "Bearer " + ACCOUNT)), 1)
+            self.assertEqual(self.server.probe_calls.count(("/v1/quota", "Bearer " + ACCOUNT)), 1)
+
+    def test_new_credential_generation_does_not_import_old_probe_sample(self):
+        first = self.start_gateway("probe-cluster", probe_generation="v1")
+        self.wait_probe_account(first, lambda row: "discovered-model" in row["models"])
+        self.server.probe_block_from = 2
+        second = self.start_gateway("probe-cluster", probe_generation="v2")
+        self.assertTrue(self.server.probe_blocked.wait(5))
+        account = self.probe_account(second)
+        self.assertNotIn("discovered-model", account["models"])
+        self.server.probe_release.set()
+        self.wait_probe_account(second, lambda row: "discovered-model" in row["models"])
+
+    def test_delayed_probe_cannot_overwrite_cross_node_business_cooldown(self):
+        self.server.probe_block_from = 1
+        first = self.start_gateway("probe-cluster", probe_generation="v1")
+        self.assertTrue(self.server.probe_blocked.wait(5))
+        second = self.start_gateway("probe-cluster", probe_generation="v1")
+        self.server.actions["Bearer " + ACCOUNT] = "account429"
+        status, _, raw = self.chat(second, "probed-model")
+        self.assertEqual(status, 503, raw)
+        before = len(self.calls())
+        self.server.probe_release.set()
+        self.assertTrue(self.server.probe_quota_sent.wait(5))
+        self.assertEqual(self.chat(first, "probed-model")[0], 503)
+        self.assertEqual(len(self.calls()), before)
+        self.wait_probe_account(first, lambda row: row["state"] == "cooling")
+        self.assertNotIn("discovered-model", self.probe_account(first)["models"])
+        self.wait_probe_account(second, lambda row: row["state"] == "cooling")
+        self.server.actions.clear()
+        before = len(self.calls())
+        self.assertEqual(self.chat(second, "probed-model")[0], 503)
+        self.assertEqual(len(self.calls()), before)
 
     def test_cross_instance_rate_limits_for_caller_model_and_account(self):
         for alias, key, scope in (("caller-model", LIMITED, "caller"), ("model-limit", CALLER, "model"),

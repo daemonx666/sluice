@@ -1,11 +1,16 @@
 use crate::{
     credential::AuthFailure,
+    distributed_traffic::{ProbeAction, ProbeKey},
     gateway::Gateway,
     routing::{Candidate, Scope},
 };
 use reqwest::StatusCode;
-use serde::Deserialize;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::Semaphore,
     time::{sleep, timeout},
@@ -21,6 +26,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(deny_unknown_fields)]
 pub struct ProbeConfig {
     pub interval_secs: u64,
+    #[serde(default)]
+    pub shared: bool,
     #[serde(default = "default_models_path")]
     pub models_path: String,
     #[serde(default)]
@@ -58,6 +65,8 @@ fn valid_path(path: &str) -> bool {
         })
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProbeResult {
     Healthy {
         models: Vec<String>,
@@ -90,24 +99,125 @@ pub async fn run(g: Arc<Gateway>) {
         let g = Arc::clone(&g);
         let limit = Arc::clone(&limit);
         tasks.spawn(async move {
+            let mut samples = HashMap::new();
             loop {
-                for candidate in g.routing.probe_candidates(&name) {
+                let candidates = g.routing.probe_candidates(&name);
+                let mut awaiting_sample = false;
+                samples.retain(|id, _| candidates.iter().any(|candidate| &candidate.account == id));
+                for candidate in candidates {
                     let Ok(_permit) = limit.acquire().await else {
                         return;
                     };
                     if !g.routing.probe_current(&candidate) {
                         continue;
                     }
-                    let result = timeout(PROBE_TIMEOUT, probe(&g, &candidate, &base_url, &config))
-                        .await
-                        .unwrap_or(ProbeResult::Temporary);
-                    g.routing.apply_probe(&candidate, result);
+                    if config.shared {
+                        coordinated_probe(&g, &candidate, &base_url, &config, &mut samples).await;
+                        awaiting_sample |= !samples.contains_key(&candidate.account);
+                    } else {
+                        let result = checked_probe(&g, &candidate, &base_url, &config).await;
+                        g.routing.apply_probe(&candidate, result);
+                    }
                 }
-                sleep(Duration::from_secs(config.interval_secs)).await;
+                let delay = if awaiting_sample {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(config.interval_secs)
+                };
+                sleep(delay).await;
             }
         });
     }
     while tasks.join_next().await.is_some() {}
+}
+
+async fn checked_probe(
+    g: &Gateway,
+    candidate: &Candidate,
+    base_url: &str,
+    config: &ProbeConfig,
+) -> ProbeResult {
+    timeout(PROBE_TIMEOUT, probe(g, candidate, base_url, config))
+        .await
+        .unwrap_or(ProbeResult::Temporary)
+}
+
+async fn coordinated_probe(
+    g: &Gateway,
+    candidate: &Candidate,
+    base_url: &str,
+    config: &ProbeConfig,
+    samples: &mut HashMap<String, String>,
+) {
+    let Some((shared, generation)) = g
+        .distributed_traffic
+        .as_ref()
+        .zip(candidate.generation.as_deref())
+    else {
+        return;
+    };
+    let key = || ProbeKey {
+        upstream: &candidate.upstream,
+        account: &candidate.account,
+        generation,
+    };
+    match shared.poll_probe(key()).await {
+        Ok(ProbeAction::Wait) => {}
+        Ok(ProbeAction::Sample { token, result }) => {
+            if samples.get(&candidate.account) == Some(&token) {
+                return;
+            }
+            if let Ok(result) = serde_json::from_str::<ProbeResult>(&result)
+                && g.routing.apply_probe(candidate, result)
+            {
+                samples.insert(candidate.account.clone(), token);
+            }
+        }
+        Ok(ProbeAction::Run(token)) => {
+            if !g.routing.probe_current(candidate) {
+                return;
+            }
+            let result = checked_probe(g, candidate, base_url, config).await;
+            if !g.routing.probe_current(candidate) {
+                return;
+            }
+            // Redis owns the cooldown deadline. Followers never restart it from a delayed sample.
+            let sample = if matches!(result, ProbeResult::RateLimited { .. }) {
+                &ProbeResult::Temporary
+            } else {
+                &result
+            };
+            let Ok(encoded) = serde_json::to_string(sample) else {
+                return;
+            };
+            let confirmed = shared
+                .complete_probe(
+                    key(),
+                    &token,
+                    &encoded,
+                    Duration::from_secs(config.interval_secs),
+                )
+                .await;
+            if !matches!(confirmed, Ok(true)) {
+                return;
+            }
+            let cooldown = match &result {
+                ProbeResult::RateLimited { scope, duration } => Some((*scope, *duration)),
+                _ => None,
+            };
+            if g.routing.apply_probe(candidate, result) {
+                samples.insert(candidate.account.clone(), token);
+                if let Some((scope, duration)) = cooldown {
+                    let _ = shared
+                        .publish_cooldown(&candidate.upstream, &candidate.account, scope, duration)
+                        .await;
+                }
+            }
+        }
+        Err(_) => {
+            tracing::warn!(event="shared_probe_unavailable", upstream=%candidate.upstream, account=%candidate.account);
+        }
+    }
 }
 
 async fn probe(
