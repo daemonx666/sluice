@@ -9,3 +9,7 @@ base_url = "https://example.com/v1"
 # Values are environment variable names. Keys are stable IDs for routing logs.
 [upstreams.primary.accounts]
 team-a = "SLUICE_PRIMARY_KEY"
+
+[callers.team-a]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]
