@@ -137,6 +137,23 @@ tiers = [
 
 金额以所配货币的百万分之一表示。缓存折扣使用供应商报告的缓存输入量；缺少它时折扣档位的估算金额为空。未填写缓存费率时全部输入按同一费率计算。一次逻辑请求可关联多个上游尝试，任一已发出尝试的成本未知时，总成本也为空。重新配置费率会影响后续请求。此前记录仍显示各自的版本与费率，旧库升级保留历史用量并让新增金额列为空。
 
+### 日预算与对账
+
+日预算按调用方、币种和 UTC 日期维护。启用预算的调用方可访问 `GET /v1/usage/budget`，查看当日已结金额、跨日未结占用以及当前上限。
+
+```toml
+[usage.budget]
+admin_key_env = "SLUICE_BUDGET_ADMIN_KEY"
+
+[usage.budget.callers.automation]
+daily_limit_micros = 5000000
+reservation_micros = 100000
+```
+
+生成请求在进入上游前预留固定金额，余额不足返回 402。报价已知时以估算金额结算。确认没有对话请求发出时释放预留；已发出但用量或报价未知时保留占用，重启和跨日都不会自动释放。固定预留用于准入，实际费用可能超过预留金额，并占用后续请求的额度。
+
+管理员通过独立 Bearer Key 调用 `POST /admin/usage/reconciliations`，在核对上游记录后传入请求 ID、唯一引用、币种和确认金额。相同引用与相同参数可幂等重试，冲突返回 409。用量历史保留原估算，预算账本记录对账金额。配置中的管理员 Key 必须与调用方 Key 不同。
+
 ## 计划与验证
 
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)
@@ -155,6 +172,7 @@ python3 -B tests/native_protocols.py
 python3 -B tests/response_context.py
 python3 -B tests/protocol_conversion.py
 python3 -B tests/usage_persistence.py
+python3 -B tests/usage_budget.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0

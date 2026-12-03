@@ -1,6 +1,7 @@
 mod audit;
 mod auth;
 mod bridge;
+mod budget_http;
 mod capabilities;
 mod config;
 mod credential;
@@ -50,6 +51,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/models", get(gateway::models))
         .route("/v1/usage", get(usage_http::list))
         .route("/v1/usage/export", get(usage_http::export))
+        .route("/v1/usage/budget", get(budget_http::snapshot))
+        .route("/admin/usage/reconciliations", post(budget_http::reconcile))
         .route("/v1/chat/completions", post(gateway::chat))
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))

@@ -24,7 +24,7 @@ use std::{
     collections::HashSet,
     error::Error,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{Instant, timeout_at};
 
@@ -38,6 +38,7 @@ pub struct Gateway {
     pub(crate) config: Config,
     pub(crate) auth: Auth,
     pub(crate) usage: Option<crate::usage_store::Store>,
+    pub(crate) budget_admin: Option<String>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
     response_locks: ResponseLocks,
@@ -58,6 +59,27 @@ impl Gateway {
             .as_ref()
             .and_then(|cfg| cfg.pricing.clone())
             .map(Arc::new);
+        let budget_admin = config
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.budget.as_ref())
+            .and_then(|budget| budget.admin_key_env.as_deref())
+            .map(std::env::var)
+            .transpose()
+            .map_err(|_| "missing budget administrator credential")?;
+        if let Some(key) = &budget_admin {
+            if key.is_empty() || !key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+                return Err("invalid budget administrator credential".into());
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                header::HeaderValue::from_str(&format!("Bearer {key}"))?,
+            );
+            if auth.identify(&headers).is_some() {
+                return Err("budget administrator credential matches a caller credential".into());
+            }
+        }
         let response_store = config
             .response_store
             .as_ref()
@@ -73,6 +95,7 @@ impl Gateway {
             config,
             auth,
             usage,
+            budget_admin,
             pricing,
             response_store,
             response_locks: ResponseLocks::default(),
@@ -461,6 +484,14 @@ async fn forward(
             }
         }
     }
+    let mut reserved_budget = false;
+    let policy = g
+        .config
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.budget.as_ref())
+        .and_then(|budget| budget.callers.get(name))
+        .filter(|_| operation.is_generation());
     let mut tried = HashSet::new();
     while tried.len() < MAX_ATTEMPTS {
         if Instant::now() >= deadline {
@@ -493,6 +524,36 @@ async fn forward(
                 return reject(&mut audit, status, code);
             }
         };
+        if !reserved_budget && let Some(policy) = policy {
+            let store = g.usage.as_ref().expect("validated budget has store");
+            let currency = &g
+                .pricing
+                .as_ref()
+                .expect("validated budget has pricing")
+                .currency;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let result = timeout_at(
+                deadline,
+                store.reserve_budget(name, &audit.id, policy, currency, now),
+            )
+            .await;
+            match result {
+                Ok(Ok(())) => reserved_budget = true,
+                Ok(Err(crate::usage_store::BudgetError::Exhausted)) => {
+                    tracing::info!(event="budget_rejected",request_id=%audit.id,caller=name,alias=%alias);
+                    return reject(&mut audit, StatusCode::PAYMENT_REQUIRED, "budget_exhausted");
+                }
+                _ => {
+                    return reject(
+                        &mut audit,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "budget_unavailable",
+                    );
+                }
+            }
+        }
         tried.insert((candidate.upstream.clone(), candidate.account.clone()));
         audit.attempts = tried.len();
         audit.upstream.clone_from(&candidate.upstream);

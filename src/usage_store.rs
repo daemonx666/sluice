@@ -1,3 +1,5 @@
+mod budget;
+pub use budget::{BudgetConfig, BudgetError};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +22,8 @@ pub struct UsageConfig {
     pub path: PathBuf,
     #[serde(default)]
     pub pricing: Option<crate::pricing::Pricing>,
+    #[serde(default)]
+    pub budget: Option<BudgetConfig>,
 }
 
 impl UsageConfig {
@@ -34,6 +38,12 @@ impl UsageConfig {
         }
         if let Some(pricing) = &self.pricing {
             pricing.validate()?;
+        }
+        if let Some(budget) = &self.budget {
+            budget.validate()?;
+            if self.pricing.is_none() {
+                return Err("usage budget requires pricing".into());
+            }
         }
         Ok(())
     }
@@ -130,7 +140,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1 | 2 => {
+            1..=3 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -147,6 +157,11 @@ impl Store {
                 PRAGMA user_version = 2;",
             )
             .map_err(|_| "failed to migrate usage store".to_string())?;
+        }
+        if version <= 2 {
+            budget::migrate(&tx).map_err(|_| "failed to migrate budget store".to_owned())?;
+            tx.pragma_update(None, "user_version", 3)
+                .map_err(|_| "failed to advance budget schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
@@ -353,5 +368,6 @@ fn write_record(conn: &mut Connection, record: &UsageRecord) -> Result<(), ()> {
         tx.execute("INSERT INTO usage_attempts (request_id, attempt_index, upstream, account, model, reason, status, dispatched, cost_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![record.request_id, index, attempt.upstream, attempt.account, attempt.model, attempt.reason, attempt.status, attempt.dispatched, cost]).map_err(|_| ())?;
     }
+    budget::finish(&tx, record)?;
     tx.commit().map_err(|_| ())
 }

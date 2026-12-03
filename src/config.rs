@@ -88,6 +88,33 @@ impl Config {
         self.traffic.validate(self)?;
         if let Some(usage) = &self.usage {
             usage.validate()?;
+            if let Some(budget) = &usage.budget {
+                let pricing = usage
+                    .pricing
+                    .as_ref()
+                    .expect("validated budget has pricing");
+                for caller in budget.callers.keys() {
+                    let Some(config) = self.callers.get(caller) else {
+                        return Err(format!("unknown budget caller {caller}"));
+                    };
+                    if config
+                        .models
+                        .iter()
+                        .any(|alias| !pricing.sales.contains_key(alias))
+                    {
+                        return Err(format!(
+                            "budget caller {caller} lacks a price for an allowed alias"
+                        ));
+                    }
+                }
+                if budget
+                    .admin_key_env
+                    .as_deref()
+                    .is_some_and(|key| !valid_env_name(key) || !has_secret(key))
+                {
+                    return Err("invalid budget administrator credential reference".into());
+                }
+            }
         }
         if let Some(store) = &self.response_store {
             store.validate()?;
