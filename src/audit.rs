@@ -1,4 +1,7 @@
-use crate::traffic::Admission;
+use crate::{
+    traffic::Admission,
+    usage_store::{AttemptRecord, UsagePermit, UsageRecord},
+};
 use serde_json::Value;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -13,6 +16,9 @@ pub struct Audit {
     pub attempts: usize,
     pub admission: Admission,
     started: Instant,
+    started_at: u64,
+    usage_permit: Option<UsagePermit>,
+    attempt_rows: Vec<AttemptRecord>,
     first_ms: Option<u64>,
     prompt: Option<u64>,
     completion: Option<u64>,
@@ -33,6 +39,11 @@ impl Audit {
             attempts: 0,
             admission: Admission::default(),
             started: Instant::now(),
+            started_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs()),
+            usage_permit: None,
+            attempt_rows: Vec::new(),
             first_ms: None,
             prompt: None,
             completion: None,
@@ -52,19 +63,50 @@ impl Audit {
             self.prompt = usage
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
+                .filter(|tokens| *tokens <= i64::MAX as u64)
                 .or(self.prompt);
             self.completion = usage
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
+                .filter(|tokens| *tokens <= i64::MAX as u64)
                 .or(self.completion);
             self.total = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)
+                .filter(|tokens| *tokens <= i64::MAX as u64)
                 .or(self.total);
         }
     }
 
-    pub fn attempt(&self, reason: &str, status: u16, cooldown: Option<u64>) {
+    pub fn reserve_usage(&mut self, permit: UsagePermit) {
+        self.usage_permit = Some(permit);
+    }
+
+    pub fn begin_attempt(&mut self) {
+        if self.usage_permit.is_some() {
+            self.attempt_rows.push(AttemptRecord {
+                index: self.attempts,
+                upstream: self.upstream.clone(),
+                account: self.account.clone(),
+                model: self.model.clone(),
+                reason: "cancelled".into(),
+                status: None,
+                dispatched: false,
+            });
+        }
+    }
+
+    pub fn dispatch_attempt(&mut self) {
+        if let Some(attempt) = self.attempt_rows.last_mut() {
+            attempt.dispatched = true;
+        }
+    }
+
+    pub fn attempt(&mut self, reason: &str, status: u16, cooldown: Option<u64>) {
+        if let Some(attempt) = self.attempt_rows.last_mut() {
+            attempt.reason = reason.into();
+            attempt.status = Some(status);
+        }
         let restore_at = cooldown.and_then(|secs| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -83,11 +125,36 @@ impl Audit {
         }
         self.finished = true;
         self.admission = Admission::default();
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let total_tokens = self
+            .total
+            .or_else(|| self.prompt?.checked_add(self.completion?))
+            .filter(|tokens| *tokens <= i64::MAX as u64);
+        if let Some(permit) = self.usage_permit.take() {
+            permit.send(UsageRecord {
+                request_id: self.id.clone(),
+                caller: self.caller.clone(),
+                alias: self.alias.clone(),
+                protocol: self.protocol.name().into(),
+                outcome: outcome.into(),
+                upstream: self.upstream.clone(),
+                account: self.account.clone(),
+                model: self.model.clone(),
+                status,
+                started_at: self.started_at,
+                duration_ms: elapsed,
+                first_byte_ms: self.first_ms,
+                prompt_tokens: self.prompt,
+                completion_tokens: self.completion,
+                total_tokens,
+                attempts: std::mem::take(&mut self.attempt_rows),
+            });
+        }
         tracing::info!(event="request_completed", request_id=%self.id, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, account=%self.account, model=%self.model,
             attempts=self.attempts, protocol=?self.protocol, status, outcome, first_byte_ms=self.first_ms,
-            duration_ms=self.started.elapsed().as_millis() as u64, prompt_tokens=self.prompt,
-            completion_tokens=self.completion, total_tokens=self.total.or_else(|| self.prompt?.checked_add(self.completion?)));
+            duration_ms=elapsed, prompt_tokens=self.prompt,
+            completion_tokens=self.completion, total_tokens);
     }
 }
 

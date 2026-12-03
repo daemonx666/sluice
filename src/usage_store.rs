@@ -1,0 +1,287 @@
+use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+
+const QUEUE_CAPACITY: usize = 4096;
+const MAX_QUERY: usize = 1000;
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UsageConfig {
+    pub path: PathBuf,
+}
+
+impl UsageConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let path = self.path.as_os_str();
+        if path.is_empty()
+            || path
+                .to_str()
+                .is_some_and(|s| s.trim().is_empty() || s == ":memory:" || s.starts_with("file:"))
+        {
+            return Err("usage store path must be a persistent file path".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AttemptRecord {
+    pub index: usize,
+    pub upstream: String,
+    pub account: String,
+    pub model: String,
+    pub reason: String,
+    pub status: Option<u16>,
+    pub dispatched: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UsageRecord {
+    pub request_id: String,
+    pub caller: String,
+    pub alias: String,
+    pub protocol: String,
+    pub outcome: String,
+    pub upstream: String,
+    pub account: String,
+    pub model: String,
+    pub status: u16,
+    pub started_at: u64,
+    pub duration_ms: u64,
+    pub first_byte_ms: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub attempts: Vec<AttemptRecord>,
+}
+
+enum Command {
+    Record(Box<UsageRecord>),
+    Flush(oneshot::Sender<()>),
+}
+
+pub struct UsagePermit(mpsc::OwnedPermit<Command>);
+
+impl UsagePermit {
+    pub fn send(self, row: UsageRecord) {
+        self.0.send(Command::Record(Box::new(row)));
+    }
+}
+
+#[derive(Clone)]
+pub struct Store {
+    sender: mpsc::Sender<Command>,
+    connection: Arc<Mutex<Connection>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Store {
+    pub fn open(config: &UsageConfig) -> Result<Self, String> {
+        config.validate()?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection = Connection::open_with_flags(&config.path, flags)
+            .map_err(|_| "failed to open usage store".to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(3))
+            .map_err(|_| "failed to configure usage store".to_string())?;
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(|_| "failed to configure usage store".to_string())?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "failed to lock usage store".to_string())?;
+        let version: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|_| "failed to read usage store version".to_string())?;
+        match version {
+            0 => tx.execute_batch("CREATE TABLE usage_requests (
+                request_id TEXT PRIMARY KEY NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL,
+                protocol TEXT NOT NULL, outcome TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL,
+                model TEXT NOT NULL, status INTEGER NOT NULL, started_at INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL, first_byte_ms INTEGER, prompt_tokens INTEGER,
+                completion_tokens INTEGER, total_tokens INTEGER
+            );
+            CREATE INDEX usage_caller_time ON usage_requests(caller, started_at DESC, request_id DESC);
+            CREATE TABLE usage_attempts (
+                request_id TEXT NOT NULL REFERENCES usage_requests(request_id), attempt_index INTEGER NOT NULL,
+                upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, reason TEXT NOT NULL,
+                status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
+            );
+            PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
+            1 => {
+                tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
+                    .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
+                    .map_err(|_|"usage store is not a usage database".to_owned())?;
+            },
+            _ => return Err("unsupported usage store version".into()),
+        }
+        tx.commit()
+            .map_err(|_| "failed to commit usage store migration".to_string())?;
+        let connection = Arc::new(Mutex::new(connection));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (sender, mut receiver) = mpsc::channel::<Command>(QUEUE_CAPACITY);
+        let writer_connection = Arc::clone(&connection);
+        let writer_failed = Arc::clone(&failed);
+        std::thread::Builder::new()
+            .name("usage-writer".into())
+            .spawn(move || {
+                while let Some(command) = receiver.blocking_recv() {
+                    match command {
+                        Command::Record(record) => {
+                            let result = writer_connection
+                                .lock()
+                                .map_err(|_| ())
+                                .and_then(|mut conn| write_record(&mut conn, &record));
+                            if result.is_err() {
+                                writer_failed.store(true, Ordering::Release);
+                                tracing::error!(event = "usage_store_write_failed");
+                                break;
+                            }
+                        }
+                        Command::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .map_err(|_| "failed to start usage store writer".to_string())?;
+        Ok(Self {
+            sender,
+            connection,
+            failed,
+        })
+    }
+
+    pub async fn reserve(&self) -> Result<UsagePermit, ()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let permit = self.sender.clone().reserve_owned().await.map_err(|_| ())?;
+        if self.failed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        Ok(UsagePermit(permit))
+    }
+
+    pub async fn flush(&self) -> Result<(), ()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let (done, wait) = oneshot::channel();
+        self.sender
+            .send(Command::Flush(done))
+            .await
+            .map_err(|_| ())?;
+        wait.await.map_err(|_| ())
+    }
+
+    pub async fn query(
+        &self,
+        caller: &str,
+        request_id: Option<String>,
+        after: Option<u64>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<UsageRecord>, ()> {
+        if caller.is_empty()
+            || !(1..=MAX_QUERY).contains(&limit)
+            || self.failed.load(Ordering::Acquire)
+        {
+            return Err(());
+        }
+        let after = after.map(i64::try_from).transpose().map_err(|_| ())?;
+        let before = before.map(i64::try_from).transpose().map_err(|_| ())?;
+        if matches!((after, before), (Some(a), Some(b)) if a >= b) {
+            return Err(());
+        }
+        let connection = Arc::clone(&self.connection);
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = connection.lock().map_err(|_| ())?;
+            let mut stmt = conn.prepare("SELECT request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens
+                FROM usage_requests WHERE caller = ?1 AND (?2 IS NULL OR request_id = ?2)
+                AND (?3 IS NULL OR started_at >= ?3) AND (?4 IS NULL OR started_at < ?4)
+                ORDER BY started_at DESC, request_id DESC LIMIT ?5").map_err(|_| ())?;
+            let rows = stmt.query_map(params![caller, request_id, after, before, limit as i64], request_row).map_err(|_| ())?;
+            let mut results = Vec::new();
+            let mut attempts = conn.prepare("SELECT attempt_index, upstream, account, model, reason, status, dispatched FROM usage_attempts WHERE request_id = ?1 ORDER BY attempt_index ASC").map_err(|_| ())?;
+            for row in rows {
+                let mut record = row.map_err(|_| ())?;
+                let rows = attempts.query_map([&record.request_id], |r| Ok(AttemptRecord {
+                    index: read_number(r,0)?,
+                    upstream: r.get(1)?,
+                    account: r.get(2)?,
+                    model: r.get(3)?,
+                    reason: r.get(4)?,
+                    status: r.get(5)?,
+                    dispatched: r.get(6)?,
+                })).map_err(|_| ())?;
+                record.attempts = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ())?;
+                results.push(record);
+            }
+            Ok(results)
+        }).await.map_err(|_| ())?
+    }
+}
+
+fn read_number<T: TryFrom<i64>>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<T> {
+    let value: i64 = row.get(index)?;
+    T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+fn read_optional(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|value| {
+            u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+        })
+        .transpose()
+}
+
+fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
+    Ok(UsageRecord {
+        request_id: row.get(0)?,
+        caller: row.get(1)?,
+        alias: row.get(2)?,
+        protocol: row.get(3)?,
+        outcome: row.get(4)?,
+        upstream: row.get(5)?,
+        account: row.get(6)?,
+        model: row.get(7)?,
+        status: row.get(8)?,
+        started_at: read_number(row, 9)?,
+        duration_ms: read_number(row, 10)?,
+        first_byte_ms: read_optional(row, 11)?,
+        prompt_tokens: read_optional(row, 12)?,
+        completion_tokens: read_optional(row, 13)?,
+        total_tokens: read_optional(row, 14)?,
+        attempts: Vec::new(),
+    })
+}
+
+fn write_record(conn: &mut Connection, record: &UsageRecord) -> Result<(), ()> {
+    if record.request_id.is_empty() || record.caller.is_empty() {
+        return Err(());
+    }
+    let number = |n: u64| i64::try_from(n).map_err(|_| ());
+    let optional = |n: Option<u64>| n.map(number).transpose();
+    let tx = conn.transaction().map_err(|_| ())?;
+    tx.execute("INSERT INTO usage_requests (request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        params![record.request_id, record.caller, record.alias, record.protocol, record.outcome, record.upstream, record.account, record.model, record.status, number(record.started_at)?, number(record.duration_ms)?, optional(record.first_byte_ms)?, optional(record.prompt_tokens)?, optional(record.completion_tokens)?, optional(record.total_tokens)?]).map_err(|_| ())?;
+    for attempt in &record.attempts {
+        let index = i64::try_from(attempt.index).map_err(|_| ())?;
+        tx.execute("INSERT INTO usage_attempts (request_id, attempt_index, upstream, account, model, reason, status, dispatched) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![record.request_id, index, attempt.upstream, attempt.account, attempt.model, attempt.reason, attempt.status, attempt.dispatched]).map_err(|_| ())?;
+    }
+    tx.commit().map_err(|_| ())
+}

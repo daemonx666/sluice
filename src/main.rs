@@ -13,6 +13,8 @@ mod routing;
 mod routing_policy;
 mod stream;
 mod traffic;
+mod usage_http;
+mod usage_store;
 
 use axum::{
     Router,
@@ -41,9 +43,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(event="listening", address=%listener.local_addr()?);
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
+    let usage = state.usage.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/v1/models", get(gateway::models))
+        .route("/v1/usage", get(usage_http::list))
+        .route("/v1/usage/export", get(usage_http::export))
         .route("/v1/chat/completions", post(gateway::chat))
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))
@@ -63,6 +68,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             reload.abort();
         })
         .await?;
+    if let Some(store) = usage {
+        store
+            .flush()
+            .await
+            .map_err(|_| "could not flush usage store")?;
+    }
     Ok(())
 }
 

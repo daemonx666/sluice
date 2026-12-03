@@ -100,6 +100,19 @@ ttl_secs = 86400
 
 能力不匹配返回 400；新需求与已有会话上下文冲突返回 409。查看同一请求 ID 的 `route_excluded` 事件可定位被排除的上游、实际模型与原因。401 表示调用方 Key 无效，404 表示模型对该调用方不可用，503 表示候选不可用或已耗尽尝试预算。502 表示上游执行或响应异常，504 表示上游超时。已经输出部分 SSE 的请求通过中断结束，日志记录终止原因。
 
+### 持久化查询与导出
+
+配置独立的 SQLite 文件可查询请求历史。部署进程需要读写该目录，建议将用量文件放在实例的持久卷中。
+
+```toml
+[usage]
+path = "/var/lib/sluice/usage.sqlite3"
+```
+
+客户端使用原调用方 Bearer Key 访问 `GET /v1/usage`。按 `request_id` 查询可看到一条逻辑请求及其上游尝试，或用 `after`（含）和 `before`（不含）的 Unix 秒范围筛选。默认返回最新 100 条，`limit` 最大 1000。`GET /v1/usage/export` 以 CSV 导出相同筛选结果的逻辑请求。调用方只能查询自己的记录。
+
+终止或取消的请求也记录状态，未知 Token 用量保留为空。请求结束后异步写入，查询可见性以 SQLite 提交为准。网关正常停止时会等待已有请求并刷盘。进程被强制终止时，尚未提交的队列记录可能丢失。写入失败后记录错误并拒绝新的待计量请求，可检查存储权限和剩余空间后重启恢复。
+
 ## 计划与验证
 
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)
@@ -117,6 +130,7 @@ python3 -B tests/traffic_control.py
 python3 -B tests/native_protocols.py
 python3 -B tests/response_context.py
 python3 -B tests/protocol_conversion.py
+python3 -B tests/usage_persistence.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0

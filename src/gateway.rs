@@ -36,7 +36,8 @@ const FIRST: Duration = Duration::from_secs(10);
 
 pub struct Gateway {
     pub(crate) config: Config,
-    auth: Auth,
+    pub(crate) auth: Auth,
+    pub(crate) usage: Option<crate::usage_store::Store>,
     response_store: Option<ResponseStore>,
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
@@ -46,6 +47,11 @@ pub struct Gateway {
 impl Gateway {
     pub fn new(config: Config) -> Result<Self, Box<dyn Error>> {
         let auth = Auth::load(&config)?;
+        let usage = config
+            .usage
+            .as_ref()
+            .map(crate::usage_store::Store::open)
+            .transpose()?;
         let response_store = config
             .response_store
             .as_ref()
@@ -60,6 +66,7 @@ impl Gateway {
         Ok(Self {
             config,
             auth,
+            usage,
             response_store,
             response_locks: ResponseLocks::default(),
             routing,
@@ -430,6 +437,18 @@ async fn forward(
             .as_deref()
             .map(|id| SessionKey::new(name, &alias, id)),
     };
+    if let Some(store) = &g.usage {
+        match timeout_at(deadline, store.reserve()).await {
+            Ok(Ok(permit)) => audit.reserve_usage(permit),
+            _ => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "usage_store_unavailable",
+                );
+            }
+        }
+    }
     let mut tried = HashSet::new();
     while tried.len() < MAX_ATTEMPTS {
         if Instant::now() >= deadline {
@@ -467,6 +486,7 @@ async fn forward(
         audit.upstream.clone_from(&candidate.upstream);
         audit.model.clone_from(&candidate.model);
         audit.account.clone_from(&candidate.account);
+        audit.begin_attempt();
         let upstream_operation = if candidate.converted {
             bridge.as_ref().expect("conversion selected").operation
         } else {
@@ -550,6 +570,7 @@ async fn forward(
             audit.attempt("account_changed_before_dispatch", 503, None);
             continue;
         }
+        audit.dispatch_attempt();
         let sent_auth = request.headers().get(header::AUTHORIZATION).cloned();
         let response = match timeout_at(first_deadline, g.client.execute(request)).await {
             Ok(Ok(response)) => response,
@@ -560,13 +581,17 @@ async fn forward(
                 continue;
             }
             Ok(Err(_)) => {
+                audit.attempt("upstream_transport_error", 502, None);
                 return reject(
                     &mut audit,
                     StatusCode::BAD_GATEWAY,
                     "upstream_transport_error",
                 );
             }
-            Err(_) => return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "upstream_timeout"),
+            Err(_) => {
+                audit.attempt("upstream_timeout", 504, None);
+                return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "upstream_timeout");
+            }
         };
         let status = response.status();
         match status {
@@ -628,6 +653,7 @@ async fn forward(
                 .await;
             }
             StatusCode::NOT_FOUND if resource => {
+                audit.attempt("upstream_rejected", 404, None);
                 return reject(&mut audit, StatusCode::NOT_FOUND, "response_not_found");
             }
             _ => {
