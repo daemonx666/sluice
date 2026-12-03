@@ -381,6 +381,20 @@ curl --fail-with-body --silent --show-error \
 
 配置用量 SQLite 后，显示名称、默认对话模型、流式偏好和主题可按调用方持久保存。自动化客户端可以通过 `GET /v1/marketplace` 获取目录，通过 `GET` 或 `PUT /v1/settings` 读取和保存设置。
 
+## 内容审核
+
+`POST /v1/moderations` 支持单条文本、文本批次以及文本和图片的组合。调用方需有审核模型权限，网关按声明的输入能力选择账号并执行三层流控。省略 `model` 时优先使用有权访问的 `omni-moderation-latest`，否则选择唯一有权访问的审核别名。多个候选时传入明确别名。[完整配置](examples/moderation.toml) · [OpenAI 审核接口](https://developers.openai.com/api/reference/resources/moderations/methods/create)
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_CALLER_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"model":"omni-moderation-latest","input":"待审核文本"}' \
+  http://127.0.0.1:8080/v1/moderations
+```
+
+返回上游的类别、分数和命中标记。结构化日志 `moderation_summary` 通过 `request_id` 关联请求，只含调用方、公开别名、审核数量和命中数量。审核请求作为独立接口运行，沿用流控，并按 OpenAI 审核接口规则免收推理费。
+
 ## HTTP 扩展
 
 开启 `extensions = true` 时，SQLite 持久化扩展版本及其激活记录。Operator 登记每个版本对应的 HTTP 服务和调用角色，再按代次激活或回滚。网关使用已有出网策略检查目标和解析结果，扩展仅接收 JSON 和请求标识。[完整配置](examples/extensions.toml)
@@ -439,6 +453,7 @@ python3 -B tests/subscriptions.py
 python3 -B tests/vouchers.py
 python3 -B tests/referrals.py
 python3 -B tests/extensions.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/moderation.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv

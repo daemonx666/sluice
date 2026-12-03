@@ -6,6 +6,7 @@ pub enum Operation {
     Chat,
     Embeddings,
     Rerank,
+    Moderations,
     ImageGenerate,
     ImageEdit,
     Speech,
@@ -115,6 +116,7 @@ impl Operation {
             Self::Realtime => Protocol::Realtime,
             Self::Embeddings => Protocol::Embeddings,
             Self::Rerank => Protocol::Rerank,
+            Self::Moderations => Protocol::Moderations,
             Self::ImageGenerate => Protocol::Images,
             Self::ImageEdit => Protocol::ImageEdits,
             Self::Speech => Protocol::AudioSpeech,
@@ -160,6 +162,9 @@ impl Operation {
                 }
                 Self::Rerank => {
                     segments.push("rerank");
+                }
+                Self::Moderations => {
+                    segments.push("moderations");
                 }
                 Self::ImageGenerate => {
                     segments.extend(["images", "generations"]);
@@ -257,6 +262,7 @@ impl Operation {
         match self {
             Self::Embeddings
             | Self::Rerank
+            | Self::Moderations
             | Self::ImageGenerate
             | Self::ImageEdit
             | Self::Speech
@@ -390,6 +396,84 @@ impl Operation {
             })
     }
 
+    pub(crate) fn moderation_inputs(body: &Value) -> Option<(bool, bool)> {
+        fn image_url(value: &str) -> bool {
+            if value.trim() != value || value.chars().any(char::is_control) {
+                return false;
+            }
+            if let Some(rest) = value.strip_prefix("data:image/") {
+                let Some((media, data)) = rest.split_once(";base64,") else {
+                    return false;
+                };
+                if media.is_empty()
+                    || !media
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+                    || data.is_empty()
+                    || data.len() % 4 != 0
+                {
+                    return false;
+                }
+                let raw = data.trim_end_matches('=');
+                return !raw.is_empty()
+                    && data.len() - raw.len() <= 2
+                    && raw
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'));
+            }
+            reqwest::Url::parse(value).ok().is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        }
+        let input = body.get("input")?;
+        if input.as_str().is_some_and(|s| !s.is_empty()) {
+            return Some((true, false));
+        }
+        let items = input.as_array().filter(|v| !v.is_empty())?;
+        if items
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return Some((true, false));
+        }
+        let (mut text, mut image) = (false, false);
+        for item in items {
+            let obj = item.as_object()?;
+            match obj.get("type").and_then(Value::as_str) {
+                Some("text")
+                    if obj.keys().all(|k| matches!(k.as_str(), "type" | "text"))
+                        && obj
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty()) =>
+                {
+                    text = true
+                }
+                Some("image_url")
+                    if obj
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "type" | "image_url")) =>
+                {
+                    let reference = obj.get("image_url").and_then(Value::as_object)?;
+                    if reference.len() != 1
+                        || !reference
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .is_some_and(image_url)
+                    {
+                        return None;
+                    }
+                    image = true;
+                }
+                _ => return None,
+            }
+        }
+        Some((text, image))
+    }
+
     pub fn valid_request(self, body: &Value) -> bool {
         fn tokens(value: &Value) -> bool {
             value.as_array().is_some_and(|items| {
@@ -440,6 +524,7 @@ impl Operation {
             })
         }
         match self {
+            Self::Moderations => Self::moderation_inputs(body).is_some(),
             Self::GeminiCacheCreate => body.as_object().is_some_and(|object| {
                 !object.contains_key("name")
                     && expiration(body, false)
@@ -501,6 +586,12 @@ impl Operation {
 
     pub fn rewrite_request(self, body: &mut Value, model: &str) {
         match self.protocol() {
+            Protocol::Moderations => {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("stream");
+                    object.insert("model".into(), Value::String(model.to_owned()));
+                }
+            }
             Protocol::Gemini if self == Self::GeminiCacheCreate => {
                 if let Some(object) = body.as_object_mut() {
                     object.insert("model".into(), Value::String(format!("models/{model}")));
@@ -532,6 +623,18 @@ impl Operation {
         }
         match self {
             Self::Realtime => false,
+            Self::Moderations => {
+                object
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        !items.is_empty()
+                            && items.iter().all(|item| {
+                                item.is_object()
+                                    && item.get("flagged").and_then(Value::as_bool).is_some()
+                            })
+                    })
+            }
             Self::GeminiCacheCreate | Self::GeminiCacheGet | Self::GeminiCacheUpdate => object
                 .get("name")
                 .and_then(Value::as_str)
@@ -659,6 +762,7 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
+            Self::Moderations => None,
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -690,6 +794,7 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
+            Self::Moderations => return None,
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -770,7 +875,8 @@ impl Operation {
             | Protocol::AudioTranscriptions
             | Protocol::AudioTranslations
             | Protocol::VideoJobs
-            | Protocol::Realtime => None,
+            | Protocol::Realtime
+            | Protocol::Moderations => None,
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -867,6 +973,7 @@ impl Operation {
             | Self::JobDelete
             | Self::JobArtifact
             | Self::Realtime
+            | Self::Moderations
             | Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -1132,5 +1239,38 @@ mod tests {
         let mut rewritten = create;
         Operation::GeminiCacheCreate.rewrite_request(&mut rewritten, "real");
         assert_eq!(rewritten["model"], "models/real");
+    }
+    #[test]
+    fn moderation_validates_inputs_and_results() {
+        assert!(!Operation::Moderations.is_billable());
+        assert_eq!(
+            Operation::Moderations
+                .path("https://example.test/v1/", "alias")
+                .unwrap()
+                .path(),
+            "/v1/moderations"
+        );
+        assert_eq!(
+            Operation::Moderations.streaming(&json!({"stream":true})),
+            None
+        );
+        let mut request = json!({"input":"hello","stream":false});
+        Operation::Moderations.rewrite_request(&mut request, "real");
+        assert_eq!(request, json!({"input":"hello","model":"real"}));
+        assert!(Operation::Moderations.valid_request(&json!({"input":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]})));
+        assert!(
+            !Operation::Moderations
+                .valid_request(&json!({"input":["ok",{"type":"text","text":"mixed"}]}))
+        );
+        assert!(!Operation::Moderations.valid_request(
+            &json!({"input":[{"type":"image_url","image_url":{"url":"file:///secret"}}]})
+        ));
+        assert!(!Operation::Moderations.valid_request(&json!({"input":[{"type":"image_url","image_url":{"url":"data:image/png;base64,A==="}}]})));
+        assert!(
+            Operation::Moderations.valid_reply(
+                &json!({"results":[{"flagged":false,"categories":{"violence":false}}]})
+            )
+        );
+        assert!(!Operation::Moderations.valid_reply(&json!({"results":[{"flagged":"false"}]})));
     }
 }

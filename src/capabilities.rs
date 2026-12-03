@@ -8,6 +8,7 @@ pub enum Protocol {
     ChatCompletions,
     Embeddings,
     Rerank,
+    Moderations,
     Images,
     ImageEdits,
     AudioSpeech,
@@ -28,6 +29,7 @@ impl Protocol {
             Self::ChatCompletions => "chat_completions",
             Self::Embeddings => "embeddings",
             Self::Rerank => "rerank",
+            Self::Moderations => "moderations",
             Self::Images => "images",
             Self::ImageEdits => "image_edits",
             Self::AudioSpeech => "audio_speech",
@@ -158,7 +160,8 @@ impl Requirements {
                             | Protocol::AudioTranscriptions
                             | Protocol::AudioTranslations
                             | Protocol::VideoJobs
-                            | Protocol::Realtime => false,
+                            | Protocol::Realtime
+                            | Protocol::Moderations => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -186,6 +189,17 @@ impl Requirements {
                     result.inputs.insert(Input::Text);
                 }
             }
+            Protocol::Moderations => match crate::protocol::Operation::moderation_inputs(body) {
+                Some((text, image)) => {
+                    if text {
+                        result.inputs.insert(Input::Text);
+                    }
+                    if image {
+                        result.inputs.insert(Input::Image);
+                    }
+                }
+                None => result.unknown_input = true,
+            },
             Protocol::Realtime => {}
             Protocol::VideoJobs => {
                 if let Some(content) = body.get("content") {
@@ -661,5 +675,14 @@ mod tests {
             serde_json::to_string(&Protocol::ResponsesWebSocket).unwrap(),
             "\"responses_websocket\""
         );
+    }
+    #[test]
+    fn moderation_requires_each_present_input_modality() {
+        let body = json!({"input":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"https://example.test/image"}}]});
+        let req = Requirements::native(Protocol::Moderations, &body, false);
+        let mut profile = full_profile(Protocol::Moderations);
+        assert_eq!(req.mismatch(&profile), None);
+        profile.inputs.remove(&Input::Image);
+        assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
     }
 }

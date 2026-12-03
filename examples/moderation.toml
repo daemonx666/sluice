@@ -1,0 +1,16 @@
+listen = "127.0.0.1:8080"
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["omni-moderation-latest"]
+
+[models]
+omni-moderation-latest = [{ upstream = "provider", model = "omni-moderation-latest" }]
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+accounts = { primary = "SLUICE_UPSTREAM_KEY" }
+
+[upstreams.provider.models.omni-moderation-latest]
+protocols = ["moderations"]
+inputs = ["text", "image"]

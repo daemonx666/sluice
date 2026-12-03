@@ -179,6 +179,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/chat/completions", post(gateway::chat))
         .route("/v1/realtime", get(gateway::realtime::upgrade))
         .route("/v1/embeddings", post(gateway::embeddings))
+        .route("/v1/moderations", post(gateway::moderations))
         .route("/v1/rerank", post(gateway::rerank))
         .route("/v2/rerank", post(gateway::rerank))
         .route("/v1/images/generations", post(gateway::image_generate))

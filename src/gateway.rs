@@ -335,6 +335,28 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Chat, None).await
 }
 
+pub async fn moderations(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Moderations, None).await
+}
+
+fn default_moderation_model<'a>(config: &'a Config, caller: &str) -> Option<&'a str> {
+    const DEFAULT: &str = "omni-moderation-latest";
+    let eligible = config.callers[caller].models.iter().filter(|alias| {
+        config.models[*alias].iter().any(|target| {
+            config.upstreams[&target.upstream]
+                .models
+                .get(&target.model)
+                .is_some_and(|profile| profile.protocols.contains(&Protocol::Moderations))
+        })
+    });
+    if let Some(alias) = eligible.clone().find(|alias| alias.as_str() == DEFAULT) {
+        return Some(alias);
+    }
+    let mut eligible = eligible;
+    let only = eligible.next()?;
+    eligible.next().is_none().then_some(only.as_str())
+}
+
 pub async fn embeddings(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Embeddings, None).await
 }
@@ -720,6 +742,8 @@ async fn forward(
         input["model"]
             .as_str()
             .and_then(|model| model.strip_prefix("models/"))
+    } else if operation == Operation::Moderations && input.get("model").is_none_or(Value::is_null) {
+        default_moderation_model(&g.config, name)
     } else {
         path_model.or_else(|| input["model"].as_str())
     }) else {
@@ -1823,6 +1847,22 @@ async fn complete(
         );
     }
     operation.rewrite_reply(&mut value, &alias);
+    if operation == Operation::Moderations
+        && let Some(results) = value.get("results").and_then(Value::as_array)
+    {
+        let flagged = results
+            .iter()
+            .filter(|entry| entry["flagged"] == Value::Bool(true))
+            .count();
+        tracing::info!(
+            event = "moderation_summary",
+            request_id = %audit.id,
+            caller = %audit.caller,
+            alias = %audit.alias,
+            checked = results.len(),
+            flagged,
+        );
+    }
     if matches!(operation, Operation::Chat | Operation::Embeddings) && value.get("model").is_none()
     {
         value["model"] = Value::String(alias);
