@@ -1,8 +1,11 @@
-use crate::{admin_http, extension_http, gateway::Gateway};
+use crate::{
+    admin_http, extension_http,
+    gateway::Gateway,
+    mcp_oauth::{self, Access},
+};
 use axum::{
     body::to_bytes,
-    extract::{OriginalUri, State},
-    http::{HeaderMap, StatusCode, Uri},
+    http::{StatusCode, Uri},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -22,7 +25,7 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}})
 }
 
-pub(crate) fn list(g: &Gateway) -> Value {
+pub(crate) fn list(g: &Gateway, access: &Access) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     let mut tools = vec![
         tool(
@@ -55,6 +58,12 @@ pub(crate) fn list(g: &Gateway) -> Value {
             empty,
         ));
     }
+    tools.retain(|tool| {
+        tool["name"]
+            .as_str()
+            .and_then(mcp_oauth::tool_scope)
+            .is_some_and(|scope| access.allows(scope))
+    });
     json!({"tools":tools})
 }
 
@@ -134,7 +143,8 @@ async fn result(response: Response) -> Result<Value, ToolError> {
 
 pub(crate) async fn call(
     g: Arc<Gateway>,
-    headers: HeaderMap,
+    id: String,
+    access: Access,
     params: Value,
 ) -> Result<Value, ToolError> {
     let params = params.as_object().ok_or(ToolError::InvalidArguments)?;
@@ -157,23 +167,23 @@ pub(crate) async fn call(
             if !empty_args(&args) {
                 return Err(ToolError::InvalidArguments);
             }
-            admin_http::status(State(g), headers).await
+            admin_http::status_for(g, id, access.actor, access.role).await
         }
         "cluster_status" => {
             if !empty_args(&args) {
                 return Err(ToolError::InvalidArguments);
             }
-            admin_http::cluster(State(g), headers).await
+            admin_http::cluster_for(g, id, access.actor).await
         }
         "query_usage" => {
             let uri = usage_uri(&args)?;
-            admin_http::usage(State(g), headers, OriginalUri(uri)).await
+            admin_http::usage_for(g, id, access.actor, uri).await
         }
         "list_extensions" if g.config.extensions => {
             if !empty_args(&args) {
                 return Err(ToolError::InvalidArguments);
             }
-            extension_http::list(State(g), headers).await
+            extension_http::list_for(g, id, access.actor).await
         }
         _ => return Err(ToolError::Unknown),
     };

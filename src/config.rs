@@ -218,6 +218,15 @@ impl Config {
         }
         if let Some(management) = &self.management {
             management.validate(&has_secret)?;
+            if let Some(oauth) = &management.mcp_oauth {
+                let egress = self
+                    .egress
+                    .as_ref()
+                    .ok_or("management MCP OAuth requires an egress policy")?;
+                let endpoint = reqwest::Url::parse(&oauth.introspection_url)
+                    .map_err(|_| "invalid MCP token introspection URL")?;
+                egress.check_url(&endpoint)?;
+            }
             if management.identity
                 && self
                     .usage

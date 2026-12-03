@@ -20,6 +20,7 @@ mod gateway;
 mod gemini_cache;
 mod identity_http;
 mod marketplace_http;
+mod mcp_oauth;
 mod mcp_tools;
 mod media_artifacts;
 mod media_jobs;
@@ -129,6 +130,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/readyz", get(gateway::ready))
         .route("/admin", get(admin_http::console))
         .route("/admin/mcp", get(admin_mcp::get).post(admin_mcp::post))
+        .route(
+            "/.well-known/oauth-protected-resource/admin/mcp",
+            get(admin_mcp::metadata),
+        )
         .route("/admin/", get(admin_http::console))
         .route("/admin/console.css", get(admin_http::console))
         .route("/admin/console.js", get(admin_http::console))

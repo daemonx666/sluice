@@ -1,6 +1,7 @@
 use crate::{
     admin_http,
     gateway::Gateway,
+    mcp_oauth::{self, Access, Error as OAuthError, OAuth},
     mcp_tools::{self, ToolError},
 };
 use axum::{
@@ -59,18 +60,69 @@ fn enabled(g: &Gateway) -> bool {
         .as_ref()
         .is_some_and(|settings| settings.mcp)
 }
-fn authenticate(g: &Gateway, headers: &HeaderMap, id: &str) -> Result<(), Response> {
-    match admin_http::authenticate(g, headers, false, id, "mcp_access") {
-        Ok(_) => Ok(()),
-        Err(mut response) => {
-            if response.status() == StatusCode::UNAUTHORIZED {
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            }
-            Err(response)
-        }
+fn oauth(g: &Gateway) -> Option<&OAuth> {
+    g.management.as_ref()?.mcp_oauth.as_ref()
+}
+
+fn auth_failure(g: &Gateway, id: &str, actor: &str, error: OAuthError) -> Response {
+    let (status, code) = match error {
+        OAuthError::Missing | OAuthError::Invalid => (
+            StatusCode::UNAUTHORIZED,
+            if oauth(g).is_some() {
+                "invalid_mcp_credential"
+            } else {
+                "invalid_admin_key"
+            },
+        ),
+        OAuthError::Scope(_) => (StatusCode::FORBIDDEN, "insufficient_scope"),
+        OAuthError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_introspection_unavailable",
+        ),
+    };
+    admin_http::audit(actor, "mcp_access", code, id);
+    let mut response = admin_http::error(id, status, code);
+    if let Some(challenge) = oauth(g)
+        .and_then(|oauth| oauth.challenge(error))
+        .or_else(|| {
+            (status == StatusCode::UNAUTHORIZED).then(|| HeaderValue::from_static("Bearer"))
+        })
+    {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
     }
+    response
+}
+
+async fn authenticate(g: &Gateway, headers: &HeaderMap, id: &str) -> Result<Access, Response> {
+    if let Some((actor, role)) = g
+        .management
+        .as_ref()
+        .and_then(|auth| auth.identify(headers))
+    {
+        return Ok(Access::key(actor.to_owned(), role));
+    }
+    let token = admin_http::bearer(headers)
+        .ok_or_else(|| auth_failure(g, id, "unknown", OAuthError::Missing))?;
+    let oauth = oauth(g).ok_or_else(|| auth_failure(g, id, "unknown", OAuthError::Invalid))?;
+    oauth
+        .identify(g, token)
+        .await
+        .map_err(|error| auth_failure(g, id, "unknown", error))
+}
+
+pub async fn metadata(State(g): State<Arc<Gateway>>) -> Response {
+    if enabled(&g)
+        && let Some(oauth) = oauth(&g)
+    {
+        return admin_http::response(
+            &uuid::Uuid::new_v4().to_string(),
+            StatusCode::OK,
+            oauth.metadata(g.config.extensions),
+        );
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 fn valid_version(headers: &HeaderMap) -> bool {
     let mut versions = headers.get_all("mcp-protocol-version").iter();
@@ -252,7 +304,7 @@ pub async fn get(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response 
     if !enabled(&g) {
         return empty(&id, StatusCode::NOT_FOUND);
     }
-    if let Err(response) = authenticate(&g, &headers, &id) {
+    if let Err(response) = authenticate(&g, &headers, &id).await {
         return response;
     }
     if !valid_version(&headers) {
@@ -274,9 +326,10 @@ pub async fn post(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     if !enabled(&g) {
         return empty(&id, StatusCode::NOT_FOUND);
     }
-    if let Err(response) = authenticate(&g, req.headers(), &id) {
-        return response;
-    }
+    let access = match authenticate(&g, req.headers(), &id).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
     if !valid_version(req.headers()) {
         return empty(&id, StatusCode::BAD_REQUEST);
     }
@@ -286,7 +339,6 @@ pub async fn post(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     if !content_type(req.headers()) {
         return empty(&id, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let headers = req.headers().clone();
     let body = match timeout_at(deadline, to_bytes(req.into_body(), MAX_BODY)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return empty(&id, StatusCode::PAYLOAD_TOO_LARGE),
@@ -339,15 +391,23 @@ pub async fn post(State(g): State<Arc<Gateway>>, req: Request) -> Response {
             if params.is_some_and(|v| !v.is_object() || v.get("cursor").is_some()) {
                 return rpc_error(&id, StatusCode::OK, rpc_id, -32602, "Invalid params");
             }
-            mcp_tools::list(&g)
+            mcp_tools::list(&g, &access)
         }
         "tools/call" => {
             let Some(params) = params.filter(|v| v.is_object()) else {
                 return rpc_error(&id, StatusCode::OK, rpc_id, -32602, "Invalid params");
             };
+            if let Some(scope) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(mcp_oauth::tool_scope)
+                && !access.allows(scope)
+            {
+                return auth_failure(&g, &id, &access.actor, OAuthError::Scope(scope));
+            }
             match timeout_at(
                 deadline,
-                mcp_tools::call(Arc::clone(&g), headers, params.clone()),
+                mcp_tools::call(Arc::clone(&g), id.clone(), access, params.clone()),
             )
             .await
             {

@@ -572,6 +572,23 @@ curl --fail-with-body --silent --show-error \
 
 连接完成后由客户端发送初始化通知，再通过 `tools/list` 和 `tools/call` 发现与调用工具。该入口接受服务器到服务器或命令行客户端的请求，使用同一套管理审计和凭证。
 
+### MCP OAuth
+
+已有授权服务器时，可配置独立的 MCP 资源与 RFC 7662 令牌内省端点。授权服务器需为资源 URL 签发有到期时间的 Bearer 访问令牌，内省端点只接受访问令牌，并返回 `active`、`aud`、`exp`、`sub`、`token_type` 和 `scope`。将授权服务器加入出网白名单，预先注册 MCP 客户端，并向它授予所需作用域。
+
+[management.mcp_oauth] 示例如下。
+
+```toml
+[management.mcp_oauth]
+resource = "https://gateway.example.com/admin/mcp"
+issuer = "https://id.example.com/realms/platform"
+introspection_url = "https://id.example.com/realms/platform/protocol/openid-connect/token/introspect"
+client_id = "sluice-resource-server"
+client_secret_env = "SLUICE_MCP_INTROSPECTION_SECRET"
+```
+
+`mcp:access` 用于连接与发现。各工具还分别要求 `mcp:gateway:read`、`mcp:cluster:read`、`mcp:usage:read` 或 `mcp:extensions:read`。`mcp:usage:read` 是管理权限，可以按任意调用方查询用量。OAuth 令牌只能用于 MCP。Viewer 和 Operator Key 沿用现有管理权限。[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) · [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)
+
 ## Ollama 模型部署管理
 
 将受管实例和可操作模型配置在 `[deployments]`。Viewer 可以查询已安装及运行中的模型。Operator 可以拉取、加载或卸载白名单内的模型。管理请求与推理共用出网策略，拉取等待时间最多五分钟。[完整配置](examples/model-deployments.toml) · [Ollama 拉取接口](https://docs.ollama.com/api/pull)

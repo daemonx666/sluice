@@ -69,13 +69,18 @@ fn finished(actor: &str, action: &'static str, id: &str, result: Response) -> Re
     result
 }
 
+const EXTENSION_LIST: &str = "extension_list";
+
 pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    const ACTION: &str = "extension_list";
     let id = uuid::Uuid::new_v4().to_string();
-    let (actor, _) = match authenticate(&g, &headers, false, &id, ACTION) {
+    let (actor, _) = match authenticate(&g, &headers, false, &id, EXTENSION_LIST) {
         Ok(v) => v,
         Err(e) => return e,
     };
+    list_for(g, id, actor).await
+}
+
+pub(crate) async fn list_for(g: Arc<Gateway>, id: String, actor: String) -> Response {
     let result = if !g.config.extensions {
         error(&id, StatusCode::NOT_FOUND, "extensions_not_found")
     } else if let Some(store) = store(&g) {
@@ -95,7 +100,7 @@ pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response
             "extension_unavailable",
         )
     };
-    finished(&actor, ACTION, &id, result)
+    finished(&actor, EXTENSION_LIST, &id, result)
 }
 
 pub async fn view(

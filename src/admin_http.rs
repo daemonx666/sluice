@@ -24,6 +24,8 @@ pub struct ManagementConfig {
     #[serde(default)]
     pub mcp: bool,
     #[serde(default)]
+    pub mcp_oauth: Option<crate::mcp_oauth::Config>,
+    #[serde(default)]
     pub identity: bool,
     pub admins: BTreeMap<String, AdminSpec>,
 }
@@ -55,6 +57,12 @@ impl ManagementConfig {
         if self.admins.is_empty() {
             return Err("management admins must not be empty".into());
         }
+        if let Some(oauth) = &self.mcp_oauth {
+            if !self.mcp {
+                return Err("MCP OAuth requires management MCP".into());
+            }
+            oauth.validate(secret_exists)?;
+        }
         for (id, spec) in &self.admins {
             if !valid_id(id)
                 || spec.key_env.is_empty()
@@ -70,6 +78,7 @@ impl ManagementConfig {
 }
 
 pub struct AdminAuth {
+    pub(crate) mcp_oauth: Option<crate::mcp_oauth::OAuth>,
     credentials: Vec<(String, Role, String)>,
 }
 
@@ -97,24 +106,34 @@ impl AdminAuth {
             }
             credentials.push((id.clone(), spec.role, key));
         }
-        Ok(Self { credentials })
+        let mcp_oauth = config
+            .mcp_oauth
+            .as_ref()
+            .map(crate::mcp_oauth::OAuth::load)
+            .transpose()?;
+        Ok(Self {
+            credentials,
+            mcp_oauth,
+        })
     }
 
-    fn identify(&self, headers: &HeaderMap) -> Option<(&str, Role)> {
-        let mut auth = headers.get_all(header::AUTHORIZATION).iter();
-        let value = auth.next()?.to_str().ok()?;
-        if auth.next().is_some() {
-            return None;
-        }
-        let (scheme, key) = value.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("bearer") || key.is_empty() {
-            return None;
-        }
+    pub(crate) fn identify(&self, headers: &HeaderMap) -> Option<(&str, Role)> {
+        let key = bearer(headers)?;
         self.credentials
             .iter()
             .find(|(_, _, expected)| expected == key)
             .map(|(id, role, _)| (id.as_str(), *role))
     }
+}
+
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let value = auth.next()?.to_str().ok()?;
+    if auth.next().is_some() {
+        return None;
+    }
+    let (scheme, key) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !key.is_empty()).then_some(key)
 }
 
 pub async fn console(State(g): State<Arc<Gateway>>, OriginalUri(uri): OriginalUri) -> Response {
@@ -292,6 +311,10 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
         Ok(v) => v,
         Err(e) => return e,
     };
+    status_for(g, id, actor, role).await
+}
+
+pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role: Role) -> Response {
     let worker = Arc::clone(&g);
     let revisions = match tokio::time::timeout(
         TIMEOUT,
@@ -336,6 +359,10 @@ pub async fn cluster(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respo
         Ok(actor) => actor,
         Err(error) => return error,
     };
+    cluster_for(g, id, actor).await
+}
+
+pub(crate) async fn cluster_for(g: Arc<Gateway>, id: String, actor: String) -> Response {
     match tokio::time::timeout(
         TIMEOUT,
         crate::cluster::Cluster::snapshot(g.distributed_traffic.as_deref()),
@@ -485,6 +512,15 @@ pub async fn usage(
         Ok(v) => v,
         Err(e) => return e,
     };
+    usage_for(g, id, actor, uri).await
+}
+
+pub(crate) async fn usage_for(
+    g: Arc<Gateway>,
+    id: String,
+    actor: String,
+    uri: axum::http::Uri,
+) -> Response {
     let filter = match usage_filter(uri.query()) {
         Ok(v) => v,
         Err(_) => {

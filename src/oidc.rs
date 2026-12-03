@@ -32,7 +32,7 @@ pub struct Config {
     pub required_amr: Vec<String>,
 }
 
-fn secure_url(url: &reqwest::Url) -> bool {
+pub(crate) fn secure_url(url: &reqwest::Url) -> bool {
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
         Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
