@@ -2,6 +2,7 @@ mod admin_http;
 mod admin_state;
 mod audit;
 mod auth;
+mod backup;
 mod bridge;
 mod budget_http;
 mod capabilities;
@@ -49,6 +50,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
     let path = env::var_os("SLUICE_CONFIG").unwrap_or_else(|| "sluice.toml".into());
     let path = std::path::PathBuf::from(path);
+    if run_maintenance(&path)? {
+        return Ok(());
+    }
     let source = read_config_source(&path)?;
     let config = parse_config(&source)?;
     let addr = config.listen;
@@ -165,6 +169,35 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .map_err(|_| "could not flush usage store")?;
     }
     Ok(())
+}
+
+fn run_maintenance(config_path: &std::path::Path) -> Result<bool, String> {
+    use std::path::Path;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let usage = "usage: sluice [serve | backup <new-dir> | restore <snapshot-dir> <new-dir>]";
+    let (operation, databases) = match args.as_slice() {
+        [] => return Ok(false),
+        [command] if command == "serve" => return Ok(false),
+        [command] if command == "--help" || command == "-h" => {
+            println!("{usage}");
+            return Ok(true);
+        }
+        [command, destination] if command == "backup" => {
+            let config: Config = toml::from_str(&read_config_source(config_path)?)
+                .map_err(|_| "invalid configuration for backup".to_owned())?;
+            ("backup", backup::backup(&config, Path::new(destination))?)
+        }
+        [command, source, destination] if command == "restore" => (
+            "restore",
+            backup::restore(Path::new(source), Path::new(destination))?,
+        ),
+        _ => return Err(usage.to_owned()),
+    };
+    println!(
+        "{}",
+        serde_json::json!({"operation":operation,"databases":databases})
+    );
+    Ok(true)
 }
 
 fn read_config_source(path: &std::path::Path) -> Result<String, String> {

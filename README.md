@@ -228,6 +228,18 @@ key_env = "SLUICE_OBSERVER_KEY"
 
 管理 API 在线修改上游账号配置。模型、调用方和监听地址等改动在预览中报告 `restart_required`。应用和回滚拒绝过时的 revision，成功后同时更新运行中账号池和磁盘，旧版配置写入同目录的 `.sluice-admin-rollback` 后缀文件。部署时应协调外部文件编辑与管理写入。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 不返回配置正文或秘密。
 
+## SQLite 备份与恢复
+
+备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
+
+```bash
+cargo build --locked
+SLUICE_CONFIG=/etc/sluice/sluice.toml ./target/debug/sluice backup /var/backups/sluice-snapshot
+./target/debug/sluice restore /var/backups/sluice-snapshot /var/lib/sluice/restored
+```
+
+[SQLite 在线备份说明](https://www.sqlite.org/backup.html)
+
 ## 计划与验证
 
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)
@@ -260,6 +272,7 @@ python3 -B tests/video_jobs.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/gemini_cache.py
 python3 -B tests/tool_cache.py
 python3 -B tests/distributed_traffic.py
+python3 -B tests/backup_restore.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/responses_ws.py
 ```
 
