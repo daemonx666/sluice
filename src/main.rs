@@ -135,6 +135,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/portal", get(portal_http::serve))
         .route("/portal/", get(portal_http::serve))
         .route("/portal/announcements", get(portal_http::announcements))
+        .route(
+            "/portal/announcements/{id}/read",
+            post(portal_http::mark_announcement_read),
+        )
         .route("/portal/announcements/embed", get(portal_http::embed))
         .route("/portal/portal.css", get(portal_http::serve))
         .route("/portal/portal.js", get(portal_http::serve))

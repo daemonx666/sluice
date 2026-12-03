@@ -162,6 +162,10 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
     {
         return Err("unsupported PostgreSQL usage schema".into());
     }
+    if exists {
+        tx.batch_execute("CREATE TABLE IF NOT EXISTS user_announcement_reads (caller TEXT NOT NULL, announcement_id TEXT NOT NULL, read_at BIGINT NOT NULL, PRIMARY KEY(caller,announcement_id))")
+            .map_err(|_| err())?;
+    }
     tx.batch_execute("CREATE TABLE IF NOT EXISTS sluice_account_guards(caller TEXT NOT NULL,currency TEXT NOT NULL,PRIMARY KEY(caller,currency))").map_err(|_| err())?;
     for (kind, name, _) in &schema {
         if kind != "table" {

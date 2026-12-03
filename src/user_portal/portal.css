@@ -115,6 +115,15 @@ label, dt { font-weight: 600; }
 .announcements li + li { margin-block-start: .65rem; padding-block-start: .65rem; border-block-start: 1px solid var(--line); }
 .announcements strong, .announcements p { overflow-wrap: anywhere; }
 .announcements p { white-space: pre-line; color: var(--muted); }
+.announcement-action { margin-block-start: .35rem; }
+.announcement-action[aria-disabled="true"] {
+  background: transparent;
+  color: var(--muted);
+  border-color: var(--line);
+  cursor: default;
+}
+#announcement-status { margin: 0; }
+#announcement-status:not(:empty) { margin-block-start: .6rem; }
 .announcements:not([hidden]) + .signin { margin-block-start: clamp(1.2rem, 6vh, 4rem); }
 #wallet-checkin { margin-block: 1rem; }
 .signin h1 { font-size: 2rem; margin-bottom: .3rem; }

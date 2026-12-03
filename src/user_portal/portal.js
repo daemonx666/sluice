@@ -569,11 +569,50 @@ byId("use-key").addEventListener("click", () => {
   const form = byId("signin");
   form.requestSubmit(form.querySelector('button[type="submit"]'));
 });
-async function loadAnnouncements(key) {
+function announcementRow({ title, body, id, read }, key) {
+  const row = element("li");
+  row.append(element("strong", title), element("p", body));
+  if (!key || typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id) || typeof read !== "boolean") {
+    return row;
+  }
+  const button = element("button", read ? "已读" : "标为已读", "announcement-action");
+  button.type = "button";
+  button.dataset.announcementId = id;
+  button.setAttribute("aria-label", (read ? "已读：" : "标为已读：") + title);
+  if (read) button.setAttribute("aria-disabled", "true");
+  button.addEventListener("click", async () => {
+    const current = session;
+    if (!current || current.key !== key || button.hasAttribute("aria-disabled")) return;
+    button.setAttribute("aria-disabled", "true");
+    text("announcement-status", "");
+    try {
+      await json("/portal/announcements/" + id + "/read", key, { method: "POST" });
+      if (session !== current) return;
+      button.textContent = "已读";
+      button.setAttribute("aria-label", "已读：" + title);
+      if (!button.isConnected) void loadAnnouncements(key, true);
+    } catch (error) {
+      if (session !== current) return;
+      button.removeAttribute("aria-disabled");
+      text("announcement-status", error.message);
+    }
+  });
+  row.append(button);
+  return row;
+}
+
+async function loadAnnouncements(key, keepVisible = false) {
   const version = ++announcementsVersion;
   clearTimeout(announcementsRefresh);
-  byId("announcements").hidden = true;
-  byId("announcement-list").replaceChildren();
+  const section = byId("announcements");
+  const list = byId("announcement-list");
+  const focusedId = list.contains(document.activeElement)
+    ? document.activeElement.dataset.announcementId : undefined;
+  if (!keepVisible) {
+    section.hidden = true;
+    list.replaceChildren();
+    text("announcement-status", "");
+  }
   try {
     const headers = key ? { Authorization: "Bearer " + key } : {};
     const reply = await fetch("/portal/announcements", { headers, cache: "no-store", credentials: "omit" });
@@ -583,14 +622,13 @@ async function loadAnnouncements(key) {
     if (Number.isSafeInteger(refresh) && refresh > 0) {
       announcementsRefresh = setTimeout(() => void loadAnnouncements(key), refresh * 1000);
     }
-    if (!Array.isArray(data) || data.length === 0) return;
-    const rows = data.map(({ title, body }) => {
-      const row = element("li");
-      row.append(element("strong", title), element("p", body));
-      return row;
-    });
-    byId("announcement-list").replaceChildren(...rows);
-    byId("announcements").hidden = false;
+    const rows = Array.isArray(data) ? data.map((entry) => announcementRow(entry, key)) : [];
+    list.replaceChildren(...rows);
+    section.hidden = rows.length === 0;
+    if (focusedId && document.activeElement === document.body) {
+      [...list.querySelectorAll("button[data-announcement-id]")]
+        .find((button) => button.dataset.announcementId === focusedId)?.focus();
+    }
   } catch {
     // Announcements are optional when the portal loads.
   }

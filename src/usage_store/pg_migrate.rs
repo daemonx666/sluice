@@ -36,6 +36,7 @@ const TABLES: &[&str] = &[
     "wallet_referral_bindings",
     "wallet_referral_rewards",
     "user_preferences",
+    "user_announcement_reads",
     "extensions",
     "extension_versions",
     "identity_teams",
@@ -122,7 +123,7 @@ fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
     let version: i64 = copy
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|_| ERROR.to_owned())?;
-    if !(1..=18).contains(&version) {
+    if !(1..=19).contains(&version) {
         return Err("unsupported migration source version".into());
     }
     copy.prepare("SELECT request_id FROM usage_requests LIMIT 0")

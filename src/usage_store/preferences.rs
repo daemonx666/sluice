@@ -2,7 +2,10 @@ use super::Store;
 use super::database::{Queries, Row};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering},
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +64,24 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     );",
     )
 }
+pub(super) fn migrate_announcement_reads(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE user_announcement_reads (
+            caller TEXT NOT NULL,
+            announcement_id TEXT NOT NULL,
+            read_at INTEGER NOT NULL,
+            PRIMARY KEY(caller,announcement_id)
+        );",
+    )
+}
+
+fn valid_announcement_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 fn read_row(row: &Row<'_>) -> rusqlite::Result<Preferences> {
     let streaming: i64 = row.get(2)?;
     let theme: String = row.get(3)?;
@@ -85,6 +106,68 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Preferences> {
     Ok(value)
 }
 impl Store {
+    pub async fn announcement_reads(
+        &self,
+        caller: &str,
+        ids: &[String],
+    ) -> Result<BTreeSet<String>, ()> {
+        if !valid_caller(caller)
+            || ids.len() > 10
+            || ids.iter().any(|id| !valid_announcement_id(id))
+            || self.failed.load(Ordering::Acquire)
+        {
+            return Err(());
+        }
+        let caller = caller.to_owned();
+        let ids = ids.to_vec();
+        let connection = Arc::clone(&self.connection);
+        tokio::task::spawn_blocking(move || {
+            let mut db = connection.lock().map_err(|_| ())?;
+            let tx = db.transaction().map_err(|_| ())?;
+            let mut found = BTreeSet::new();
+            for id in ids {
+                let read_at = tx.query_row(
+                    "SELECT read_at FROM user_announcement_reads WHERE caller=?1 AND announcement_id=?2",
+                    params![caller, id],
+                    |row| row.get::<_, i64>(0),
+                ).optional().map_err(|_| ())?;
+                if let Some(read_at) = read_at {
+                    if read_at <= 0 {
+                        return Err(());
+                    }
+                    found.insert(id);
+                }
+            }
+            tx.commit().map_err(|_| ())?;
+            Ok(found)
+        }).await.map_err(|_| ())?
+    }
+
+    pub async fn mark_announcement_read(&self, caller: &str, id: &str) -> Result<(), ()> {
+        if !valid_caller(caller)
+            || !valid_announcement_id(id)
+            || self.failed.load(Ordering::Acquire)
+        {
+            return Err(());
+        }
+        let caller = caller.to_owned();
+        let id = id.to_owned();
+        let connection = Arc::clone(&self.connection);
+        tokio::task::spawn_blocking(move || {
+            let mut db = connection.lock().map_err(|_| ())?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| ())?;
+            let read_at = tx.resource_now().map_err(|_| ())?;
+            if read_at <= 0 {
+                return Err(());
+            }
+            tx.execute(
+                "INSERT INTO user_announcement_reads(caller,announcement_id,read_at) VALUES (?1,?2,?3) ON CONFLICT(caller,announcement_id) DO NOTHING",
+                params![caller, id, read_at],
+            ).map_err(|_| ())?;
+            tx.commit().map_err(|_| ())
+        }).await.map_err(|_| ())?
+    }
+
     pub async fn preferences(&self, caller: &str) -> Result<Preferences, ()> {
         if !valid_caller(caller) || self.failed.load(Ordering::Acquire) {
             return Err(());
@@ -121,6 +204,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn announcement_ids_are_fixed_lowercase_sha256() {
+        assert!(valid_announcement_id(&"a1".repeat(32)));
+        assert!(!valid_announcement_id(&"A1".repeat(32)));
+        assert!(!valid_announcement_id(&"a1".repeat(31)));
+        assert!(!valid_announcement_id(&"g1".repeat(32)));
+    }
+
+    #[test]
+    fn announcement_table_separates_callers_and_deduplicates() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        migrate_announcement_reads(&tx).unwrap();
+        let id = "a1".repeat(32);
+        for caller in ["one", "one", "two"] {
+            tx.execute(
+                "INSERT INTO user_announcement_reads(caller,announcement_id,read_at) VALUES (?1,?2,?3) ON CONFLICT(caller,announcement_id) DO NOTHING",
+                params![caller, id, 123],
+            ).unwrap();
+        }
+        let count: i64 = tx
+            .query_row("SELECT count(*) FROM user_announcement_reads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+        tx.commit().unwrap();
+    }
+
     #[test]
     fn validates_names_and_defaults() {
         let value = Preferences::default();

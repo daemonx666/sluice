@@ -67,7 +67,10 @@ class PostgresUsage(unittest.TestCase):
         self.stripe.release = threading.Event()
         threading.Thread(target=self.stripe.serve_forever, daemon=True).start()
         self.addCleanup(self.stop_stripe)
+        self.legacy_binary = os.environ.get("TEST_LEGACY_SLUICE_BINARY")
+        self.boot_old_postgres = self._testMethodName == "test_sqlite_snapshot_migration_and_replayed_payment"
         shared_fixture.SharedUsage.setUp(self)
+        self.boot_old_postgres = False
 
     def stop_stripe(self):
         self.stripe.release.set()
@@ -82,7 +85,7 @@ class PostgresUsage(unittest.TestCase):
                     LOCAL_SHARED_OPERATOR=OPERATOR, LOCAL_SHARED_BUDGET_ADMIN="shared-local-budget-admin",
                     TEST_STRIPE_KEY=STRIPE_KEY, TEST_STRIPE_WEBHOOK=WEBHOOK_SECRET)
 
-    def start_gateway(self, db, namespace, *, sqlite=False, must_fail=False):
+    def start_gateway(self, db, namespace, *, sqlite=False, must_fail=False, binary=None):
         port = free_port()
         path = self.root / f"pg-config-{port}.toml"
         usage = f'path = {json.dumps(str(db))}\nshared_local = true' if sqlite else 'backend = "postgres"\npostgres_url_env = "TEST_PG_DSN"'
@@ -140,7 +143,9 @@ models = ["chat"]
 ''')
         log = open(self.root / f"pg-gateway-{port}.log", "w+")
         self.logs.append(log)
-        proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=self.environment(path), stdout=log, stderr=log)
+        if binary is None:
+            binary = self.legacy_binary if self.boot_old_postgres and self.legacy_binary else BINARY
+        proc = subprocess.Popen([str(binary)], cwd=ROOT, env=self.environment(path), stdout=log, stderr=log)
         self.procs.append(proc)
         if not sqlite:
             self.pg_config = path
@@ -301,7 +306,13 @@ models = ["chat"]
     def test_sqlite_snapshot_migration_and_replayed_payment(self):
         self.stop_processes()
         sqlite_db = self.root / "historic.sqlite"
-        source = self.start_gateway(sqlite_db, "migration-source", sqlite=True)
+        if self.legacy_binary:
+            before = subprocess.check_output(
+                ["psql", self.pg_dsn, "-XAtc", "SELECT to_regclass('user_announcement_reads') IS NULL"],
+                text=True, timeout=10)
+            self.assertEqual(before.strip(), "t")
+        source = self.start_gateway(sqlite_db, "migration-source", sqlite=True,
+                                    binary=self.legacy_binary)
         base = self.bind(source)
         order_id = self.create_order(source)
         self.assertEqual(self.webhook(source, order_id)[0], 204)
@@ -312,13 +323,22 @@ models = ["chat"]
         self.stop_processes()
         snapshot = self.root / "historic-snapshot.sqlite"
         with sqlite3.connect(sqlite_db) as src, sqlite3.connect(snapshot) as dst:
+            if self.legacy_binary:
+                self.assertEqual(src.execute("PRAGMA user_version").fetchone()[0], 18)
             src.backup(dst)
+        snapshot_digest = hashlib.sha256(snapshot.read_bytes()).digest()
         result = subprocess.run([str(BINARY), "migrate-usage-postgres", str(snapshot)], cwd=ROOT,
                                 env=self.environment(self.pg_config), capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         replay = subprocess.run([str(BINARY), "migrate-usage-postgres", str(snapshot)], cwd=ROOT,
                                 env=self.environment(self.pg_config), capture_output=True, timeout=30)
         self.assertEqual(replay.returncode, 0, replay.stderr.decode(errors="replace"))
+        self.assertEqual(hashlib.sha256(snapshot.read_bytes()).digest(), snapshot_digest)
+        if self.legacy_binary:
+            after = subprocess.check_output(
+                ["psql", self.pg_dsn, "-XAtc", "SELECT COUNT(*) FROM user_announcement_reads"],
+                text=True, timeout=10)
+            self.assertEqual(after.strip(), "0")
         first = self.start_gateway(self.db, "migration-target")
         second = self.start_gateway(self.db, "migration-target")
         for port in (first, second):

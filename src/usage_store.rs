@@ -324,7 +324,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=18 => {
+            1..=19 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -435,6 +435,12 @@ impl Store {
             .map_err(|_| "failed to initialize usage identity".to_owned())?;
             tx.pragma_update(None, "user_version", 18)
                 .map_err(|_| "failed to advance usage identity schema".to_owned())?;
+        }
+        if version <= 18 {
+            preferences::migrate_announcement_reads(&tx)
+                .map_err(|_| "failed to migrate announcement reads".to_owned())?;
+            tx.pragma_update(None, "user_version", 19)
+                .map_err(|_| "failed to advance announcement reads schema".to_owned())?;
         }
         let identity: (i64, String) = tx
             .query_row(

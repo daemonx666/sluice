@@ -51,3 +51,5 @@
 | 使用方式 | New API 提供 Electron 桌面打包；Sub2API 有适合单用户或内网的 Simple Mode。已提供回环桌面入口及 macOS 本地应用包脚本，沿用调用方门户和服务配置。[Electron](https://github.com/QuantumNous/new-api/tree/5911c8cca/electron) · [Simple Mode](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md#simple-mode) |
 
 HTTP Chat、Responses、Messages、Gemini 和 Bedrock Converse 共用可按别名配置的本地文本审核和脱敏。Responses 和 Realtime WebSocket 帧复用相同规则。Ollama 后台任务已覆盖排队、幂等、状态查询和中断核对。
+
+门户公告已读以调用方和公告版本隔离，现有 SQLite 和共享 PostgreSQL 都持久化状态。桌面签名发行需对应平台账户和证书。

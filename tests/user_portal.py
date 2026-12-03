@@ -49,7 +49,8 @@ class UserPortal(unittest.TestCase):
         self.server.hold_portal_stream = False
 
     def start_process(self):
-        if self._testMethodName == "test_public_announcements_show_current_entries_as_plain_text":
+        if self._testMethodName in ("test_public_announcements_show_current_entries_as_plain_text",
+                                    "test_announcement_read_receipts_survive_reload_and_isolate_callers"):
             config = self.path.read_text()
             if "[[portal_announcements]]" not in config:
                 config = 'portal_announcement_embed_origins = ["https://news.example"]\n' + config
@@ -226,6 +227,55 @@ ends_at = 1
         expect(announcements).not_to_contain_text("调用方定向通知")
         widths = page.evaluate("() => [document.documentElement.scrollWidth, innerWidth]")
         self.assertLessEqual(*widths)
+        self.assertEqual(errors, [])
+
+    def test_announcement_read_receipts_survive_reload_and_isolate_callers(self):
+        status, _, raw = self.request("GET", "/portal/announcements", key=None)
+        self.assertEqual(status, 200, raw)
+        public = json.loads(raw)["data"]
+        self.assertEqual(public, [{"title": "维护通知", "body": '<img src=x onerror="window.__portal_xss=1">'}])
+        status, _, raw = self.request("GET", "/portal/announcements", key=CALLER_A)
+        self.assertEqual(status, 200, raw)
+        entries = json.loads(raw)["data"]
+        self.assertEqual([entry["title"] for entry in entries], ["维护通知", "仅 A 可见"])
+        for entry in entries:
+            self.assertRegex(entry["id"], r"^[0-9a-f]{64}$")
+            self.assertIs(entry["read"], False)
+        public_id, private_id = (entry["id"] for entry in entries)
+        private_path = "/portal/announcements/" + private_id + "/read"
+        self.assertEqual(self.request("POST", private_path, key=None)[0], 401)
+        self.assertEqual(self.request("POST", private_path, key=CALLER_B)[0], 404)
+        self.assertEqual(self.request("POST", "/portal/announcements/" + "0" * 64 + "/read", key=CALLER_A)[0], 404)
+
+        page, errors = self.browser()
+        announcements = page.locator("#announcement-list")
+        expect(announcements).to_contain_text("维护通知")
+        self.assertEqual(announcements.locator("button").count(), 0)
+        self.login(page, CALLER_A)
+        button = page.get_by_role("button", name="标为已读：维护通知", exact=True)
+        expect(button).to_be_visible()
+        button.focus()
+        with page.expect_response(lambda response: response.request.method == "POST"
+                                  and response.url.endswith("/" + public_id + "/read")) as response:
+            page.keyboard.press("Enter")
+        self.assertEqual(response.value.status, 200)
+        self.assertEqual(response.value.json(), {"id": public_id, "read": True})
+        expect(page.get_by_role("button", name="已读：维护通知", exact=True)).to_have_attribute("aria-disabled", "true")
+        expect(page.get_by_role("button", name="标为已读：仅 A 可见", exact=True)).to_be_visible()
+        status, _, raw = self.request("POST", "/portal/announcements/" + public_id + "/read", key=CALLER_A)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), {"id": public_id, "read": True})
+        b_entries = json.loads(self.request("GET", "/portal/announcements", key=CALLER_B)[2])["data"]
+        self.assertEqual(len(b_entries), 1)
+        self.assertEqual((b_entries[0]["id"], b_entries[0]["read"]), (public_id, False))
+
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("#signin")).to_be_visible()
+        expect(announcements).to_contain_text("维护通知")
+        self.assertEqual(announcements.locator("button").count(), 0)
+        self.login(page, CALLER_A)
+        expect(page.get_by_role("button", name="已读：维护通知", exact=True)).to_have_attribute("aria-disabled", "true")
+        expect(page.get_by_role("button", name="标为已读：仅 A 可见", exact=True)).to_be_visible()
         self.assertEqual(errors, [])
 
     def test_expired_announcements_are_replaced_in_an_open_portal(self):

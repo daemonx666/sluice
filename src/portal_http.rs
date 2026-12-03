@@ -1,12 +1,13 @@
 use crate::{admin_http, gateway::Gateway};
 use axum::{
-    extract::{OriginalUri, State},
+    extract::{OriginalUri, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use tokio::time::timeout;
 
 #[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,10 @@ pub struct Announcement {
 struct PublicAnnouncement<'a> {
     title: &'a str,
     body: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read: Option<bool>,
 }
 
 impl Announcement {
@@ -47,6 +52,18 @@ impl Announcement {
             return Err("invalid portal announcement configuration".into());
         }
         Ok(())
+    }
+
+    fn visible_to(&self, caller: Option<&str>) -> bool {
+        self.callers.is_empty() || caller.is_some_and(|caller| self.callers.contains(caller))
+    }
+
+    fn receipt_id(&self) -> String {
+        let identity = json!({
+            "title":self.title, "body":self.body,
+            "starts_at":self.starts_at, "ends_at":self.ends_at, "callers":self.callers,
+        });
+        crate::admin_state::revision(identity.to_string().as_bytes())
     }
 
     fn active(&self, now: u64) -> bool {
@@ -80,21 +97,102 @@ pub async fn announcements(State(g): State<Arc<Gateway>>, headers: HeaderMap) ->
     } else {
         None
     };
-    let visible = g.config.portal_announcements.iter().filter(|entry| {
-        entry.callers.is_empty() || caller.is_some_and(|caller| entry.callers.contains(caller))
-    });
+    let visible = g
+        .config
+        .portal_announcements
+        .iter()
+        .filter(|entry| entry.visible_to(caller));
     let refresh = refresh_after(visible.clone(), now);
-    let data: Vec<_> = visible
-        .filter(|entry| entry.active(now))
-        .map(|entry| PublicAnnouncement {
-            title: &entry.title,
-            body: &entry.body,
+    let active: Vec<_> = visible.filter(|entry| entry.active(now)).collect();
+    let tracking = match (caller, g.usage.as_ref()) {
+        (Some(caller), Some(store)) => {
+            let ids = active
+                .iter()
+                .map(|entry| entry.receipt_id())
+                .collect::<Vec<_>>();
+            timeout(
+                Duration::from_secs(3),
+                store.announcement_reads(caller, &ids),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|read| (ids, read))
+        }
+        _ => None,
+    };
+    let data: Vec<_> = active
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let (id, read) = tracking.as_ref().map_or((None, None), |(ids, receipts)| {
+                let id = &ids[index];
+                (Some(id.clone()), Some(receipts.contains(id)))
+            });
+            PublicAnnouncement {
+                title: &entry.title,
+                body: &entry.body,
+                id,
+                read,
+            }
         })
         .collect();
     admin_http::response(
         &id,
         StatusCode::OK,
         json!({"data":data,"refresh_after_secs":refresh}),
+    )
+}
+
+pub async fn mark_announcement_read(
+    State(g): State<Arc<Gateway>>,
+    Path(announcement_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let Some(caller) = g.auth.identify(&headers).await else {
+        return admin_http::error(&request_id, StatusCode::UNAUTHORIZED, "invalid_api_key");
+    };
+    let Some(now) = crate::auth::unix_seconds() else {
+        return admin_http::error(
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "portal_clock_unavailable",
+        );
+    };
+    let visible = g.config.portal_announcements.iter().any(|entry| {
+        entry.active(now) && entry.visible_to(Some(caller)) && entry.receipt_id() == announcement_id
+    });
+    if !visible {
+        return admin_http::error(
+            &request_id,
+            StatusCode::NOT_FOUND,
+            "portal_announcement_not_found",
+        );
+    }
+    let Some(store) = &g.usage else {
+        return admin_http::error(
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "announcement_reads_unavailable",
+        );
+    };
+    let written = timeout(
+        Duration::from_secs(3),
+        store.mark_announcement_read(caller, &announcement_id),
+    )
+    .await;
+    if !matches!(written, Ok(Ok(()))) {
+        return admin_http::error(
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "announcement_reads_unavailable",
+        );
+    }
+    admin_http::response(
+        &request_id,
+        StatusCode::OK,
+        json!({"id":announcement_id,"read":true}),
     )
 }
 

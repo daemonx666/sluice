@@ -250,7 +250,24 @@ allow_private = true
 base_url = "http://127.0.0.1:{self.deployment.server_address[1]}"
 managed_models = ["gemma4"]
 '''
+        announcements = ""
+        if self._testMethodName == "test_announcement_read_receipts_are_shared_and_caller_scoped":
+            announcements = '''
+[[portal_announcements]]
+title = "shared-public"
+body = "available to both"
+[[portal_announcements]]
+title = "private-to-a"
+body = "available only to a"
+callers = ["a"]
+[[portal_announcements]]
+title = "expired-private"
+body = "no longer visible"
+callers = ["a"]
+ends_at = 1
+'''
         path.write_text(f'''listen = "127.0.0.1:{port}"
+{announcements}
 [distributed_traffic]
 url_env = "RESOURCE_REDIS"
 namespace = "{namespace}"
@@ -359,6 +376,39 @@ models = ["chat", "gemini", "video"]
                    RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B)
         return subprocess.run([str(BINARY), *map(str, arguments)], cwd=ROOT, env=env,
                               capture_output=True, timeout=30)
+
+    def test_announcement_read_receipts_are_shared_and_caller_scoped(self):
+        first, second = self.ports
+
+        def announcements(port, key):
+            status, raw = self.request(port, "GET", "/portal/announcements", key=key)
+            self.assertEqual(status, 200, raw)
+            return json.loads(raw)["data"]
+
+        anonymous = announcements(first, None)
+        self.assertEqual(anonymous, [{"title": "shared-public", "body": "available to both"}])
+        a = announcements(first, CALLER_A)
+        self.assertEqual([row["title"] for row in a], ["shared-public", "private-to-a"])
+        for row in a:
+            self.assertRegex(row["id"], r"^[0-9a-f]{64}$")
+            self.assertIs(row["read"], False)
+        public_id, private_id = (row["id"] for row in a)
+        public_path = "/portal/announcements/" + public_id + "/read"
+        private_path = "/portal/announcements/" + private_id + "/read"
+        self.assertEqual(self.request(first, "POST", private_path, key=CALLER_B)[0], 404)
+        self.assertEqual(self.request(first, "POST", public_path, key=None)[0], 401)
+        for _ in range(2):
+            status, raw = self.request(first, "POST", public_path, key=CALLER_A)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw), {"id": public_id, "read": True})
+        a_other_node = announcements(second, CALLER_A)
+        self.assertEqual([(row["id"], row["read"]) for row in a_other_node],
+                         [(public_id, True), (private_id, False)])
+        b = announcements(second, CALLER_B)
+        self.assertEqual([(row["id"], row["read"]) for row in b], [(public_id, False)])
+        self.assertEqual(self.request(second, "POST", private_path, key=CALLER_A)[0], 200)
+        self.assertTrue(announcements(first, CALLER_A)[1]["read"])
+        self.assertFalse(announcements(first, CALLER_B)[0]["read"])
 
     def test_shared_deployment_queue_dispatches_once(self):
         self.deployment.hold_mutations.set()

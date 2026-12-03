@@ -705,6 +705,8 @@ body = "周六 02:00 至 02:15 暂停新请求。"
 
 在已有钱包配置的 `[usage.wallet]` 下添加 `daily_checkin_micros = 100000` 后，钱包会显示签到按钮，也可使用调用方 Key 请求 `POST /v1/wallet/check-in`。按 UTC 日期和调用方累计，每天入账一次。同一调用方的其他 Key 或重试只会得到同一条流水。
 
+登录后的调用方可以在门户将当前可见公告标为已读。同一调用方各节点和设备共享状态，标题、内容、受众或时间窗调整后会按新的公告版本记录。API Key 可读取 `GET /portal/announcements` 的 `id` 与 `read`，通过 `POST /portal/announcements/{id}/read` 幂等确认。状态保存在用量库。现有 SQLite 会自动升级到 v19，回退到旧版时使用升级前备份。
+
 ## 桌面入口和 macOS 应用包
 
 使用 `sluice desktop` 在回环地址启动网关并打开现有门户，`desktop --no-open` 只输出门户地址。以下 macOS 命令使用现有配置生成新的 `Sluice.app`。
