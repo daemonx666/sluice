@@ -4,6 +4,7 @@ Requires TEST_PG_DSN and psql in PATH. Creates unique schemas in a disposable
 local database; schemas are intentionally not deleted by this test.
 """
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import http.client
 import json
 import os
@@ -84,6 +85,7 @@ class PostgresResources(unittest.TestCase):
         self.video.artifact_url = video_fixture.ARTIFACT
         self.procs = []
         self.logs = []
+        self.configs = {}
         self.addCleanup(self.stop_gateways)
         namespace = "resource-" + uuid.uuid4().hex
         self.ports = [self.start_gateway(namespace), self.start_gateway(namespace)]
@@ -110,9 +112,13 @@ class PostgresResources(unittest.TestCase):
         for log in self.logs:
             log.close()
 
-    def start_gateway(self, namespace):
+    def start_gateway(self, namespace, *, local_resources=False):
         port = free_port()
         path = self.root / f"config-{port}.toml"
+        self.configs[port] = path
+        response_storage = ("path = " + json.dumps(str(self.root / "source-responses.sqlite"))) if local_resources else "shared_postgres = true"
+        gemini_storage = ("path = " + json.dumps(str(self.root / "source-gemini.sqlite"))) if local_resources else "shared_postgres = true"
+        jobs_storage = ("path = " + json.dumps(str(self.root / "source-jobs.sqlite"))) if local_resources else "shared_postgres = true"
         path.write_text(f'''listen = "127.0.0.1:{port}"
 [distributed_traffic]
 url_env = "RESOURCE_REDIS"
@@ -122,12 +128,12 @@ node_id = "node-{port}"
 backend = "postgres"
 postgres_url_env = "TEST_PG_DSN"
 [response_store]
-shared_postgres = true
+{response_storage}
 [gemini_cache]
-shared_postgres = true
+{gemini_storage}
 ttl_secs = 7200
 [media_jobs]
-shared_postgres = true
+{jobs_storage}
 ttl_secs = 86400
 [models]
 chat = [{{ upstream = "responses", model = "real" }}]
@@ -210,6 +216,83 @@ models = ["chat", "gemini", "video"]
     def calls(server):
         with server.lock:
             return list(server.calls)
+
+    def cli(self, config, *arguments):
+        env = dict(os.environ, SLUICE_CONFIG=str(config), TEST_PG_DSN=self.dsn,
+                   RESOURCE_REDIS=f"redis://127.0.0.1:{self.redis_port}/0",
+                   RESOURCE_CALLER_A=CALLER_A, RESOURCE_CALLER_B=CALLER_B,
+                   RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B)
+        return subprocess.run([str(BINARY), *map(str, arguments)], cwd=ROOT, env=env,
+                              capture_output=True, timeout=30)
+
+    def test_local_resource_snapshots_migrate_and_retry_without_duplicate_submission(self):
+        target_config = self.configs[self.ports[0]]
+        source = self.start_gateway("resource-source-" + uuid.uuid4().hex, local_resources=True)
+        source_config = self.configs[source]
+        response_body = {"model": "chat", "input": "hello", "store": True}
+        status, raw = self.request(source, "POST", "/v1/responses", response_body)
+        self.assertEqual(status, 200, raw)
+        response_id = json.loads(raw)["id"]
+        self.assertTrue(response_id.startswith("resp_sluice_"))
+        response_call = self.calls(self.responses)[-1]
+        cache_body = {"model": "models/gemini", "displayName": "local-cache", "ttl": "3600s",
+                      "contents": [{"role": "user", "parts": [{"text": "context"}]}]}
+        status, raw = self.request(source, "POST", gemini_fixture.PREFIX, cache_body)
+        self.assertEqual(status, 200, raw)
+        cache_name = json.loads(raw)["name"]
+        self.assertRegex(cache_name, r"^cachedContents/sluice_[0-9a-f]{32}$")
+        cache_call = self.calls(self.gemini)[-1]
+        job_body = {"model": "video", "content": [{"type": "text", "text": "a small bird"}]}
+        status, raw = self.request(source, "POST", "/v1/media/jobs", job_body, idem="migration-video")
+        self.assertEqual(status, 202, raw)
+        job_id = json.loads(raw)["id"]
+        self.assertTrue(job_id.startswith("job_sluice_"))
+        video_call = self.calls(self.video)[-1]
+        self.stop_gateways()
+        self.procs = []
+        self.logs = []
+        source_files = [self.root / name for name in ("source-responses.sqlite", "source-gemini.sqlite", "source-jobs.sqlite")]
+        before = [hashlib.sha256(path.read_bytes()).digest() for path in source_files]
+        snapshot = self.root / "resource-snapshot"
+        result = self.cli(source_config, "backup-resources", snapshot)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual([hashlib.sha256(path.read_bytes()).digest() for path in source_files], before)
+        files = (("responses", "responses.sqlite"), ("gemini-cache", "gemini-cache.sqlite"),
+                 ("media-jobs", "media-jobs.sqlite"))
+        for kind, filename in files:
+            with self.subTest(kind=kind):
+                saved = snapshot / filename
+                self.assertTrue(saved.is_file(), saved)
+                snapshot_hash = hashlib.sha256(saved.read_bytes()).digest()
+                for _ in range(2):
+                    result = self.cli(target_config, "migrate-resource-postgres", kind, saved)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                    self.assertEqual(hashlib.sha256(saved.read_bytes()).digest(), snapshot_hash)
+        self.assertEqual([hashlib.sha256(path.read_bytes()).digest() for path in source_files], before)
+        target_namespace = "resource-target-" + uuid.uuid4().hex
+        first = self.start_gateway(target_namespace)
+        second = self.start_gateway(target_namespace)
+        status, raw = self.request(second, "POST", "/v1/responses", {**response_body, "previous_response_id": response_id})
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(b"resp_provider_", raw)
+        self.assertEqual(self.calls(self.responses)[-1][1], response_call[1])
+        self.assertEqual(self.calls(self.responses)[-1][2]["previous_response_id"], "resp_provider_1")
+        generate = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}], "cachedContent": cache_name}
+        status, raw = self.request(second, "POST", "/v1beta/models/gemini:generateContent", generate)
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(gemini_fixture.VENDOR.encode(), raw)
+        self.assertEqual(self.calls(self.gemini)[-1][2], cache_call[2])
+        self.assertEqual(self.calls(self.gemini)[-1][3]["cachedContent"], gemini_fixture.VENDOR)
+        before_video = len(self.calls(self.video))
+        status, raw = self.request(first, "POST", "/v1/media/jobs", job_body, idem="migration-video")
+        self.assertEqual(status, 202, raw)
+        self.assertEqual(json.loads(raw)["id"], job_id)
+        self.assertEqual(len(self.calls(self.video)), before_video)
+        status, raw = self.request(second, "GET", "/v1/media/jobs/" + job_id)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["id"], job_id)
+        self.assertNotIn(video_fixture.PROVIDER_ID.encode(), raw)
+        self.assertEqual(self.calls(self.video)[-1][2], video_call[2])
 
     def test_responses_cross_node_continuation_get_and_caller_scope(self):
         first, second = self.ports

@@ -210,24 +210,55 @@ pub fn backup(config: &Config, destination: &Path) -> Result<usize, String> {
     {
         return Err("PostgreSQL usage requires PostgreSQL backup tooling".into());
     }
+    backup_sqlite(config, destination, false)
+}
+
+pub fn backup_resources(config: &Config, destination: &Path) -> Result<usize, String> {
+    backup_sqlite(config, destination, true)
+}
+
+fn backup_sqlite(
+    config: &Config,
+    destination: &Path,
+    resources_only: bool,
+) -> Result<usize, String> {
     let sources = [
         (
             "usage.sqlite",
-            config.usage.as_ref().map(|v| v.path.as_path()),
+            config
+                .usage
+                .as_ref()
+                .filter(|_| !resources_only)
+                .map(|v| v.path.as_path()),
         ),
         (
             "responses.sqlite",
-            config.response_store.as_ref().map(|v| v.path.as_path()),
+            config
+                .response_store
+                .as_ref()
+                .filter(|v| !v.shared_postgres)
+                .map(|v| v.path.as_path()),
         ),
         (
             "gemini-cache.sqlite",
-            config.gemini_cache.as_ref().map(|v| v.path.as_path()),
+            config
+                .gemini_cache
+                .as_ref()
+                .filter(|v| !v.shared_postgres)
+                .map(|v| v.path.as_path()),
         ),
         (
             "media-jobs.sqlite",
-            config.media_jobs.as_ref().map(|v| v.path.as_path()),
+            config
+                .media_jobs
+                .as_ref()
+                .filter(|v| !v.shared_postgres)
+                .map(|v| v.path.as_path()),
         ),
     ];
+    if resources_only && sources.iter().all(|(_, path)| path.is_none()) {
+        return Err("no local SQLite resource databases to back up".into());
+    }
     for (_, source) in &sources {
         if let Some(path) = source {
             regular(path)?;

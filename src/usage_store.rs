@@ -265,6 +265,14 @@ pub(crate) fn import_postgres(
     pg_migrate::import(config, source)
 }
 
+pub(crate) fn import_resource_postgres(
+    config: &UsageConfig,
+    kind: &str,
+    source: &std::path::Path,
+) -> Result<usize, String> {
+    pg_migrate::import_resource(config, kind, source)
+}
+
 impl Store {
     fn open_sqlite(config: &UsageConfig) -> Result<rusqlite::Connection, String> {
         #[cfg(unix)]

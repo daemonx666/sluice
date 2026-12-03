@@ -156,6 +156,15 @@ impl JobStore {
         connection
             .busy_timeout(Duration::from_secs(3))
             .map_err(|_| "failed to configure media jobs store".to_string())?;
+        Self::migrate_sqlite(&mut connection)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            ttl_secs: config.ttl_secs,
+            shared: false,
+        })
+    }
+
+    pub(crate) fn migrate_sqlite(connection: &mut rusqlite::Connection) -> Result<(), String> {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| "failed to lock media jobs store".to_string())?;
@@ -182,11 +191,17 @@ impl JobStore {
             .map_err(|_| "not a media jobs database".to_string())?;
         tx.commit()
             .map_err(|_| "failed to commit media jobs migration".to_string())?;
-        Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
-            ttl_secs: config.ttl_secs,
-            shared: false,
-        })
+        Ok(())
+    }
+
+    pub(crate) fn postgres_schema() -> (&'static str, &'static str) {
+        ("media_jobs", "CREATE TABLE IF NOT EXISTS media_jobs (
+            public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL,
+            caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL,
+            model TEXT NOT NULL, base_url TEXT NOT NULL, state TEXT NOT NULL, digest TEXT NOT NULL,
+            idempotency_key TEXT, expires_at BIGINT NOT NULL, provider TEXT NOT NULL DEFAULT 'seedance',
+            UNIQUE(caller,idempotency_key)
+        ); CREATE INDEX IF NOT EXISTS media_jobs_expiry ON media_jobs(expires_at);")
     }
 
     pub(crate) fn open_postgres(config: &JobConfig, usage: &UsageConfig) -> Result<Self, String> {
@@ -195,13 +210,8 @@ impl JobStore {
             return Err("shared media jobs require PostgreSQL usage store".into());
         }
         let connection = PgConnection::open(usage)?;
-        connection.init_resource("CREATE TABLE IF NOT EXISTS media_jobs (
-            public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL,
-            caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL,
-            model TEXT NOT NULL, base_url TEXT NOT NULL, state TEXT NOT NULL, digest TEXT NOT NULL,
-            idempotency_key TEXT, expires_at BIGINT NOT NULL, provider TEXT NOT NULL DEFAULT 'seedance',
-            UNIQUE(caller,idempotency_key)
-        ); CREATE INDEX IF NOT EXISTS media_jobs_expiry ON media_jobs(expires_at);")?;
+        let (_, ddl) = Self::postgres_schema();
+        connection.init_resource(ddl)?;
         let db = Connection::Postgres(Box::new(connection));
         Ok(Self {
             connection: Arc::new(Mutex::new(db)),

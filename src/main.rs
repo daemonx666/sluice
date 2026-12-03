@@ -330,7 +330,7 @@ async fn run_maintenance(
     args: &[std::ffi::OsString],
 ) -> Result<bool, String> {
     use std::path::Path;
-    let usage = "usage: sluice [serve | desktop [--no-open] | migrate-usage-postgres <sqlite-snapshot> | backup <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account> | oauth-authorize <upstream> <account>]";
+    let usage = "usage: sluice [serve | desktop [--no-open] | migrate-usage-postgres <sqlite-snapshot> | migrate-resource-postgres <kind> <sqlite-snapshot> | backup <new-dir> | backup-resources <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account> | oauth-authorize <upstream> <account>]";
     let (operation, databases) = match args {
         [] => return Ok(false),
         [command] if command == "serve" => return Ok(false),
@@ -380,6 +380,52 @@ async fn run_maintenance(
                 serde_json::json!({"operation":"migrate_usage_postgres","rows":rows})
             );
             return Ok(true);
+        }
+        [command, kind, source] if command == "migrate-resource-postgres" => {
+            let config = parse_config(&read_config_source(config_path)?)?;
+            let kind = kind.to_str().ok_or("invalid resource kind")?;
+            let enabled = match kind {
+                "responses" => config
+                    .response_store
+                    .as_ref()
+                    .is_some_and(|store| store.shared_postgres),
+                "gemini-cache" => config
+                    .gemini_cache
+                    .as_ref()
+                    .is_some_and(|store| store.shared_postgres),
+                "media-jobs" => config
+                    .media_jobs
+                    .as_ref()
+                    .is_some_and(|store| store.shared_postgres),
+                _ => return Err("invalid resource kind".into()),
+            };
+            if !enabled {
+                return Err("resource import requires its shared PostgreSQL configuration".into());
+            }
+            let usage = config
+                .usage
+                .filter(usage_store::UsageConfig::postgres_enabled)
+                .ok_or("resource import requires the PostgreSQL usage backend")?;
+            let kind = kind.to_owned();
+            let source = std::path::PathBuf::from(source);
+            let rows = tokio::task::spawn_blocking(move || {
+                usage_store::import_resource_postgres(&usage, &kind, &source)
+            })
+            .await
+            .map_err(|_| "PostgreSQL resource migration worker unavailable")??;
+            println!(
+                "{}",
+                serde_json::json!({"operation":"migrate_resource_postgres","rows":rows})
+            );
+            return Ok(true);
+        }
+        [command, destination] if command == "backup-resources" => {
+            let config: Config = toml::from_str(&read_config_source(config_path)?)
+                .map_err(|_| "invalid configuration for resource backup".to_owned())?;
+            (
+                "backup_resources",
+                backup::backup_resources(&config, Path::new(destination))?,
+            )
         }
         [command, destination] if command == "backup" => {
             let config: Config = toml::from_str(&read_config_source(config_path)?)

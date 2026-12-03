@@ -97,6 +97,16 @@ impl ResponseStore {
         connection
             .busy_timeout(Duration::from_secs(3))
             .map_err(|_| "failed to configure response store".to_string())?;
+        Self::migrate_sqlite(&mut connection)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            ttl_secs: config.ttl_secs,
+            table: "responses",
+            shared: false,
+        })
+    }
+
+    pub(crate) fn migrate_sqlite(connection: &mut rusqlite::Connection) -> Result<(), String> {
         let tx = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "failed to lock response store for migration".to_string())?;
@@ -132,12 +142,20 @@ impl ResponseStore {
         }
         tx.commit()
             .map_err(|_| "failed to commit response store migration".to_string())?;
-        Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
-            ttl_secs: config.ttl_secs,
-            table: "responses",
-            shared: false,
-        })
+        Ok(())
+    }
+
+    pub(crate) fn postgres_schema(kind: ResourceKind) -> (&'static str, &'static str) {
+        match kind {
+            ResourceKind::Responses => (
+                "sluice_responses",
+                "CREATE TABLE IF NOT EXISTS sluice_responses (public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL, expires_at BIGINT NOT NULL, metadata_json TEXT); CREATE INDEX IF NOT EXISTS sluice_responses_expires_at ON sluice_responses(expires_at)",
+            ),
+            ResourceKind::Gemini => (
+                "sluice_gemini_caches",
+                "CREATE TABLE IF NOT EXISTS sluice_gemini_caches (public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL, expires_at BIGINT NOT NULL, metadata_json TEXT); CREATE INDEX IF NOT EXISTS sluice_gemini_caches_expires_at ON sluice_gemini_caches(expires_at)",
+            ),
+        }
     }
 
     pub(crate) fn open_postgres(
@@ -149,16 +167,7 @@ impl ResponseStore {
         if !config.shared_postgres {
             return Err("shared response store is not enabled".into());
         }
-        let (table, ddl) = match kind {
-            ResourceKind::Responses => (
-                "sluice_responses",
-                "CREATE TABLE IF NOT EXISTS sluice_responses (public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL, expires_at BIGINT NOT NULL, metadata_json TEXT); CREATE INDEX IF NOT EXISTS sluice_responses_expires_at ON sluice_responses(expires_at)",
-            ),
-            ResourceKind::Gemini => (
-                "sluice_gemini_caches",
-                "CREATE TABLE IF NOT EXISTS sluice_gemini_caches (public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL, alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT NOT NULL, expires_at BIGINT NOT NULL, metadata_json TEXT); CREATE INDEX IF NOT EXISTS sluice_gemini_caches_expires_at ON sluice_gemini_caches(expires_at)",
-            ),
-        };
+        let (table, ddl) = Self::postgres_schema(kind);
         let pg = PgConnection::open(usage)?;
         pg.init_resource(ddl)?;
         let connection = Connection::Postgres(Box::new(pg));

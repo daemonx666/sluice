@@ -673,7 +673,16 @@ Responses 上下文、Gemini 缓存和媒体制品沿用独立存储。采用跨
 
 [完整共享资源配置](examples/shared-postgres-resources.toml)在 PostgreSQL 账本之上独立启用 Responses、Gemini 缓存和媒体任务元数据的共享存储。各节点使用相同的资源配置、PostgreSQL schema 与 Redis 命名空间。公开资源 ID、调用方归属、固定上游账号与幂等规则继续适用。同一调用方对同一资源的续接、更新和删除共用 Redis 租约；Redis 失联或租约失效时停止受影响的操作。过期时间按数据库时钟判断。
 
-SQLite 资源配置仍独立可用。新建共享资源表从空表开始，已有 SQLite 上下文、缓存和任务需要等旧入口排空，或留在原节点服务到期。共享媒体任务继续使用供应商制品下载路径，长期制品由后续的共享对象存储批次承接。
+SQLite 资源配置仍独立可用。已有资源切换时，先暂停旧资源写入并备份。目标 PostgreSQL 网关须停机，导入会拒绝正在使用的目标或已有数据的目标。同一资源和同一份快照可以安全重试。
+
+```bash
+SLUICE_CONFIG=/etc/sluice/current.toml sluice backup-resources /var/backups/sluice-resources
+SLUICE_CONFIG=/etc/sluice/shared.toml sluice migrate-resource-postgres responses /var/backups/sluice-resources/responses.sqlite
+SLUICE_CONFIG=/etc/sluice/shared.toml sluice migrate-resource-postgres gemini-cache /var/backups/sluice-resources/gemini-cache.sqlite
+SLUICE_CONFIG=/etc/sluice/shared.toml sluice migrate-resource-postgres media-jobs /var/backups/sluice-resources/media-jobs.sqlite
+```
+
+按已启用的共享资源执行相应命令，核对历史 ID、上游绑定、原始过期时间和媒体幂等重放，再启动目标网关。资源快照导入会在内存中升级 SQLite 副本，演练时按源文件大小为迁移进程预留内存。共享媒体任务继续支持从供应商下载制品，长期制品由后续的共享对象存储批次承接。
 
 ## SQLite 备份与恢复
 

@@ -67,7 +67,7 @@ fn file_digest(path: &Path) -> Result<String, String> {
     }
     Ok(output)
 }
-fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
+fn snapshot_copy(path: &Path) -> Result<(Connection, String), String> {
     let metadata = fs::symlink_metadata(path).map_err(|_| ERROR.to_owned())?;
     if !metadata.file_type().is_file() {
         return Err("migration source must be a regular file".into());
@@ -96,17 +96,6 @@ fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
     if result != "ok" {
         return Err("migration source integrity check failed".into());
     }
-    let version: i64 = source
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|_| ERROR.to_owned())?;
-    if !(1..=18).contains(&version) {
-        return Err("unsupported migration source version".into());
-    }
-    // Probe both historic root tables before running any schema migration.
-    source
-        .prepare("SELECT request_id FROM usage_requests LIMIT 0")
-        .and_then(|_| source.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
-        .map_err(|_| "not a usage database".to_owned())?;
     let mut copy = Connection::open_in_memory().map_err(|_| ERROR.to_owned())?;
     {
         let backup = Backup::new(&source, &mut copy).map_err(|_| ERROR.to_owned())?;
@@ -126,6 +115,19 @@ fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
     if file_digest(path)? != digest {
         return Err("migration source changed during snapshot".into());
     }
+    Ok((copy, digest))
+}
+fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
+    let (mut copy, digest) = snapshot_copy(path)?;
+    let version: i64 = copy
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| ERROR.to_owned())?;
+    if !(1..=18).contains(&version) {
+        return Err("unsupported migration source version".into());
+    }
+    copy.prepare("SELECT request_id FROM usage_requests LIMIT 0")
+        .and_then(|_| copy.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
+        .map_err(|_| "not a usage database".to_owned())?;
     Store::migrate_sqlite(&mut copy)?;
     let mut stmt = copy
         .prepare("PRAGMA foreign_key_check")
@@ -212,40 +214,8 @@ fn value(value: ValueRef<'_>, kind: &Type) -> Result<Param, String> {
 fn import_rows(tx: &mut postgres::Transaction<'_>, source: &Connection) -> Result<usize, String> {
     let mut count = 0usize;
     for &table in TABLES {
-        let names = columns(source, table)?;
-        let pg_names:Vec<String>=tx.query("SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1 ORDER BY ordinal_position", &[&table]).map_err(|_|ERROR.to_owned())?.iter().map(|r|r.get(0)).collect();
-        let mut sqlite_sorted = names.clone();
-        sqlite_sorted.sort_unstable();
-        let mut pg_sorted = pg_names;
-        pg_sorted.sort_unstable();
-        if sqlite_sorted != pg_sorted {
-            return Err("migration schema mismatch".into());
-        }
-        let cols = names
-            .iter()
-            .map(|n| format!("\"{n}\""))
-            .collect::<Vec<_>>()
-            .join(",");
-        let placeholders = (1..=names.len())
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("INSERT INTO \"{table}\" ({cols}) VALUES ({placeholders})");
-        let prepared = tx.prepare(&sql).map_err(|_| ERROR.to_owned())?;
-        let mut stmt = source
-            .prepare(&format!("SELECT {cols} FROM \"{table}\""))
-            .map_err(|_| ERROR.to_owned())?;
-        let mut rows = stmt.query([]).map_err(|_| ERROR.to_owned())?;
-        while let Some(row) = rows.next().map_err(|_| ERROR.to_owned())? {
-            let mut values = Vec::with_capacity(names.len());
-            for (i, kind) in prepared.params().iter().enumerate() {
-                values.push(value(row.get_ref(i).map_err(|_| ERROR.to_owned())?, kind)?);
-            }
-            let bindings: Vec<&(dyn ToSql + Sync)> = values.iter().map(Param::sql).collect();
-            tx.execute(&prepared, &bindings)
-                .map_err(|_| ERROR.to_owned())?;
-            count = count.checked_add(1).ok_or(ERROR)?;
-        }
+        let imported = import_table(tx, source, table, table)?;
+        count = count.checked_add(imported).ok_or(ERROR)?;
     }
     let largest: i64 = tx
         .query_one("SELECT COALESCE(MAX(id),0) FROM wallet_entries", &[])
@@ -330,5 +300,202 @@ pub(super) fn import(config: &UsageConfig, source: &Path) -> Result<usize, Strin
     )
     .map_err(|_| ERROR.to_owned())?;
     tx.commit().map_err(|_| ERROR.to_owned())?;
+    Ok(count)
+}
+
+pub(super) fn import_resource(
+    config: &UsageConfig,
+    kind: &str,
+    source: &Path,
+) -> Result<usize, String> {
+    use crate::{
+        media_jobs_store::JobStore,
+        response_store::{ResourceKind, ResponseStore},
+    };
+    let (source_table, target, ddl) = match kind {
+        "responses" => {
+            let (table, ddl) = ResponseStore::postgres_schema(ResourceKind::Responses);
+            ("responses", table, ddl)
+        }
+        "gemini-cache" => {
+            let (table, ddl) = ResponseStore::postgres_schema(ResourceKind::Gemini);
+            ("responses", table, ddl)
+        }
+        "media-jobs" => {
+            let (table, ddl) = JobStore::postgres_schema();
+            ("media_jobs", table, ddl)
+        }
+        _ => return Err("invalid resource migration kind".into()),
+    };
+    let (mut snapshot, digest) = snapshot_copy(source)?;
+    let version: i64 = snapshot
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| ERROR.to_owned())?;
+    if !(1..=2).contains(&version) {
+        return Err("unsupported resource source version".into());
+    }
+    match kind {
+        "responses" | "gemini-cache" => ResponseStore::migrate_sqlite(&mut snapshot)?,
+        "media-jobs" => JobStore::migrate_sqlite(&mut snapshot)?,
+        _ => unreachable!(),
+    }
+    validate_resource(&snapshot, kind)?;
+    let mut client = pg_driver::open_postgres(config)?;
+    pg_driver::initialize_postgres(&mut client)?;
+    let mut tx = client.transaction().map_err(|_| ERROR.to_owned())?;
+    let acquired: bool = tx
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema()::text,$1))",
+            &[&GATE],
+        )
+        .map_err(|_| ERROR.to_owned())?
+        .get(0);
+    if !acquired {
+        return Err("usage database is in use".into());
+    }
+    tx.batch_execute(ddl).map_err(|_| ERROR.to_owned())?;
+    pg_driver::verify_resource_schema(&mut tx, ddl)?;
+    const HISTORY: &str = "CREATE TABLE IF NOT EXISTS sluice_resource_migration_history (kind TEXT PRIMARY KEY NOT NULL,digest TEXT NOT NULL,row_count BIGINT NOT NULL)";
+    tx.batch_execute(HISTORY).map_err(|_| ERROR.to_owned())?;
+    pg_driver::verify_resource_schema(&mut tx, HISTORY)?;
+    let previous = tx
+        .query_opt(
+            "SELECT digest,row_count FROM sluice_resource_migration_history WHERE kind=$1",
+            &[&kind],
+        )
+        .map_err(|_| ERROR.to_owned())?;
+    if let Some(row) = previous {
+        let existing: String = row.try_get(0).map_err(|_| ERROR.to_owned())?;
+        let count: i64 = row.try_get(1).map_err(|_| ERROR.to_owned())?;
+        if existing != digest || count < 0 {
+            return Err("resource database already imported".into());
+        }
+        return usize::try_from(count).map_err(|_| ERROR.to_owned());
+    }
+    let present: bool = tx
+        .query_one(&format!("SELECT EXISTS(SELECT 1 FROM \"{target}\")"), &[])
+        .map_err(|_| ERROR.to_owned())?
+        .try_get(0)
+        .map_err(|_| ERROR.to_owned())?;
+    if present {
+        return Err("resource destination is not empty".into());
+    }
+    let count = import_table(&mut tx, &snapshot, source_table, target)?;
+    let count_db = i64::try_from(count).map_err(|_| ERROR.to_owned())?;
+    tx.execute(
+        "INSERT INTO sluice_resource_migration_history(kind,digest,row_count) VALUES($1,$2,$3)",
+        &[&kind, &digest, &count_db],
+    )
+    .map_err(|_| ERROR.to_owned())?;
+    tx.commit().map_err(|_| ERROR.to_owned())?;
+    Ok(count)
+}
+
+fn validate_resource(db: &Connection, kind: &str) -> Result<(), String> {
+    let sql = if kind == "media-jobs" {
+        "SELECT public_id,upstream_id,caller,alias,upstream,account,model,base_url,expires_at,state,digest,idempotency_key,provider FROM media_jobs"
+    } else {
+        "SELECT public_id,upstream_id,caller,alias,upstream,account,model,base_url,expires_at,metadata_json FROM responses"
+    };
+    let mut stmt = db
+        .prepare(sql)
+        .map_err(|_| "invalid resource source".to_owned())?;
+    let mut rows = stmt.query([]).map_err(|_| ERROR.to_owned())?;
+    while let Some(row) = rows.next().map_err(|_| ERROR.to_owned())? {
+        let public_id: String = row.get(0).map_err(|_| ERROR.to_owned())?;
+        let valid_id = match kind {
+            "responses" => crate::response_context::valid_public_id(&public_id),
+            "gemini-cache" => crate::gemini_cache::valid_public_name(&public_id),
+            "media-jobs" => crate::media_jobs::valid_public_id(&public_id),
+            _ => false,
+        };
+        if !valid_id {
+            return Err("resource source has invalid public ID".into());
+        }
+        let upstream_id: String = row.get(1).map_err(|_| ERROR.to_owned())?;
+        for i in 2..=7 {
+            let field: String = row.get(i).map_err(|_| ERROR.to_owned())?;
+            if field.is_empty() {
+                return Err("resource source has invalid binding".into());
+            }
+        }
+        let expiry: i64 = row.get(8).map_err(|_| ERROR.to_owned())?;
+        if expiry <= 0 {
+            return Err("resource source has invalid expiry".into());
+        }
+        if kind == "media-jobs" {
+            let state: String = row.get(9).map_err(|_| ERROR.to_owned())?;
+            let digest: String = row.get(10).map_err(|_| ERROR.to_owned())?;
+            let key: Option<String> = row.get(11).map_err(|_| ERROR.to_owned())?;
+            let provider: String = row.get(12).map_err(|_| ERROR.to_owned())?;
+            if !matches!(state.as_str(), "pending" | "assigned" | "rejected")
+                || (state == "assigned") != !upstream_id.is_empty()
+                || digest.is_empty()
+                || key.as_ref().is_some_and(String::is_empty)
+                || crate::media_jobs::VideoProvider::from_storage(&provider).is_none()
+            {
+                return Err("resource source has invalid job".into());
+            }
+        } else {
+            if upstream_id.is_empty() {
+                return Err("resource source has invalid binding".into());
+            }
+            let metadata: Option<String> = row.get(9).map_err(|_| ERROR.to_owned())?;
+            if let Some(raw) = metadata
+                && (raw.len() > 65_536
+                    || !serde_json::from_str::<serde_json::Value>(&raw)
+                        .is_ok_and(|v| v.is_object()))
+            {
+                return Err("resource source has invalid metadata".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn import_table(
+    tx: &mut postgres::Transaction<'_>,
+    source: &Connection,
+    source_table: &str,
+    target: &str,
+) -> Result<usize, String> {
+    let names = columns(source, source_table)?;
+    let pg_names:Vec<String>=tx.query("SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1 ORDER BY ordinal_position",&[&target]).map_err(|_|ERROR.to_owned())?.iter().map(|r|r.get(0)).collect();
+    let mut src_sorted = names.clone();
+    src_sorted.sort_unstable();
+    let mut dst_sorted = pg_names;
+    dst_sorted.sort_unstable();
+    if src_sorted != dst_sorted {
+        return Err("migration schema mismatch".into());
+    }
+    let cols = names
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let placeholders = (1..=names.len())
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let prepared = tx
+        .prepare(&format!(
+            "INSERT INTO \"{target}\" ({cols}) VALUES ({placeholders})"
+        ))
+        .map_err(|_| ERROR.to_owned())?;
+    let mut stmt = source
+        .prepare(&format!("SELECT {cols} FROM \"{source_table}\""))
+        .map_err(|_| ERROR.to_owned())?;
+    let mut rows = stmt.query([]).map_err(|_| ERROR.to_owned())?;
+    let mut count = 0usize;
+    while let Some(row) = rows.next().map_err(|_| ERROR.to_owned())? {
+        let mut values = Vec::with_capacity(names.len());
+        for (i, kind) in prepared.params().iter().enumerate() {
+            values.push(value(row.get_ref(i).map_err(|_| ERROR.to_owned())?, kind)?);
+        }
+        let bindings: Vec<&(dyn ToSql + Sync)> = values.iter().map(Param::sql).collect();
+        tx.execute(&prepared, &bindings)
+            .map_err(|_| ERROR.to_owned())?;
+        count = count.checked_add(1).ok_or(ERROR)?;
+    }
     Ok(count)
 }
