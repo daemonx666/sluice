@@ -26,6 +26,7 @@ uuid = { version = "1", features = ["v4"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
 aws-smithy-eventstream = "0.61"
+openidconnect = { version = "4", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager", "script"] }
 ring = "0.17"

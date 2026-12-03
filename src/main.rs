@@ -25,6 +25,8 @@ mod media_jobs;
 mod media_jobs_store;
 mod media_upload;
 mod metrics;
+mod oidc;
+mod oidc_http;
 mod portal_http;
 mod pricing;
 mod probe;
@@ -248,7 +250,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .patch(gateway::cache::update)
                 .delete(gateway::cache::delete),
         );
-    let app = identity_http::routes(app).with_state(state);
+    let app = oidc_http::routes(identity_http::routes(app)).with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;

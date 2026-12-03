@@ -1,6 +1,7 @@
 mod budget;
 mod extensions;
 mod identity;
+mod identity_login;
 mod orders;
 mod preferences;
 mod referrals;
@@ -12,6 +13,7 @@ pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
 pub(crate) use extensions::{ExtensionError, ExtensionSpec};
 pub use identity::IdentityError;
 pub(crate) use identity::{valid_identity_caller, valid_identity_id};
+pub use identity_login::VerifiedLogin;
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
 pub(crate) use preferences::Preferences;
 pub(crate) use referrals::ReferralError;
@@ -192,7 +194,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=12 => {
+            1..=13 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -260,6 +262,12 @@ impl Store {
             identity::migrate(&tx).map_err(|_| "failed to migrate identity".to_owned())?;
             tx.pragma_update(None, "user_version", 12)
                 .map_err(|_| "failed to advance identity schema".to_owned())?;
+        }
+        if version <= 12 {
+            identity_login::migrate(&tx)
+                .map_err(|_| "failed to migrate identity login".to_owned())?;
+            tx.pragma_update(None, "user_version", 13)
+                .map_err(|_| "failed to advance identity login schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;

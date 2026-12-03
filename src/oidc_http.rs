@@ -1,0 +1,447 @@
+use crate::{
+    admin_http::{audit, authenticate, error, response},
+    gateway::Gateway,
+    usage_store::{IdentityError, VerifiedLogin, valid_identity_id},
+};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::Response,
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::time::timeout;
+
+const STATE_COOKIE: &str = "sluice_oidc_state";
+const SESSION_COOKIE: &str = "sluice_session";
+const STATE_SECONDS: u64 = 600;
+const SESSION_SECONDS: u64 = 28_800;
+const INVITATION_SECONDS: u64 = 86_400;
+const MAX_PENDING: usize = 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Pending {
+    team: String,
+    invitation: Option<[u8; 32]>,
+    browser: [u8; 32],
+    nonce: String,
+    verifier: String,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct LoginAttempts(Mutex<HashMap<String, Pending>>);
+
+impl LoginAttempts {
+    fn insert(&self, state: String, pending: Pending) -> Result<(), ()> {
+        let mut entries = self.0.lock().map_err(|_| ())?;
+        let now = Instant::now();
+        entries.retain(|_, attempt| attempt.expires > now);
+        if entries.len() >= MAX_PENDING || entries.contains_key(&state) {
+            return Err(());
+        }
+        entries.insert(state, pending);
+        Ok(())
+    }
+
+    fn take(&self, state: &str, browser: [u8; 32]) -> Option<Pending> {
+        let mut entries = self.0.lock().ok()?;
+        let attempt = entries.get(state)?;
+        if attempt.expires <= Instant::now() || !bool::from(attempt.browser.ct_eq(&browser)) {
+            return None;
+        }
+        entries.remove(state)
+    }
+}
+
+pub(crate) fn routes(router: Router<Arc<Gateway>>) -> Router<Arc<Gateway>> {
+    router
+        .route(
+            "/admin/v1/identity/teams/{team}/members/{member}/invitation",
+            post(issue_invitation),
+        )
+        .route("/v1/auth/oidc/start", post(start))
+        .route("/v1/auth/oidc/callback", get(callback))
+        .route("/v1/auth/session", get(session))
+        .route("/v1/auth/logout", post(logout))
+}
+
+fn token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn valid_token(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn digest(value: &str) -> [u8; 32] {
+    Sha256::digest(value.as_bytes()).into()
+}
+
+fn now() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut selected = None;
+    for value in headers.get_all(header::COOKIE) {
+        for field in value.to_str().ok()?.split(';') {
+            let Some((key, candidate)) = field.trim().split_once('=') else {
+                continue;
+            };
+            if key == name {
+                if selected.is_some() || !valid_token(candidate) {
+                    return None;
+                }
+                selected = Some(candidate);
+            }
+        }
+    }
+    selected
+}
+
+fn set_cookie(out: &mut Response, name: &str, value: &str, path: &str, max_age: u64, secure: bool) {
+    let secure = if secure { "; Secure" } else { "" };
+    let cookie =
+        format!("{name}={value}; Path={path}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}");
+    out.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).expect("server-generated cookie"),
+    );
+}
+
+fn same_origin(headers: &HeaderMap, redirect_uri: &str) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = values.next() else {
+        return true;
+    };
+    values.next().is_none()
+        && reqwest::Url::parse(redirect_uri)
+            .ok()
+            .is_some_and(|url| origin.as_bytes() == url.origin().ascii_serialization().as_bytes())
+}
+
+fn unavailable(id: &str) -> Response {
+    error(
+        id,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_login_unavailable",
+    )
+}
+
+fn disabled(id: &str) -> Response {
+    error(id, StatusCode::NOT_FOUND, "identity_login_disabled")
+}
+
+fn login_denied(id: &str) -> Response {
+    error(id, StatusCode::UNAUTHORIZED, "identity_login_denied")
+}
+
+async fn issue_invitation(
+    State(g): State<Arc<Gateway>>,
+    Path((team, member)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    const ACTION: &str = "identity_invitation_issue";
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, &headers, true, &id, ACTION) {
+        Ok(value) => value,
+        Err(err) => return err,
+    };
+    let result = if let (Some(_), Some(store), Some(now)) = (&g.oidc, &g.usage, now()) {
+        let invitation = token();
+        let expires_at = now + INVITATION_SECONDS;
+        match timeout(
+            IO_TIMEOUT,
+            store.issue_login_invitation(&team, &member, digest(&invitation), expires_at),
+        )
+        .await
+        {
+            Ok(Ok(())) => response(
+                &id,
+                StatusCode::CREATED,
+                json!({"invitation":invitation,"expires_at":expires_at}),
+            ),
+            Ok(Err(IdentityError::Invalid)) => {
+                error(&id, StatusCode::BAD_REQUEST, "invalid_identity")
+            }
+            Ok(Err(IdentityError::NotFound)) => {
+                error(&id, StatusCode::NOT_FOUND, "identity_not_found")
+            }
+            Ok(Err(IdentityError::Conflict)) => {
+                error(&id, StatusCode::CONFLICT, "identity_conflict")
+            }
+            _ => unavailable(&id),
+        }
+    } else {
+        disabled(&id)
+    };
+    audit(
+        &actor,
+        ACTION,
+        if result.status().is_success() {
+            "success"
+        } else {
+            "failed"
+        },
+        &id,
+    );
+    result
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    team: String,
+    invitation: Option<String>,
+}
+
+async fn start(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let Some(oidc) = &g.oidc else {
+        return disabled(&id);
+    };
+    if !same_origin(req.headers(), oidc.redirect_uri()) {
+        return error(&id, StatusCode::FORBIDDEN, "invalid_login_origin");
+    }
+    if !req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return error(&id, StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_json");
+    }
+    let Ok(Ok(bytes)) = timeout(IO_TIMEOUT, to_bytes(req.into_body(), 4096)).await else {
+        return error(&id, StatusCode::BAD_REQUEST, "invalid_login_request");
+    };
+    let Ok(start) = serde_json::from_slice::<Start>(&bytes) else {
+        return error(&id, StatusCode::BAD_REQUEST, "invalid_login_request");
+    };
+    if !valid_identity_id(&start.team)
+        || start.invitation.as_deref().is_some_and(|v| !valid_token(v))
+    {
+        return error(&id, StatusCode::BAD_REQUEST, "invalid_login_request");
+    }
+    let Ok(Ok(challenge)) = timeout(IO_TIMEOUT, oidc.begin(&g)).await else {
+        return unavailable(&id);
+    };
+    let browser = token();
+    let pending = Pending {
+        team: start.team,
+        invitation: start.invitation.as_deref().map(digest),
+        browser: digest(&browser),
+        nonce: challenge.nonce,
+        verifier: challenge.verifier,
+        expires: Instant::now() + Duration::from_secs(STATE_SECONDS),
+    };
+    if g.login_attempts.insert(challenge.state, pending).is_err() {
+        return unavailable(&id);
+    }
+    let mut out = response(
+        &id,
+        StatusCode::OK,
+        json!({"authorization_url":challenge.url}),
+    );
+    set_cookie(
+        &mut out,
+        STATE_COOKIE,
+        &browser,
+        "/v1/auth/oidc",
+        STATE_SECONDS,
+        oidc.redirect_uri().starts_with("https://"),
+    );
+    out
+}
+
+#[derive(Deserialize)]
+struct Callback {
+    code: String,
+    state: String,
+}
+
+async fn callback(
+    State(g): State<Arc<Gateway>>,
+    Query(callback): Query<Callback>,
+    headers: HeaderMap,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (Some(oidc), Some(store)) = (&g.oidc, &g.usage) else {
+        return disabled(&id);
+    };
+    if callback.code.is_empty() || callback.code.len() > 8192 || callback.state.len() > 512 {
+        return login_denied(&id);
+    }
+    let Some(browser) = cookie(&headers, STATE_COOKIE) else {
+        return login_denied(&id);
+    };
+    let Some(attempt) = g.login_attempts.take(&callback.state, digest(browser)) else {
+        return login_denied(&id);
+    };
+    let subject = match timeout(
+        IO_TIMEOUT,
+        oidc.verify(&g, callback.code, attempt.nonce, attempt.verifier),
+    )
+    .await
+    {
+        Ok(Ok(subject)) => subject,
+        Ok(Err(crate::oidc::OidcError::Invalid)) => return login_denied(&id),
+        Ok(Err(crate::oidc::OidcError::Unavailable)) | Err(_) => return unavailable(&id),
+    };
+    let Some(now) = now() else {
+        return unavailable(&id);
+    };
+    let session = token();
+    let verified = VerifiedLogin {
+        team: attempt.team,
+        issuer: oidc.issuer().to_owned(),
+        subject,
+        invitation: attempt.invitation,
+        session: digest(&session),
+        now,
+        expires_at: now + SESSION_SECONDS,
+    };
+    match timeout(IO_TIMEOUT, store.complete_verified_login(verified)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(IdentityError::Unavailable)) | Err(_) => return unavailable(&id),
+        Ok(Err(_)) => return login_denied(&id),
+    }
+    let mut out = empty(&id, StatusCode::SEE_OTHER);
+    out.headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/portal"));
+    let secure = oidc.redirect_uri().starts_with("https://");
+    set_cookie(
+        &mut out,
+        SESSION_COOKIE,
+        &session,
+        "/",
+        SESSION_SECONDS,
+        secure,
+    );
+    set_cookie(&mut out, STATE_COOKIE, "", "/v1/auth/oidc", 0, secure);
+    out
+}
+
+async fn session(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (Some(_), Some(store)) = (&g.oidc, &g.usage) else {
+        return disabled(&id);
+    };
+    let Some(value) = cookie(&headers, SESSION_COOKIE) else {
+        return login_denied(&id);
+    };
+    let Some(now) = now() else {
+        return unavailable(&id);
+    };
+    match timeout(IO_TIMEOUT, store.lookup_login_session(digest(value), now)).await {
+        Ok(Ok(Some(value))) => response(&id, StatusCode::OK, json!(value)),
+        Ok(Ok(None)) => login_denied(&id),
+        _ => unavailable(&id),
+    }
+}
+
+async fn logout(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let (Some(oidc), Some(store)) = (&g.oidc, &g.usage) else {
+        return disabled(&id);
+    };
+    if !same_origin(&headers, oidc.redirect_uri()) {
+        return error(&id, StatusCode::FORBIDDEN, "invalid_login_origin");
+    }
+    if let Some(value) = cookie(&headers, SESSION_COOKIE)
+        && !matches!(
+            timeout(IO_TIMEOUT, store.revoke_login_session(digest(value))).await,
+            Ok(Ok(()))
+        )
+    {
+        return unavailable(&id);
+    }
+    let mut out = empty(&id, StatusCode::NO_CONTENT);
+    set_cookie(
+        &mut out,
+        SESSION_COOKIE,
+        "",
+        "/",
+        0,
+        oidc.redirect_uri().starts_with("https://"),
+    );
+    out
+}
+
+fn empty(id: &str, status: StatusCode) -> Response {
+    let mut out = Response::new(Body::empty());
+    *out.status_mut() = status;
+    out.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    out.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(id).expect("request UUID"),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_rejects_shadowed_sessions() {
+        let mut headers = HeaderMap::new();
+        let value = token();
+        headers.insert(
+            header::COOKIE,
+            format!("a=b; {SESSION_COOKIE}={value}").parse().unwrap(),
+        );
+        assert_eq!(cookie(&headers, SESSION_COOKIE), Some(value.as_str()));
+        headers.append(
+            header::COOKIE,
+            format!("{SESSION_COOKIE}={value}").parse().unwrap(),
+        );
+        assert_eq!(cookie(&headers, SESSION_COOKIE), None);
+    }
+
+    #[test]
+    fn callback_state_is_bound_to_browser_and_single_use() {
+        let pending = LoginAttempts::default();
+        assert!(
+            pending
+                .insert(
+                    "state".into(),
+                    Pending {
+                        team: "example".into(),
+                        invitation: None,
+                        browser: digest("client"),
+                        nonce: "nonce".into(),
+                        verifier: "verifier".into(),
+                        expires: Instant::now() + Duration::from_secs(30)
+                    }
+                )
+                .is_ok()
+        );
+        assert!(pending.take("state", digest("other")).is_none());
+        assert!(pending.take("state", digest("client")).is_some());
+        assert!(pending.take("state", digest("client")).is_none());
+    }
+}

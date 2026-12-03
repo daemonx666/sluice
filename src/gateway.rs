@@ -64,6 +64,8 @@ pub struct Gateway {
     pub(crate) client: reqwest::Client,
     pub(crate) egress: Option<crate::egress::Policy>,
     pub(crate) stripe: Option<crate::stripe::Stripe>,
+    pub(crate) oidc: Option<crate::oidc::Oidc>,
+    pub(crate) login_attempts: crate::oidc_http::LoginAttempts,
     pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
 }
@@ -146,6 +148,11 @@ impl Gateway {
             .as_ref()
             .map(crate::stripe::Stripe::load)
             .transpose()?;
+        let oidc = config
+            .oidc
+            .as_ref()
+            .map(crate::oidc::Oidc::load)
+            .transpose()?;
         Ok(Self {
             config,
             auth,
@@ -164,6 +171,8 @@ impl Gateway {
             client,
             egress,
             stripe,
+            oidc,
+            login_attempts: crate::oidc_http::LoginAttempts::default(),
             realtime_cancel: tokio_util::sync::CancellationToken::new(),
             realtime_tasks: tokio_util::task::TaskTracker::new(),
         })

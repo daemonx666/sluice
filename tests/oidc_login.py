@@ -1,0 +1,348 @@
+"""Local OIDC authorization-code/PKCE acceptance with a synthetic signed issuer."""
+import base64
+import hashlib
+import http.client
+from http.cookies import SimpleCookie
+import json
+import os
+from pathlib import Path
+import threading
+import time
+import unittest
+import uuid
+from urllib.parse import parse_qs, urlencode, urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+except ImportError:
+    hashes = padding = rsa = None
+
+import admin_api as fixture
+
+OPERATOR = fixture.OPERATOR
+CALLER = fixture.CALLER_A
+CLIENT = "sluice-local-oidc-client"
+CLIENT_SECRET = "sluice-local-oidc-secret"
+
+
+def b64(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+
+
+def integer(value):
+    return b64(value.to_bytes((value.bit_length() + 7) // 8, "big"))
+
+
+class Issuer(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, result=None, headers=None):
+        body = b"" if result is None else json.dumps(result).encode()
+        self.send_response(status)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlsplit(self.path)
+        if parsed.path == "/.well-known/openid-configuration":
+            base = self.server.issuer
+            self.reply(200, {"issuer": base, "authorization_endpoint": base + "/authorize", "token_endpoint": base + "/token",
+                             "jwks_uri": base + "/jwks", "response_types_supported": ["code"],
+                             "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["RS256"],
+                             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+                             "grant_types_supported": ["authorization_code"], "code_challenge_methods_supported": ["S256"]})
+        elif parsed.path == "/jwks":
+            public = self.server.private_key.public_key().public_numbers()
+            self.reply(200, {"keys": [{"kty": "RSA", "kid": "local-key", "use": "sig", "alg": "RS256",
+                                       "n": integer(public.n), "e": integer(public.e)}]})
+        elif parsed.path == "/authorize":
+            params = parse_qs(parsed.query)
+            needed = ("client_id", "redirect_uri", "state", "nonce", "code_challenge", "code_challenge_method")
+            if any(len(params.get(name, [])) != 1 for name in needed) or params["code_challenge_method"] != ["S256"]:
+                self.reply(400, {"error": "invalid_authorization"})
+                return
+            code = "localcode-" + uuid.uuid4().hex
+            with self.server.lock:
+                self.server.codes[code] = {name: params[name][0] for name in needed}
+                self.server.authorizations.append(params)
+            location = params["redirect_uri"][0] + "?" + urlencode({"code": code, "state": params["state"][0]})
+            self.reply(302, headers={"Location": location})
+        else:
+            self.reply(404, {"error": "not_found"})
+
+    def do_POST(self):
+        if self.path != "/token":
+            self.reply(404, {"error": "not_found"})
+            return
+        params = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        code = params.get("code", [""])[0]
+        with self.server.lock:
+            authorization = self.server.codes.get(code)
+            mode = self.server.token_mode
+            self.server.token_requests.append(params)
+        basic = "Basic " + base64.b64encode((CLIENT + ":" + CLIENT_SECRET).encode()).decode()
+        form_auth = params.get("client_id") == [CLIENT] and params.get("client_secret") == [CLIENT_SECRET]
+        if self.headers.get("Authorization") != basic and not form_auth:
+            self.reply(401, {"error": "invalid_client"})
+            return
+        verifier = params.get("code_verifier", [""])[0]
+        if not authorization or not verifier or b64(hashlib.sha256(verifier.encode()).digest()) != authorization["code_challenge"]:
+            self.reply(400, {"error": "invalid_grant"})
+            return
+        if params.get("redirect_uri", [""])[0] != authorization["redirect_uri"]:
+            self.reply(400, {"error": "redirect_mismatch"})
+            return
+        now = int(time.time())
+        claims = {"iss": self.server.issuer, "sub": self.server.subject, "aud": CLIENT, "iat": now, "exp": now + 300,
+                  "nonce": "wrong-nonce" if mode == "bad_nonce" else authorization["nonce"],
+                  "email": "local@example.invalid", "email_verified": True}
+        header = {"alg": "none" if mode == "unsigned" else "RS256", "kid": "local-key", "typ": "JWT"}
+        signing = (b64(json.dumps(header, separators=(",", ":")).encode()) + "." +
+                   b64(json.dumps(claims, separators=(",", ":")).encode())).encode()
+        signature = b"" if mode == "unsigned" else self.server.private_key.sign(signing, padding.PKCS1v15(), hashes.SHA256())
+        if mode == "bad_signature":
+            signature = bytes([signature[0] ^ 1]) + signature[1:]
+        token = signing.decode() + "." + b64(signature)
+        self.reply(200, {"access_token": "local-oidc-access", "token_type": "Bearer", "expires_in": 300, "id_token": token})
+
+
+@unittest.skipIf(rsa is None, "install cryptography to generate local synthetic OIDC signatures")
+class OIDCLogin(unittest.TestCase):
+    stop_server = fixture.AdminAPI.stop_server
+    stop_process = fixture.AdminAPI.stop_process
+    request = fixture.AdminAPI.request
+    chat = fixture.AdminAPI.chat
+    usage = fixture.AdminAPI.usage
+    wait_row = fixture.AdminAPI.wait_row
+
+    def setUp(self):
+        self.issuer = ThreadingHTTPServer(("127.0.0.1", 0), Issuer)
+        self.issuer.daemon_threads = True
+        self.issuer.lock = threading.Lock()
+        self.issuer.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.issuer.issuer = f"http://127.0.0.1:{self.issuer.server_address[1]}"
+        self.issuer.codes = {}
+        self.issuer.authorizations = []
+        self.issuer.token_requests = []
+        self.issuer.token_mode = "ok"
+        self.issuer.subject = "local-subject"
+        threading.Thread(target=self.issuer.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop_issuer)
+        fixture.AdminAPI.setUp(self)
+
+    def stop_issuer(self):
+        self.issuer.shutdown()
+        self.issuer.server_close()
+
+    def start_process(self):
+        if not hasattr(self, "oidc_configured"):
+            config = self.path.read_text() + f'''
+[management]
+identity = true
+[egress]
+allowed_hosts = ["127.0.0.1"]
+allow_private = true
+allow_http = true
+[oidc]
+issuer = "{self.issuer.issuer}"
+client_id = "{CLIENT}"
+client_secret_env = "OIDC_TEST_SECRET"
+redirect_uri = "http://127.0.0.1:{self.port}/v1/auth/oidc/callback"
+'''
+            self.path.write_text(config)
+            self.oidc_configured = True
+        previous = os.environ.get("OIDC_TEST_SECRET")
+        os.environ["OIDC_TEST_SECRET"] = CLIENT_SECRET
+        try:
+            fixture.AdminAPI.start_process(self)
+        finally:
+            if previous is None:
+                os.environ.pop("OIDC_TEST_SECRET", None)
+            else:
+                os.environ["OIDC_TEST_SECRET"] = previous
+
+    def http(self, method, path, body=None, *, key=None, cookie=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        if key is not None:
+            headers["Authorization"] = "Bearer " + key
+        if cookie is not None:
+            headers["Cookie"] = cookie
+        payload = None if body is None else json.dumps(body).encode()
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, payload, headers)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, response.getheaders(), raw
+        finally:
+            conn.close()
+
+    @staticmethod
+    def cookie(headers, name):
+        for key, value in headers:
+            if key.lower() == "set-cookie":
+                parsed = SimpleCookie()
+                parsed.load(value)
+                if name in parsed:
+                    return name + "=" + parsed[name].value, value
+        return None, None
+
+    def invitation(self, team="alpha", member="alice"):
+        self.assertEqual(self.http("PUT", f"/admin/v1/identity/teams/{team}", key=OPERATOR)[0], 204)
+        self.assertEqual(self.http("PUT", f"/admin/v1/identity/teams/{team}/members/{member}", key=OPERATOR)[0], 204)
+        status, _, raw = self.http("POST", f"/admin/v1/identity/teams/{team}/members/{member}/invitation", key=OPERATOR)
+        self.assertEqual(status, 201, raw)
+        result = json.loads(raw)
+        self.assertTrue(result["invitation"])
+        self.assertGreater(result["expires_at"], int(time.time()))
+        return result["invitation"]
+
+    def start(self, team, invitation=None):
+        body = {"team": team}
+        if invitation is not None:
+            body["invitation"] = invitation
+        status, headers, raw = self.http("POST", "/v1/auth/oidc/start", body)
+        self.assertEqual(status, 200, raw)
+        state_cookie, _ = self.cookie(headers, "sluice_oidc_state")
+        self.assertIsNotNone(state_cookie)
+        url = json.loads(raw)["authorization_url"]
+        parsed = urlsplit(url)
+        self.assertEqual((parsed.scheme, parsed.hostname, parsed.port, parsed.path),
+                         ("http", "127.0.0.1", self.issuer.server_address[1], "/authorize"))
+        query = parse_qs(parsed.query)
+        self.assertEqual(query["client_id"], [CLIENT])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertIn("openid", query["scope"][0].split())
+        conn = http.client.HTTPConnection("127.0.0.1", self.issuer.server_address[1], timeout=5)
+        try:
+            conn.request("GET", parsed.path + "?" + parsed.query)
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 302)
+            callback = urlsplit(response.getheader("Location"))
+            self.assertEqual(callback.path, "/v1/auth/oidc/callback")
+            return callback.path + "?" + callback.query, state_cookie
+        finally:
+            conn.close()
+
+    def complete(self, team="alpha", member="alice"):
+        invitation = self.invitation(team, member)
+        callback, cookie = self.start(team, invitation)
+        status, headers, raw = self.http("GET", callback, cookie=cookie)
+        self.assertEqual(status, 303, raw)
+        self.assertEqual(next(value for key, value in headers if key.lower() == "location"), "/portal")
+        session, set_cookie = self.cookie(headers, "sluice_session")
+        self.assertIsNotNone(session)
+        self.assertIn("httponly", set_cookie.lower())
+        return session, invitation
+
+    def test_invited_login_pkce_session_restart_logout_and_legacy(self):
+        session, _ = self.complete()
+        self.assertTrue(self.issuer.token_requests)
+        self.assertTrue(self.issuer.token_requests[-1]["code_verifier"][0])
+        status, _, raw = self.http("GET", "/v1/auth/session", cookie=session)
+        self.assertEqual(status, 200, raw)
+        identity = json.loads(raw)
+        self.assertEqual((identity["team"], identity["member"]), ("alpha", "alice"))
+        self.assertGreater(identity["expires_at"], int(time.time()))
+        self.assertEqual(self.http("GET", "/v1/models", cookie=session)[0], 401)
+        self.assertEqual(self.chat(CALLER)[0], 200)
+        self.stop_process()
+        self.start_process()
+        status, _, raw = self.http("GET", "/v1/auth/session", cookie=session)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual((json.loads(raw)["team"], json.loads(raw)["member"]), ("alpha", "alice"))
+        self.assertEqual(self.http("POST", "/v1/auth/logout", cookie=session)[0], 204)
+        self.assertEqual(self.http("GET", "/v1/auth/session", cookie=session)[0], 401)
+        self.assertEqual(self.chat(CALLER)[0], 200)
+
+    def test_bad_signed_nonce_and_unsigned_tokens_never_mint_session(self):
+        for index, mode in enumerate(("bad_nonce", "bad_signature", "unsigned")):
+            with self.subTest(mode=mode):
+                invitation = self.invitation("alpha", "member" + str(index))
+                callback, state_cookie = self.start("alpha", invitation)
+                self.issuer.token_mode = mode
+                status, headers, _ = self.http("GET", callback, cookie=state_cookie)
+                self.assertGreaterEqual(status, 400)
+                self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+                self.issuer.token_mode = "ok"
+
+    def test_state_and_browser_cookie_mismatch_are_rejected_before_token(self):
+        first = self.invitation("alpha", "alice")
+        second = self.invitation("alpha", "bob")
+        callback_a, cookie_a = self.start("alpha", first)
+        _, cookie_b = self.start("alpha", second)
+        before = len(self.issuer.token_requests)
+        status, headers, _ = self.http("GET", callback_a, cookie=cookie_b)
+        self.assertGreaterEqual(status, 400)
+        self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+        self.assertEqual(len(self.issuer.token_requests), before)
+        parsed = urlsplit(callback_a)
+        query = parse_qs(parsed.query)
+        bad = parsed.path + "?" + urlencode({"code": query["code"][0], "state": "invalid-state"})
+        status, headers, _ = self.http("GET", bad, cookie=cookie_a)
+        self.assertGreaterEqual(status, 400)
+        self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+        self.assertEqual(len(self.issuer.token_requests), before)
+
+    def test_wrong_team_and_spent_invitation_cannot_create_session(self):
+        invitation = self.invitation("alpha", "alice")
+        self.assertEqual(self.http("PUT", "/admin/v1/identity/teams/beta", key=OPERATOR)[0], 204)
+        status, headers, raw = self.http("POST", "/v1/auth/oidc/start", {"team": "beta", "invitation": invitation})
+        if status == 200:
+            # If checked after the issuer exchange, reuse the start helper for that route.
+            wrong_cookie, _ = self.cookie(headers, "sluice_oidc_state")
+            url = urlsplit(json.loads(raw)["authorization_url"])
+            conn = http.client.HTTPConnection("127.0.0.1", self.issuer.server_address[1], timeout=5)
+            try:
+                conn.request("GET", url.path + "?" + url.query)
+                response = conn.getresponse()
+                response.read()
+                callback = urlsplit(response.getheader("Location"))
+            finally:
+                conn.close()
+            status, headers, _ = self.http("GET", callback.path + "?" + callback.query, cookie=wrong_cookie)
+        self.assertGreaterEqual(status, 400)
+        self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+        callback, state_cookie = self.start("alpha", invitation)
+        status, _, raw = self.http("GET", callback, cookie=state_cookie)
+        self.assertEqual(status, 303, raw)
+        status, headers, raw = self.http("POST", "/v1/auth/oidc/start", {"team": "alpha", "invitation": invitation})
+        if status == 200:
+            wrong_cookie, _ = self.cookie(headers, "sluice_oidc_state")
+            url = urlsplit(json.loads(raw)["authorization_url"])
+            conn = http.client.HTTPConnection("127.0.0.1", self.issuer.server_address[1], timeout=5)
+            try:
+                conn.request("GET", url.path + "?" + url.query)
+                response = conn.getresponse()
+                response.read()
+                callback = urlsplit(response.getheader("Location"))
+            finally:
+                conn.close()
+            status, headers, _ = self.http("GET", callback.path + "?" + callback.query, cookie=wrong_cookie)
+        self.assertGreaterEqual(status, 400)
+        self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+
+    def test_revoked_team_invalidates_existing_session(self):
+        session, _ = self.complete()
+        self.assertEqual(self.http("POST", "/admin/v1/identity/teams/alpha/revoke", key=OPERATOR)[0], 204)
+        self.assertEqual(self.http("GET", "/v1/auth/session", cookie=session)[0], 401)
+        self.stop_process()
+        self.start_process()
+        self.assertEqual(self.http("GET", "/v1/auth/session", cookie=session)[0], 401)
+        self.assertEqual(self.chat(CALLER)[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

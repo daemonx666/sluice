@@ -396,6 +396,14 @@ curl --fail-with-body --silent --show-error \
 
 写操作通过路径传入资源标识，成功为 HTTP 204。调用方只能查询自己的归属。撤销团队或成员会使下属 Key 无法发起新请求，已建立的推理 WebSocket 在后续转发客户端事件前重新检查。撤销在同一用量库内永久保留，关闭管理入口后仍生效。未来需要恢复访问时，创建新的调用方和 Key，再按需要绑定归属。
 
+### 团队成员 OIDC 登录
+
+在身份提供方登记 `https://<网关域名>/v1/auth/oidc/callback`，设置 `[oidc]`，并把提供方的发现、授权、令牌和 JWKS 主机加入出网白名单。生产回调使用 HTTPS。本地开发可用 IP 回环 HTTP，沿用出网配置的私网和 HTTP 选项。[完整配置](examples/oidc-login.toml) · [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0-errata1.html)
+
+Operator 通过 `POST /admin/v1/identity/teams/{team}/members/{member}/invitation` 为已有成员签发单次邀请，同一成员的新邀请替换尚未使用的旧邀请。邀请保留 24 小时。客户端向 `POST /v1/auth/oidc/start` 发送 JSON `{"team":"team-id","invitation":"签发的邀请"}`，然后在同一浏览器打开返回的 `authorization_url`。初次登录后，同一团队的后续登录可以只传 `team`。回调验证签名、发行方、受众及浏览器状态，并把会话 Cookie 写回浏览器。
+
+会话最长 8 小时。用 `GET /v1/auth/session` 查看当前成员，用 `POST /v1/auth/logout` 注销。团队或成员撤销后，会话查询立即拒绝访问。推理和现有门户功能继续用调用方 Key，成员会话供即将交付的团队自助功能使用。
+
 ## 用户门户
 
 打开 `/portal`，使用调用方 API Key 进入模型广场、Playground、钱包和个人设置。目录只显示当前调用方有权使用的模型，列出声明的能力和销售费率。Playground 使用现有 Chat Completions 接口，可切换流式输出和停止请求。钱包显示余额、预留和最近流水，并支持兑换码。浏览器仅在当前页面会话内持有 Key。

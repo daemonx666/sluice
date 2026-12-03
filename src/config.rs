@@ -15,6 +15,7 @@ use url::Url;
 pub struct Config {
     pub listen: SocketAddr,
     pub management: Option<crate::admin_http::ManagementConfig>,
+    pub oidc: Option<crate::oidc::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
@@ -84,6 +85,7 @@ impl Config {
     pub fn same_non_account_config(&self, other: &Self) -> bool {
         self.listen == other.listen
             && self.management == other.management
+            && self.oidc == other.oidc
             && self.usage == other.usage
             && self.response_store == other.response_store
             && self.media_jobs == other.media_jobs
@@ -177,6 +179,20 @@ impl Config {
                     "team identity management requires a single instance and usage storage".into(),
                 );
             }
+        }
+        if let Some(oidc) = &self.oidc {
+            let egress = self
+                .egress
+                .as_ref()
+                .ok_or("OIDC requires configured egress")?;
+            if !self.management.as_ref().is_some_and(|admin| admin.identity) {
+                return Err("OIDC requires team identity management".into());
+            }
+            oidc.validate(&has_secret)?;
+            let issuer = Url::parse(&oidc.issuer).map_err(|_| "invalid OIDC issuer")?;
+            egress
+                .check_url(&issuer)
+                .map_err(|_| "OIDC issuer denied by egress")?;
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;
