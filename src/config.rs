@@ -19,6 +19,7 @@ pub struct Config {
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
+    pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
     pub models: BTreeMap<String, Vec<Target>>,
@@ -79,6 +80,7 @@ impl Config {
             && self.response_store == other.response_store
             && self.media_jobs == other.media_jobs
             && self.gemini_cache == other.gemini_cache
+            && self.distributed_traffic == other.distributed_traffic
             && self.traffic == other.traffic
             && self.models == other.models
             && self.callers == other.callers
@@ -92,6 +94,12 @@ impl Config {
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
         self.traffic.validate(self)?;
+        if let Some(distributed) = &self.distributed_traffic {
+            distributed.validate()?;
+            if !has_secret(&distributed.url_env) {
+                return Err("missing distributed traffic Redis URL".into());
+            }
+        }
         if let Some(management) = &self.management {
             management.validate(&has_secret)?;
         }

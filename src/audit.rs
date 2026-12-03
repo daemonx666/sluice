@@ -1,3 +1,4 @@
+use crate::distributed_traffic::SharedAdmission;
 use crate::{
     traffic::Admission,
     usage_store::{AttemptRecord, UsagePermit, UsageRecord},
@@ -18,6 +19,7 @@ pub struct Audit {
     pub model: String,
     pub attempts: usize,
     pub admission: Admission,
+    pub shared_admission: SharedAdmission,
     started: Instant,
     started_at: u64,
     usage_permit: Option<UsagePermit>,
@@ -43,6 +45,7 @@ impl Audit {
             model: String::new(),
             attempts: 0,
             admission: Admission::default(),
+            shared_admission: SharedAdmission::default(),
             started: Instant::now(),
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -142,6 +145,7 @@ impl Audit {
         }
         self.finished = true;
         self.admission = Admission::default();
+        self.shared_admission = SharedAdmission::default();
         let elapsed = self.started.elapsed().as_millis() as u64;
         let total_tokens = self
             .total

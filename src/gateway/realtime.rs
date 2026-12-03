@@ -115,7 +115,7 @@ pub(super) async fn connect_upstream(
     let mut tried = HashSet::new();
     let mut reserved_budget = false;
     while tried.len() < MAX_ATTEMPTS && Instant::now() < deadline {
-        let candidate = next_candidate(g, route, &tried, &mut audit)?;
+        let candidate = next_candidate(g, route, &tried, &mut audit, deadline).await?;
         if !reserved_budget {
             reserve_caller_budget(g, &mut audit, deadline).await?;
             reserved_budget = true;

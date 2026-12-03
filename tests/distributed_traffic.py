@@ -1,0 +1,302 @@
+"""Local two-instance Redis traffic acceptance; never connects to external services."""
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from gateway_e2e import BINARY, ROOT, free_port
+
+REDIS = os.environ.get("SLUICE_TEST_REDIS_SERVER") or shutil.which("redis-server")
+CALLER = "distributed-private-caller"
+LIMITED = "distributed-private-limited"
+ACCOUNT = "distributed-private-account"
+
+
+class MockUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with self.server.lock:
+            self.server.calls.append((self.path, self.headers.get("Authorization"), body))
+            mode = self.server.mode
+        self.server.entered.set()
+        if mode == "hold_sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(b'data: {"model":"real","choices":[{"delta":{"content":"hello"}}]}\n\n')
+                self.wfile.flush()
+                self.server.first_sent.set()
+                readable, _, _ = select.select([self.connection], [], [], 8)
+                if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                    self.server.disconnected.set()
+            except (BrokenPipeError, ConnectionResetError):
+                self.server.disconnected.set()
+            self.close_connection = True
+            return
+        if mode == "hold_json":
+            self.server.release.wait(8)
+        result = {"id": "local", "object": "chat.completion", "model": body["model"],
+                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+        data = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class DistributedTraffic(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        if REDIS is None:
+            self.skipTest("redis-server is required for the two-instance acceptance")
+        self.redis_port = free_port()
+        self.redis_log = open(Path(self.temp.name) / "redis.log", "w+")
+        self.addCleanup(self.redis_log.close)
+        self.redis = subprocess.Popen([REDIS, "--bind", "127.0.0.1", "--port", str(self.redis_port), "--save", "", "--appendonly", "no"],
+                                      cwd=self.temp.name, env=dict(os.environ, LC_ALL="C", LANG="C"),
+                                      stdout=self.redis_log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop_redis)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.redis.poll() is not None:
+                self.redis_log.seek(0)
+                self.fail("temporary Redis exited during startup:\n" + self.redis_log.read()[-2000:])
+            try:
+                with socket.create_connection(("127.0.0.1", self.redis_port), timeout=1) as conn:
+                    conn.sendall(b"*1\r\n$4\r\nPING\r\n")
+                    if conn.recv(64).startswith(b"+PONG"):
+                        break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            self.fail("temporary Redis startup timed out")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
+        self.server.daemon_threads = True
+        self.server.lock = threading.Lock()
+        self.server.calls = []
+        self.server.mode = "ok"
+        self.server.entered = threading.Event()
+        self.server.release = threading.Event()
+        self.server.first_sent = threading.Event()
+        self.server.disconnected = threading.Event()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop_server)
+        self.procs = []
+        self.logs = []
+        self.addCleanup(self.stop_gateways)
+        self.ports = [self.start_gateway("cluster-one"), self.start_gateway("cluster-one")]
+
+    def stop_server(self):
+        self.server.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def stop_redis(self):
+        if self.redis.poll() is None:
+            self.redis.terminate()
+            try:
+                self.redis.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.redis.kill()
+                self.redis.wait(timeout=3)
+
+    def stop_gateways(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+        for log in self.logs:
+            log.close()
+
+    def start_gateway(self, namespace):
+        port = free_port()
+        upstream = self.server.server_address[1]
+        config = f'''listen = "127.0.0.1:{port}"
+[distributed_traffic]
+url_env = "TEST_REDIS_URL"
+namespace = "{namespace}"
+[models]
+caller-model = [{{ upstream = "normal", model = "real" }}]
+model-limit = [{{ upstream = "normal", model = "real" }}]
+account-limit = [{{ upstream = "account", model = "real" }}]
+hold = [{{ upstream = "normal", model = "real" }}]
+[upstreams.normal]
+base_url = "http://127.0.0.1:{upstream}/v1"
+[upstreams.normal.accounts]
+a = "DIST_ACCOUNT"
+[upstreams.normal.models.real]
+protocols = ["chat_completions"]
+inputs = ["text"]
+tools = false
+streaming = true
+[upstreams.account]
+base_url = "http://127.0.0.1:{upstream}/v1"
+[upstreams.account.accounts]
+a = "DIST_ACCOUNT"
+[upstreams.account.models.real]
+protocols = ["chat_completions"]
+inputs = ["text"]
+tools = false
+streaming = true
+[callers.normal]
+key_env = "DIST_CALLER"
+models = ["caller-model", "model-limit", "account-limit", "hold"]
+[callers.limited]
+key_env = "DIST_LIMITED"
+models = ["caller-model", "model-limit", "account-limit", "hold"]
+[traffic.callers.limited]
+requests_per_minute = 1
+[traffic.models.model-limit]
+requests_per_minute = 1
+[traffic.models.hold]
+max_concurrent = 1
+[traffic.accounts.account.a]
+requests_per_minute = 1
+'''
+        path = Path(self.temp.name) / ("gateway-" + str(port) + ".toml")
+        path.write_text(config)
+        log = open(Path(self.temp.name) / ("gateway-" + str(port) + ".log"), "w+")
+        self.logs.append(log)
+        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED,
+                   TEST_REDIS_URL=f"redis://127.0.0.1:{self.redis_port}/0")
+        proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
+        self.procs.append(proc)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                log.flush()
+                log.seek(0)
+                self.fail("gateway exited: " + log.read())
+            try:
+                if self.request(port, "GET", "/readyz", key=None)[0] == 200:
+                    return port
+            except OSError:
+                time.sleep(0.05)
+        self.fail("gateway readiness timed out")
+
+    def request(self, port, method, path, body=None, key=CALLER):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        headers = {} if key is None else {"Authorization": "Bearer " + key}
+        payload = None if body is None else json.dumps(body).encode()
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, payload, headers)
+            response = conn.getresponse()
+            return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
+        finally:
+            conn.close()
+
+    def chat(self, port, alias, key=CALLER, **extra):
+        return self.request(port, "POST", "/v1/chat/completions",
+                            {"model": alias, "messages": [{"role": "user", "content": "hello"}], **extra}, key)
+
+    def calls(self):
+        with self.server.lock:
+            return list(self.server.calls)
+
+    def test_cross_instance_rate_limits_for_caller_model_and_account(self):
+        for alias, key, scope in (("caller-model", LIMITED, "caller"), ("model-limit", CALLER, "model"),
+                                  ("account-limit", CALLER, "account")):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.chat(self.ports[0], alias, key)[0], 200)
+                before = len(self.calls())
+                status, headers, raw = self.chat(self.ports[1], alias, key)
+                self.assertEqual(status, 429, raw)
+                self.assertEqual(json.loads(raw)["error"]["scope"], scope)
+                self.assertIn("retry-after", headers)
+                self.assertEqual(len(self.calls()), before)
+
+    def test_simultaneous_instances_only_dispatch_one_concurrent_request(self):
+        self.server.mode = "hold_json"
+        barrier = threading.Barrier(2)
+        def send(port):
+            barrier.wait(timeout=5)
+            return self.chat(port, "hold")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(send, port) for port in self.ports]
+            self.assertTrue(self.server.entered.wait(5))
+            done, _ = concurrent.futures.wait(pending, timeout=5, return_when=concurrent.futures.FIRST_COMPLETED)
+            self.assertEqual(len(done), 1)
+            status, _, raw = next(iter(done)).result()
+            self.assertEqual(status, 429, raw)
+            self.assertEqual(len(self.calls()), 1)
+            self.server.release.set()
+            results = [future.result(timeout=5)[0] for future in pending]
+        self.assertCountEqual(results, [200, 429])
+
+    def test_sse_close_releases_shared_concurrency(self):
+        self.server.mode = "hold_sse"
+        conn = http.client.HTTPConnection("127.0.0.1", self.ports[0], timeout=10)
+        self.addCleanup(conn.close)
+        payload = json.dumps({"model": "hold", "messages": [], "stream": True})
+        conn.request("POST", "/v1/chat/completions", payload,
+                     {"Authorization": "Bearer " + CALLER, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(response.readline().startswith(b"data:"))
+        self.assertTrue(self.server.first_sent.wait(1))
+        before = len(self.calls())
+        self.assertEqual(self.chat(self.ports[1], "hold")[0], 429)
+        self.assertEqual(len(self.calls()), before)
+        response.close()
+        conn.close()
+        self.assertTrue(self.server.disconnected.wait(5))
+        self.server.mode = "ok"
+        deadline = time.monotonic() + 3
+        while True:
+            status, _, raw = self.chat(self.ports[1], "hold")
+            if status != 429 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(len(self.calls()), before + 1)
+
+    def test_redis_disconnect_fails_closed_and_readyz_reports_unready(self):
+        self.stop_redis()
+        deadline = time.monotonic() + 5
+        for port in self.ports:
+            while True:
+                status, _, _ = self.request(port, "GET", "/readyz", key=None)
+                if status == 503 or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status, 503)
+            before = len(self.calls())
+            status, _, raw = self.chat(port, "caller-model")
+            self.assertEqual(status, 503, raw)
+            self.assertEqual(len(self.calls()), before)
+
+    def test_namespaces_do_not_share_rate_state(self):
+        self.assertEqual(self.chat(self.ports[0], "model-limit")[0], 200)
+        self.assertEqual(self.chat(self.ports[1], "model-limit")[0], 429)
+        isolated = self.start_gateway("cluster-two")
+        self.assertEqual(self.chat(isolated, "model-limit")[0], 200)
+        self.assertEqual(len(self.calls()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

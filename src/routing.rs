@@ -189,7 +189,11 @@ impl Routing {
         }
         Ok(Self {
             state: Mutex::new(State {
-                traffic: Traffic::new(&config.traffic),
+                traffic: if config.distributed_traffic.is_some() {
+                    Traffic::default()
+                } else {
+                    Traffic::new(&config.traffic)
+                },
                 upstreams,
                 ..State::default()
             }),

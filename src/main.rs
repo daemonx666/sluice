@@ -7,6 +7,7 @@ mod budget_http;
 mod capabilities;
 mod config;
 mod credential;
+mod distributed_traffic;
 mod gateway;
 mod gemini_cache;
 mod media_jobs;
@@ -59,11 +60,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing::info!(event="listening", address=%listener.local_addr()?);
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
     let usage = state.usage.clone();
+    let distributed = state.distributed_traffic.clone();
     let realtime_tasks = state.realtime_tasks.clone();
     let realtime_shutdown = state.realtime_cancel.clone();
     let shutdown_tasks = realtime_tasks.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/readyz", get(gateway::ready))
         .route("/admin", get(admin_http::console))
         .route("/admin/", get(admin_http::console))
         .route("/admin/console.css", get(admin_http::console))
@@ -131,6 +134,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .await?;
     realtime_tasks.wait().await;
+    if let Some(shared) = distributed {
+        shared.flush().await;
+    }
     if let Some(store) = usage {
         store
             .flush()

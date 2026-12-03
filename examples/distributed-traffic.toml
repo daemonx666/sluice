@@ -1,0 +1,36 @@
+listen = "127.0.0.1:8787"
+
+[distributed_traffic]
+url_env = "SLUICE_REDIS_URL"
+namespace = "team-gateway"
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+
+[upstreams.provider.accounts]
+account-a = "SLUICE_PROVIDER_KEY_A"
+account-b = "SLUICE_PROVIDER_KEY_B"
+
+[[models.team-chat]]
+upstream = "provider"
+model = "gpt-5.6"
+
+[callers.team-a]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]
+
+[traffic.callers.team-a]
+requests_per_minute = 60
+max_concurrent = 10
+
+[traffic.models.team-chat]
+requests_per_minute = 100
+max_concurrent = 12
+
+[traffic.accounts.provider.account-a]
+requests_per_minute = 50
+max_concurrent = 6
+
+[traffic.accounts.provider.account-b]
+requests_per_minute = 50
+max_concurrent = 6

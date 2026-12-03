@@ -8,6 +8,7 @@ use crate::{
     bridge::{Bridge, BridgeStream},
     capabilities::{Protocol, Requirements},
     config::Config,
+    distributed_traffic::{DistributedTraffic, SharedError, Ticket},
     gemini_cache, media_jobs,
     media_jobs_store::{JobClaim, JobError, JobState, JobStore},
     media_upload::{self, Upload, UploadError},
@@ -58,6 +59,7 @@ pub struct Gateway {
     gemini_cache: Option<ResponseStore>,
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
+    pub(crate) distributed_traffic: Option<Arc<DistributedTraffic>>,
     pub(crate) client: reqwest::Client,
     pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
@@ -113,6 +115,12 @@ impl Gateway {
             .as_ref()
             .map(ResponseStore::open)
             .transpose()?;
+        let distributed_traffic = config
+            .distributed_traffic
+            .as_ref()
+            .map(DistributedTraffic::open)
+            .transpose()?
+            .map(Arc::new);
         let routing = Routing::new(&config)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -132,6 +140,7 @@ impl Gateway {
             gemini_cache,
             response_locks: ResponseLocks::default(),
             routing,
+            distributed_traffic,
             client,
             realtime_cancel: tokio_util::sync::CancellationToken::new(),
             realtime_tasks: tokio_util::task::TaskTracker::new(),
@@ -839,7 +848,7 @@ async fn forward(
         if Instant::now() >= deadline {
             return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
         }
-        let candidate = match next_candidate(g, &route, &tried, &mut audit) {
+        let candidate = match next_candidate(g, &route, &tried, &mut audit, deadline).await {
             Ok(candidate) => candidate,
             Err(response) => return *response,
         };
@@ -1239,30 +1248,84 @@ async fn forward(
     )
 }
 
-fn next_candidate(
+async fn next_candidate(
     g: &Gateway,
     route: &RouteRequest<'_>,
     tried: &HashSet<(String, String)>,
     audit: &mut Audit,
+    deadline: Instant,
 ) -> Result<Candidate, Box<Response>> {
-    let decision = g.routing.next(route, tried, &mut audit.admission);
-    for (index, reason) in decision.excluded {
-        let target = &g.config.models[route.alias][index];
-        tracing::info!(event="route_excluded", request_id=%audit.id, caller=route.caller, alias=route.alias,
-            upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
-    }
-    decision.candidate.map_err(|error| {
-        let (status, code) = match error {
-            NoRoute::Traffic(limit) => return Box::new(traffic_rejection(audit, limit)),
-            NoRoute::Unsupported => (StatusCode::BAD_REQUEST, "unsupported_model_capabilities"),
-            NoRoute::ContextConflict => (StatusCode::CONFLICT, "incompatible_session_context"),
-            NoRoute::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "no_available_upstream"),
-            NoRoute::SessionCapacity => {
-                (StatusCode::SERVICE_UNAVAILABLE, "session_capacity_reached")
-            }
+    let mut excluded_accounts = tried.clone();
+    let mut account_limit = None;
+    loop {
+        let decision = g
+            .routing
+            .next(route, &excluded_accounts, &mut audit.admission);
+        for (index, reason) in decision.excluded {
+            let target = &g.config.models[route.alias][index];
+            tracing::info!(event="route_excluded", request_id=%audit.id, caller=route.caller, alias=route.alias,
+                upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
+        }
+        let candidate = decision.candidate.map_err(|error| {
+            let (status, code) = match error {
+                NoRoute::Traffic(limit) => return Box::new(traffic_rejection(audit, limit)),
+                NoRoute::Unsupported => (StatusCode::BAD_REQUEST, "unsupported_model_capabilities"),
+                NoRoute::ContextConflict => (StatusCode::CONFLICT, "incompatible_session_context"),
+                NoRoute::Unavailable => {
+                    if let Some(limit) = account_limit {
+                        return Box::new(traffic_rejection(audit, limit));
+                    }
+                    (StatusCode::SERVICE_UNAVAILABLE, "no_available_upstream")
+                }
+                NoRoute::SessionCapacity => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "session_capacity_reached")
+                }
+            };
+            Box::new(reject(audit, status, code))
+        })?;
+        let Some(shared) = &g.distributed_traffic else {
+            return Ok(candidate);
         };
-        Box::new(reject(audit, status, code))
-    })
+        let ticket = Ticket {
+            id: &audit.id,
+            caller: route.caller,
+            alias: route.alias,
+            upstream: &candidate.upstream,
+            account: &candidate.account,
+        };
+        match timeout_at(
+            deadline,
+            shared.acquire(&g.config.traffic, ticket, &mut audit.shared_admission),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(candidate),
+            Ok(Err(SharedError::Limited(limit))) if limit.scope == "account" => {
+                account_limit = Some(limit);
+                excluded_accounts.insert((candidate.upstream, candidate.account));
+            }
+            Ok(Err(SharedError::Limited(limit))) => {
+                return Err(Box::new(traffic_rejection(audit, limit)));
+            }
+            _ => {
+                tracing::warn!(event="distributed_traffic_unavailable", request_id=%audit.id);
+                return Err(Box::new(reject(
+                    audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "distributed_traffic_unavailable",
+                )));
+            }
+        }
+    }
+}
+
+pub async fn ready(State(g): State<Arc<Gateway>>) -> StatusCode {
+    if let Some(shared) = &g.distributed_traffic
+        && !shared.check_ready().await
+    {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::OK
 }
 
 async fn reserve_caller_budget(

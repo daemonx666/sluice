@@ -132,6 +132,10 @@ ttl_secs = 86400
 
 计数按单实例保存在内存，重启后重新开始；修改流控策略需重启。账号策略绑定稳定的“上游 + 账号 ID”，可提前预设。SIGHUP 热增删、暂停和凭证轮换保留已有额度记录。
 
+### 跨实例流控
+
+为使用同一套别名、调用方和账号命名的网关实例配置相同 `[distributed_traffic]`。Redis URL 通过环境变量读取；同一部署使用相同 `namespace`，独立部署使用不同命名空间。每次出站前，Redis 原子检查并记录调用方、模型和账号的 60 秒窗口及并发名额。释放操作跟随请求或连接结束；异常退出遗留的租约由 Redis 到期清理。Redis 不可用时请求返回 503，`/readyz` 返回 503。`/healthz` 仍反映进程存活。[完整配置](examples/distributed-traffic.toml)
+
 ## 用量与排障
 
 业务响应带 `x-request-id`。服务向标准错误输出 JSON 日志。通过 `fields.request_id` 关联每条 `upstream_attempt` 和唯一的 `request_completed`；借助账号 ID、实际模型、失败原因和恢复时间定位切换。完成事件按调用方记录首包及总延迟、尝试数、上游报告的 token 用量。没有上报的计数按未知处理。流式用量取决于上游是否发送 usage 事件；可用时客户端可设置 `stream_options.include_usage`。
@@ -249,6 +253,7 @@ python3 -B tests/video_jobs.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/realtime_ws.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/gemini_cache.py
 python3 -B tests/tool_cache.py
+python3 -B tests/distributed_traffic.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/responses_ws.py
 ```
 
