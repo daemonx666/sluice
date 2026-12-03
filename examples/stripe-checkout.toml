@@ -1,0 +1,47 @@
+listen = "127.0.0.1:8080"
+
+[usage]
+path = "usage.sqlite"
+
+[usage.pricing]
+currency = "USD"
+
+[usage.pricing.sales.chat]
+version = "2026-12-03"
+tiers = [{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 2000000 }]
+
+[usage.budget]
+admin_key_env = "SLUICE_BUDGET_ADMIN_KEY"
+
+[usage.budget.callers.app]
+daily_limit_micros = 5000000
+reservation_micros = 10000
+
+[usage.wallet]
+callers = ["app"]
+
+[management.admins.viewer]
+key_env = "SLUICE_VIEWER_KEY"
+role = "viewer"
+
+[management.admins.operator]
+key_env = "SLUICE_OPERATOR_KEY"
+role = "operator"
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["chat"]
+
+[models]
+chat = [{ upstream = "provider", model = "example-chat" }]
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+accounts = { primary = "SLUICE_UPSTREAM_KEY" }
+
+[stripe]
+api_key_env = "SLUICE_STRIPE_API_KEY"
+webhook_secret_env = "SLUICE_STRIPE_WEBHOOK_SECRET"
+success_url = "https://gateway.example.com/payment/success"
+cancel_url = "https://gateway.example.com/payment/cancel"
+topups_micros = [1000000, 5000000, 10000000]

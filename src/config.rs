@@ -21,6 +21,7 @@ pub struct Config {
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
     pub egress: Option<crate::egress::Config>,
+    pub stripe: Option<crate::stripe::StripeConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
     pub models: BTreeMap<String, Vec<Target>>,
@@ -85,6 +86,7 @@ impl Config {
             && self.gemini_cache == other.gemini_cache
             && self.distributed_traffic == other.distributed_traffic
             && self.egress == other.egress
+            && self.stripe == other.stripe
             && self.traffic == other.traffic
             && self.models == other.models
             && self.callers == other.callers
@@ -112,6 +114,24 @@ impl Config {
                 .is_some_and(|name| !has_secret(name))
             {
                 return Err("missing upstream egress proxy URL".into());
+            }
+        }
+        if let Some(stripe) = &self.stripe {
+            stripe.validate(&has_secret)?;
+            let usd_wallet = self.usage.as_ref().is_some_and(|usage| {
+                usage.wallet.is_some()
+                    && usage
+                        .pricing
+                        .as_ref()
+                        .is_some_and(|pricing| pricing.currency == "USD")
+            });
+            if !usd_wallet {
+                return Err("Stripe Checkout requires a USD wallet".into());
+            }
+            if let Some(egress) = &self.egress {
+                egress
+                    .check_url(&stripe.endpoint()?)
+                    .map_err(|error| format!("Stripe Checkout endpoint: {error}"))?;
             }
         }
         if let Some(management) = &self.management {

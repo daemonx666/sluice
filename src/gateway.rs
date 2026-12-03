@@ -63,6 +63,7 @@ pub struct Gateway {
     pub(crate) cluster: Option<Arc<crate::cluster::Cluster>>,
     pub(crate) client: reqwest::Client,
     pub(crate) egress: Option<crate::egress::Policy>,
+    pub(crate) stripe: Option<crate::stripe::Stripe>,
     pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
 }
@@ -145,6 +146,11 @@ impl Gateway {
             (client.build()?, None)
         };
         let routing = Routing::with_oauth_client(&config, oauth_client)?;
+        let stripe = config
+            .stripe
+            .as_ref()
+            .map(crate::stripe::Stripe::load)
+            .transpose()?;
         Ok(Self {
             config,
             auth,
@@ -162,6 +168,7 @@ impl Gateway {
             cluster: None,
             client,
             egress,
+            stripe,
             realtime_cancel: tokio_util::sync::CancellationToken::new(),
             realtime_tasks: tokio_util::task::TaskTracker::new(),
         })

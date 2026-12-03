@@ -293,6 +293,21 @@ curl --fail-with-body --silent --show-error \
 
 预付模式的请求必须使用同一份用量库进行额度预留和结算。多个进程使用各自本地 SQLite 路径时，各自拥有独立钱包账本。备份用量库会一并保存钱包、预算预留和使用记录。切换配置币种会使用该币种的独立账本。
 
+### Stripe Checkout
+
+[完整配置](examples/stripe-checkout.toml)启用 USD 钱包充值。调用方使用自己的 Key 创建订单，金额须为 `topups_micros` 中的整分金额。
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_CALLER_KEY}" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: wallet-order-001' \
+  --data-binary '{"amount_micros":1000000}' \
+  http://127.0.0.1:8080/v1/wallet/orders
+```
+
+打开返回的 `checkout_url` 付款，用 `GET /v1/wallet/orders/{id}` 查看状态。重试创建订单时复用原金额及幂等键。成功返回页面仅用于导航，钱包入账由服务器验证过的 Stripe 事件驱动。将 Stripe 的 `checkout.session.completed`、`checkout.session.async_payment_succeeded` 和 `checkout.session.expired` 发送至 `POST /webhooks/stripe`，并注入与该端点匹配的签名密钥。启用出网策略时将 `api.stripe.com` 加入允许列表。[Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Webhook 签名校验](https://docs.stripe.com/webhooks/signature)
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -325,6 +340,7 @@ python3 -B tests/protocol_conversion.py
 python3 -B tests/usage_persistence.py
 python3 -B tests/usage_budget.py
 python3 -B tests/prepaid_wallet.py
+python3 -B tests/stripe_checkout.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
