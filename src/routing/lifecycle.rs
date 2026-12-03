@@ -19,16 +19,10 @@ impl Account {
             cooldown: None,
         }
     }
-    pub(super) fn candidate(
-        &self,
-        upstream: &str,
-        endpoint: &str,
-        model: &str,
-    ) -> Option<Candidate> {
+    pub(super) fn candidate(&self, upstream: &str, model: &str) -> Option<Candidate> {
         Some(Candidate {
             upstream: upstream.into(),
             account: self.name.clone(),
-            endpoint: endpoint.into(),
             model: model.into(),
             credential: Arc::clone(self.credential.as_ref()?),
             probe_version: self.probe_version,
@@ -116,7 +110,7 @@ impl Routing {
         pool.accounts
             .iter()
             .filter(|a| !a.rejected && !a.cooldown.is_some_and(|c| c.active(now)))
-            .filter_map(|a| a.candidate(name, &pool.endpoint, ""))
+            .filter_map(|a| a.candidate(name, ""))
             .collect()
     }
 

@@ -1,8 +1,9 @@
 use crate::{
     audit::Audit,
     auth::Auth,
-    capabilities::Requirements,
+    capabilities::{Protocol, Requirements},
     config::Config,
+    protocol::Operation,
     routing::{NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
     stream,
@@ -11,7 +12,7 @@ use crate::{
 use axum::{
     Json,
     body::to_bytes,
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -69,8 +70,39 @@ fn reject(audit: &mut Audit, status: StatusCode, code: &'static str) -> Response
     } else {
         "gateway_error"
     };
-    let body = Json(json!({"error":{"message":code,"type":kind,"code":code,"param":null}}));
+    let body = Json(error_body(audit.protocol, status, code, kind));
     tagged((status, body).into_response(), &audit.id)
+}
+
+fn error_body(protocol: Protocol, status: StatusCode, code: &str, kind: &str) -> Value {
+    use StatusCode as S;
+    match protocol {
+        Protocol::Messages => {
+            let error_type = match status {
+                S::UNAUTHORIZED => "authentication_error",
+                S::NOT_FOUND => "not_found_error",
+                S::TOO_MANY_REQUESTS => "rate_limit_error",
+                S::SERVICE_UNAVAILABLE => "overloaded_error",
+                _ if status.is_client_error() => "invalid_request_error",
+                _ => "api_error",
+            };
+            json!({"type":"error","error":{"type":error_type,"message":code}})
+        }
+        Protocol::Gemini => {
+            let status_name = match status {
+                S::UNAUTHORIZED => "UNAUTHENTICATED",
+                S::NOT_FOUND => "NOT_FOUND",
+                S::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
+                S::SERVICE_UNAVAILABLE => "UNAVAILABLE",
+                S::GATEWAY_TIMEOUT => "DEADLINE_EXCEEDED",
+                S::CONFLICT => "FAILED_PRECONDITION",
+                _ if status.is_client_error() => "INVALID_ARGUMENT",
+                _ => "INTERNAL",
+            };
+            json!({"error":{"code":status.as_u16(),"message":code,"status":status_name}})
+        }
+        _ => json!({"error":{"message":code,"type":kind,"code":code,"param":null}}),
+    }
 }
 
 fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
@@ -87,9 +119,14 @@ fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
     }
     let code = limit.code();
     audit.finish(429, code);
-    let error = Json(
-        json!({"error":{"message":code,"type":"rate_limit_error","code":code,"scope":limit.scope,"param":null}}),
+    let mut body = error_body(
+        audit.protocol,
+        StatusCode::TOO_MANY_REQUESTS,
+        code,
+        "rate_limit_error",
     );
+    body["error"]["scope"] = json!(limit.scope);
+    let error = Json(body);
     let mut response = tagged(
         (StatusCode::TOO_MANY_REQUESTS, error).into_response(),
         &audit.id,
@@ -137,11 +174,67 @@ pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
 }
 
 pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Chat, None).await
+}
+
+pub async fn responses(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Responses, None).await
+}
+
+pub async fn responses_count(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::ResponsesCount, None).await
+}
+
+pub async fn messages(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Messages, None).await
+}
+
+pub async fn messages_count(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::MessagesCount, None).await
+}
+
+pub async fn gemini(
+    State(g): State<Arc<Gateway>>,
+    Path(action): Path<String>,
+    req: Request,
+) -> Response {
+    let Some((alias, operation)) = Operation::parse_model_action(&action) else {
+        return reject(
+            &mut Audit::new(),
+            StatusCode::NOT_FOUND,
+            "unknown_model_operation",
+        );
+    };
+    forward(&g, req, operation, Some(alias)).await
+}
+
+async fn forward(
+    g: &Gateway,
+    req: Request,
+    operation: Operation,
+    path_model: Option<&str>,
+) -> Response {
     let mut audit = Audit::new();
+    audit.protocol = operation.protocol();
     let deadline = Instant::now() + TOTAL;
-    let Some(name) = g.auth.identify(req.headers()) else {
+    let key_header = match operation.protocol() {
+        Protocol::Messages => Some("x-api-key"),
+        Protocol::Gemini => Some("x-goog-api-key"),
+        _ => None,
+    };
+    let Some(name) = g.auth.identify_with_header(req.headers(), key_header) else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let anthropic_headers = (key_header == Some("x-api-key")).then(|| {
+        (
+            req.headers().get("anthropic-version").cloned(),
+            req.headers()
+                .get_all("anthropic-beta")
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
     audit.caller = name.to_owned();
     let session_id = match session_id(req.headers()) {
         Ok(value) => value.map(str::to_owned),
@@ -161,7 +254,10 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let Ok(mut input) = serde_json::from_slice::<Value>(&body) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_json");
     };
-    let Some(alias) = input["model"].as_str() else {
+    if !input.is_object() {
+        return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_json");
+    }
+    let Some(alias) = path_model.or_else(|| input["model"].as_str()) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "model_required");
     };
     if !g.config.callers[name]
@@ -173,16 +269,29 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     }
     let alias = alias.to_owned();
     audit.alias = alias.clone();
-    let streaming = match input.get("stream") {
-        Some(Value::Bool(value)) => *value,
-        None | Some(Value::Null) => false,
-        _ => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_stream_flag"),
+    let Some(streaming) = operation.streaming(&input) else {
+        return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_stream_flag");
+    };
+    if operation.external_context(&input) {
+        return reject(
+            &mut audit,
+            StatusCode::BAD_REQUEST,
+            "unsupported_managed_context",
+        );
+    }
+    let requirements_body = if operation == Operation::GeminiCount {
+        input
+            .get("generateContentRequest")
+            .or_else(|| input.get("generate_content_request"))
+            .unwrap_or(&input)
+    } else {
+        &input
     };
     let route = RouteRequest {
         config: &g.config,
         alias: &alias,
         caller: name,
-        requirements: Requirements::chat(&input, streaming),
+        requirements: Requirements::native(operation.protocol(), requirements_body, streaming),
         session: session_id
             .as_deref()
             .map(|id| SessionKey::new(name, &alias, id)),
@@ -224,21 +333,36 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         audit.upstream.clone_from(&candidate.upstream);
         audit.model.clone_from(&candidate.model);
         audit.account.clone_from(&candidate.account);
-        input["model"] = Value::String(candidate.model.clone());
+        operation.rewrite_request(&mut input, &candidate.model);
         let first_deadline = deadline.min(Instant::now() + FIRST);
-        let request = g
-            .client
-            .post(&candidate.endpoint)
-            .header(
-                header::ACCEPT,
-                if streaming {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
-            .json(&input)
-            .build();
+        let Some(endpoint) = operation.path(
+            &g.config.upstreams[&candidate.upstream].base_url,
+            &candidate.model,
+        ) else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_request",
+            );
+        };
+        let mut outbound = g.client.post(endpoint).header(
+            header::ACCEPT,
+            if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        );
+        if let Some((version, beta)) = &anthropic_headers {
+            let version = version
+                .clone()
+                .unwrap_or_else(|| header::HeaderValue::from_static("2023-06-01"));
+            outbound = outbound.header("anthropic-version", version);
+            for value in beta {
+                outbound = outbound.header("anthropic-beta", value);
+            }
+        }
+        let request = outbound.json(&input).build();
         let Ok(mut request) = request else {
             return reject(
                 &mut audit,
@@ -248,7 +372,7 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         };
         match timeout_at(
             first_deadline,
-            candidate.credential.authorize(&g.client, &mut request),
+            candidate.credential.authorize_for(&mut request, key_header),
         )
         .await
         {
@@ -321,7 +445,16 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
                     .authentication_accepted(sent_auth.as_ref())
                     .await;
                 audit.attempt("accepted", 200, None);
-                return complete(response, audit, alias, streaming, deadline, first_deadline).await;
+                return complete(
+                    response,
+                    audit,
+                    alias,
+                    streaming,
+                    deadline,
+                    first_deadline,
+                    operation,
+                )
+                .await;
             }
             _ => {
                 audit.attempt("upstream_rejected", status.as_u16(), None);
@@ -385,6 +518,7 @@ async fn complete(
     streaming: bool,
     deadline: Instant,
     first_deadline: Instant,
+    operation: Operation,
 ) -> Response {
     if streaming {
         let valid = response
@@ -397,7 +531,9 @@ async fn complete(
             return reject(&mut audit, StatusCode::BAD_GATEWAY, "expected_event_stream");
         }
         let id = audit.id.clone();
-        return match stream::relay(response, audit, alias, deadline, first_deadline).await {
+        return match stream::relay(response, audit, alias, deadline, first_deadline, operation)
+            .await
+        {
             Ok(body) => tagged(
                 (
                     [
@@ -435,19 +571,22 @@ async fn complete(
             _ => return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_body"),
         }
     }
-    let Ok(Value::Object(mut value)) = serde_json::from_slice(&data) else {
+    let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
         return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_json");
     };
-    if value.contains_key("error") || !value.get("choices").is_some_and(Value::is_array) {
+    if !operation.valid_reply(&value) {
         return reject(
             &mut audit,
             StatusCode::BAD_GATEWAY,
             "invalid_upstream_completion",
         );
     }
-    value.insert("model".into(), Value::String(alias));
-    if let Some(usage) = value.get("usage") {
-        audit.usage(usage);
+    operation.rewrite_reply(&mut value, &alias);
+    if operation == Operation::Chat && value.get("model").is_none() {
+        value["model"] = Value::String(alias);
+    }
+    if let Some(usage) = operation.usage(&value) {
+        audit.usage(&usage);
     }
     audit.finish(200, "success");
     tagged(Json(value).into_response(), &audit.id)

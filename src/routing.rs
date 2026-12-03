@@ -14,7 +14,6 @@ pub struct Candidate {
     pub upstream: String,
     pub account: String,
     pub model: String,
-    pub endpoint: String,
     pub credential: Arc<Credential>,
     probe_version: u64,
 }
@@ -59,7 +58,6 @@ struct Account {
 }
 
 struct Upstream {
-    endpoint: String,
     accounts: Vec<Account>,
     next: usize,
     cooldown: Option<Cooldown>,
@@ -180,10 +178,6 @@ impl Routing {
             upstreams.insert(
                 name.clone(),
                 Upstream {
-                    endpoint: format!(
-                        "{}/chat/completions",
-                        upstream.base_url.trim_end_matches('/')
-                    ),
                     accounts,
                     next: 0,
                     cooldown: None,
@@ -242,7 +236,7 @@ impl Routing {
             let profile = request.config.upstreams[&target.upstream]
                 .models
                 .get(&target.model);
-            if let Some(reason) = profile.and_then(|p| request.requirements.mismatch(p)) {
+            if let Some(reason) = request.requirements.mismatch_optional(profile) {
                 denied.push((index, reason));
                 continue;
             }
@@ -332,7 +326,7 @@ impl Routing {
         }
         let account = &pool.accounts[selected.account];
         let candidate = account
-            .candidate(&target.upstream, &pool.endpoint, &target.model)
+            .candidate(&target.upstream, &target.model)
             .expect("eligible account has credentials");
         traffic.commit(
             request.caller,
@@ -407,10 +401,6 @@ accounts = { c = "unused" }
                 (
                     name.clone(),
                     Upstream {
-                        endpoint: format!(
-                            "{}/chat/completions",
-                            upstream.base_url.trim_end_matches('/')
-                        ),
                         accounts: upstream
                             .accounts
                             .keys()
@@ -507,7 +497,6 @@ accounts = { c = "unused" }
             .unwrap();
         assert_eq!((&*a.upstream, &*a.account, &*a.model), ("first", "a", "m1"));
         assert_eq!(b.account, "b");
-        assert_eq!(a.endpoint, "https://first.example/v1/chat/completions");
         assert_eq!(
             routing
                 .next(&request, &tried, &mut Admission::default())

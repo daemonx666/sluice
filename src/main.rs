@@ -5,6 +5,7 @@ mod config;
 mod credential;
 mod gateway;
 mod probe;
+mod protocol;
 mod routing;
 mod routing_policy;
 mod stream;
@@ -41,6 +42,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/v1/models", get(gateway::models))
         .route("/v1/chat/completions", post(gateway::chat))
+        .route("/v1/responses", post(gateway::responses))
+        .route("/v1/responses/input_tokens", post(gateway::responses_count))
+        .route("/v1/messages", post(gateway::messages))
+        .route("/v1/messages/count_tokens", post(gateway::messages_count))
+        .route("/v1beta/models/{model_action}", post(gateway::gemini))
         .with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

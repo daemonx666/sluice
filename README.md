@@ -20,12 +20,24 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 使用 OpenAI 兼容客户端时设置 `base_url=http://127.0.0.1:8787/v1`、调用方 API Key 和模型 `team-chat`。普通和流式请求均使用 `POST /v1/chat/completions`。工具调用和扩展字段随请求传递；客户端看到的是自己请求的模型别名。旧版配置缺少 callers 时，健康检查可用，业务接口拒绝所有调用。
 
+## 原生模型协议
+
+| 协议 | Sluice 入口 | 上游账号 Key |
+| --- | --- | --- |
+| OpenAI Responses | `POST /v1/responses`、`POST /v1/responses/input_tokens` | Bearer |
+| Anthropic Messages | `POST /v1/messages`、`POST /v1/messages/count_tokens` | `x-api-key` |
+| Gemini Developer API | `POST /v1beta/models/{别名}:generateContent`、`:streamGenerateContent`、`:countTokens` | `x-goog-api-key` |
+
+为对应上游模型显式声明 `responses`、`messages` 或 `gemini` 能力，并把上游 `base_url` 配到相应版本根路径。客户端传调用方 Bearer Key；Anthropic 和 Gemini SDK 也可使用各自的原生 Key 请求头。请求头携带一个鉴权方式即可。Anthropic Messages 默认 API 版本为 `2023-06-01`，也可通过 `anthropic-version` 指定。Gemini 的流式响应通过 SSE 返回。
+
+原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。引用服务端资源的能力按[后续协议批次](docs/plans/2026-12-03-client-protocols.md)交付，目前会在本地返回错误。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
+
 ## 模型路由与账号恢复
 
 [双上游配置示例](examples/model-routing.toml)将一个公开别名映射到两个目标。两者健康时，普通文本请求按 3∶1 分流；工具调用、流式或图片请求只发往声明了对应能力的目标。所有别名继续共用上游账号池。
 
 - 在 `upstreams.<上游>.models.<实际模型>` 声明协议、输入类型、工具及流式能力。显式配置的默认值是 Chat Completions、文本输入、关闭工具及流式。输入可选 `text`、`image`、`audio`、`file`。工具历史消息也参与判断。一个目标必须同时满足请求的全部能力。
-- `protocols` 可记录 `chat_completions`、`responses`、`messages`、`gemini`；本版客户端入口仍为 Chat Completions。已授权调用方可从模型目录的 `sluice.upstream_profiles` 查看别名下实际声明的能力组合。旧配置继续按原顺序透传；迁移一个别名时一次补全所有候选的能力声明。
+- `protocols` 可记录 `chat_completions`、`responses`、`messages`、`gemini`；新协议入口见上文。已授权调用方可从模型目录的 `sluice.upstream_profiles` 查看别名下实际声明的能力组合。旧配置继续按原顺序透传；迁移一个别名时一次补全所有候选的能力声明。
 - `priority` 越小越优先，省略时取候选在列表中的位置，从 0 开始。同级可用目标按正整数 `weight` 平滑加权轮询，默认权重为 1。需要分流的目标应显式设置相同的优先级。
 - 客户端可在对话请求中提供 `X-Sluice-Session`，长度为 1–128，字符为字母、数字或 `-._~`。绑定按调用方和公开别名隔离，首次选择时固定目标与账号，命中的会话复用原账号。该标识仅供网关使用。
 - 默认仅原账号可接续会话。管理员确认目标和相关账号的上下文可互通时，可给它们配置同一个 `context_group`。原绑定仍可用时继续使用；需要切换时只在该组内选择满足请求的目标与账号。单实例同时保存最多 4096 个绑定，空闲 30 分钟后过期；重启后重新绑定。
@@ -84,6 +96,7 @@ cargo build --locked
 python3 tests/gateway_e2e.py
 python3 tests/account_lifecycle.py
 python3 -B tests/traffic_control.py
+python3 -B tests/native_protocols.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0

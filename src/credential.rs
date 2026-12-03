@@ -377,8 +377,26 @@ impl Credential {
         _client: &Client,
         request: &mut Request,
     ) -> Result<(), AuthFailure> {
+        self.authorize_for(request, None).await
+    }
+
+    pub async fn authorize_for(
+        &self,
+        request: &mut Request,
+        key_header: Option<&'static str>,
+    ) -> Result<(), AuthFailure> {
         match &self.material {
-            Material::Bearer(key) => set_bearer(request, key),
+            Material::Bearer(key) => {
+                if let Some(name) = key_header {
+                    let mut value =
+                        HeaderValue::from_str(key).map_err(|_| AuthFailure::Rejected)?;
+                    value.set_sensitive(true);
+                    request.headers_mut().insert(name, value);
+                    Ok(())
+                } else {
+                    set_bearer(request, key)
+                }
+            }
             Material::OAuth {
                 current,
                 state,

@@ -1,0 +1,367 @@
+use crate::capabilities::Protocol;
+use serde_json::{Map, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Operation {
+    Chat,
+    Responses,
+    ResponsesCount,
+    Messages,
+    MessagesCount,
+    GeminiGenerate,
+    GeminiStream,
+    GeminiCount,
+}
+
+impl Operation {
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Chat => Protocol::ChatCompletions,
+            Self::Responses | Self::ResponsesCount => Protocol::Responses,
+            Self::Messages | Self::MessagesCount => Protocol::Messages,
+            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => Protocol::Gemini,
+        }
+    }
+
+    pub fn path(self, base: &str, model: &str) -> Option<reqwest::Url> {
+        let mut url = reqwest::Url::parse(base).ok()?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| ()).ok()?;
+            segments.pop_if_empty();
+            match self {
+                Self::Chat => {
+                    segments.extend(["chat", "completions"]);
+                }
+                Self::Responses => {
+                    segments.push("responses");
+                }
+                Self::ResponsesCount => {
+                    segments.extend(["responses", "input_tokens"]);
+                }
+                Self::Messages => {
+                    segments.push("messages");
+                }
+                Self::MessagesCount => {
+                    segments.extend(["messages", "count_tokens"]);
+                }
+                Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
+                    if model.is_empty()
+                        || matches!(model, "." | "..")
+                        || model.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    let method = match self {
+                        Self::GeminiGenerate => "generateContent",
+                        Self::GeminiStream => "streamGenerateContent",
+                        Self::GeminiCount => "countTokens",
+                        _ => unreachable!(),
+                    };
+                    segments.push("models");
+                    segments.push(&format!("{model}:{method}"));
+                }
+            }
+        }
+        if self == Self::GeminiStream {
+            url.query_pairs_mut().append_pair("alt", "sse");
+        }
+        Some(url)
+    }
+
+    pub fn parse_model_action(segment: &str) -> Option<(&str, Self)> {
+        let (model, action) = segment.rsplit_once(':')?;
+        if model.is_empty() || matches!(model, "." | "..") || model.chars().any(char::is_control) {
+            return None;
+        }
+        let operation = match action {
+            "generateContent" => Self::GeminiGenerate,
+            "streamGenerateContent" => Self::GeminiStream,
+            "countTokens" => Self::GeminiCount,
+            _ => return None,
+        };
+        Some((model, operation))
+    }
+
+    pub fn streaming(self, input: &Value) -> Option<bool> {
+        match self {
+            Self::GeminiStream => Some(true),
+            Self::GeminiGenerate
+            | Self::GeminiCount
+            | Self::ResponsesCount
+            | Self::MessagesCount => Some(false),
+            _ => match input.get("stream") {
+                None | Some(Value::Null) => Some(false),
+                Some(Value::Bool(value)) => Some(*value),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn rewrite_request(self, body: &mut Value, model: &str) {
+        match self.protocol() {
+            Protocol::Gemini if self == Self::GeminiCount => {
+                for field in ["generateContentRequest", "generate_content_request"] {
+                    if let Some(request) = body.get_mut(field).and_then(Value::as_object_mut) {
+                        request.insert("model".into(), Value::String(format!("models/{model}")));
+                    }
+                }
+            }
+            Protocol::Gemini => {}
+            _ => body["model"] = Value::String(model.to_owned()),
+        }
+    }
+
+    pub fn valid_reply(self, value: &Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if object.contains_key("error") {
+            return false;
+        }
+        match self {
+            Self::Chat => object.get("choices").is_some_and(Value::is_array),
+            Self::Responses => object.get("output").is_some_and(Value::is_array),
+            Self::ResponsesCount => object.get("input_tokens").and_then(Value::as_u64).is_some(),
+            Self::Messages => object.get("content").is_some_and(Value::is_array),
+            Self::MessagesCount => object.get("input_tokens").and_then(Value::as_u64).is_some(),
+            Self::GeminiGenerate | Self::GeminiStream => {
+                object.get("candidates").is_some_and(Value::is_array)
+                    || object.get("promptFeedback").is_some_and(Value::is_object)
+            }
+            Self::GeminiCount => object.get("totalTokens").and_then(Value::as_u64).is_some(),
+        }
+    }
+
+    pub fn rewrite_reply(self, value: &mut Value, alias: &str) {
+        fn replace(object: &mut Map<String, Value>, key: &str, alias: &str) {
+            if object.contains_key(key) {
+                object.insert(key.into(), Value::String(alias.to_owned()));
+            }
+        }
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        match self {
+            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
+                replace(object, "modelVersion", alias)
+            }
+            _ => {
+                replace(object, "model", alias);
+                for key in ["response", "message"] {
+                    if let Some(nested) = object.get_mut(key).and_then(Value::as_object_mut) {
+                        replace(nested, "model", alias);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn usage(self, value: &Value) -> Option<Value> {
+        let source = match self {
+            Self::Chat => value.get("usage"),
+            Self::Responses | Self::ResponsesCount => value
+                .get("usage")
+                .or_else(|| value.pointer("/response/usage")),
+            Self::Messages | Self::MessagesCount => value
+                .get("usage")
+                .or_else(|| value.pointer("/message/usage")),
+            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
+                value.get("usageMetadata")
+            }
+        }?;
+        let number = |key: &str| source.get(key).and_then(Value::as_u64);
+        let (prompt, completion, total) = match self {
+            Self::Chat => (
+                number("prompt_tokens"),
+                number("completion_tokens"),
+                number("total_tokens"),
+            ),
+            Self::Responses | Self::ResponsesCount => (
+                number("input_tokens"),
+                number("output_tokens"),
+                number("total_tokens"),
+            ),
+            Self::Messages | Self::MessagesCount => {
+                let input = number("input_tokens")
+                    .and_then(|n| n.checked_add(number("cache_creation_input_tokens").unwrap_or(0)))
+                    .and_then(|n| n.checked_add(number("cache_read_input_tokens").unwrap_or(0)));
+                let output = number("output_tokens");
+                (input, output, None)
+            }
+            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
+                let output = number("candidatesTokenCount")
+                    .and_then(|n| n.checked_add(number("thoughtsTokenCount").unwrap_or(0)))
+                    .or_else(|| number("thoughtsTokenCount"));
+                (
+                    number("promptTokenCount"),
+                    output,
+                    number("totalTokenCount"),
+                )
+            }
+        };
+        let mut result = Map::new();
+        for (key, value) in [
+            ("prompt_tokens", prompt),
+            ("completion_tokens", completion),
+            ("total_tokens", total),
+        ] {
+            if let Some(value) = value {
+                result.insert(key.into(), value.into());
+            }
+        }
+        (!result.is_empty()).then_some(Value::Object(result))
+    }
+
+    pub fn stream_end(self, value: &Value) -> Option<u16> {
+        let kind = value.get("type").and_then(Value::as_str);
+        match self {
+            Self::Responses => match kind {
+                Some("response.completed" | "response.incomplete") => Some(200),
+                Some("response.failed") => Some(502),
+                _ => None,
+            },
+            Self::Messages if kind == Some("message_stop") => Some(200),
+            _ => None,
+        }
+    }
+
+    pub fn gemini_finished(self, value: &Value) -> bool {
+        self == Self::GeminiStream
+            && (value
+                .pointer("/promptFeedback/blockReason")
+                .is_some_and(Value::is_string)
+                || value
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .is_some_and(|candidates| {
+                        !candidates.is_empty()
+                            && candidates.iter().all(|candidate| {
+                                candidate
+                                    .get("finishReason")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|reason| {
+                                        !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED"
+                                    })
+                            })
+                    }))
+    }
+
+    pub fn stream_error(self, value: &Value) -> bool {
+        value.get("error").is_some_and(|v| !v.is_null())
+            || value.get("type").and_then(Value::as_str) == Some("error")
+    }
+
+    pub fn external_context(self, body: &Value) -> bool {
+        fn present(value: Option<&Value>) -> bool {
+            value.is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        }
+        fn reference(value: &Value) -> bool {
+            match value {
+                Value::Array(items) => items.iter().any(reference),
+                Value::Object(object) => {
+                    (object.get("type").and_then(Value::as_str) == Some("item_reference")
+                        && present(object.get("id")))
+                        || present(object.get("file_id"))
+                        || object.values().any(reference)
+                }
+                _ => false,
+            }
+        }
+        match self {
+            Self::Responses | Self::ResponsesCount => {
+                present(body.get("previous_response_id"))
+                    || present(body.get("conversation"))
+                    || body.get("background") == Some(&Value::Bool(true))
+                    || body.get("input").is_some_and(reference)
+            }
+            Self::Messages | Self::MessagesCount => {
+                present(body.get("container")) || body.get("messages").is_some_and(reference)
+            }
+            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
+                present(
+                    body.get("cachedContent")
+                        .or_else(|| body.get("cached_content")),
+                ) || ["generateContentRequest", "generate_content_request"]
+                    .iter()
+                    .any(|key| {
+                        body.get(*key).is_some_and(|v| {
+                            present(v.get("cachedContent").or_else(|| v.get("cached_content")))
+                        })
+                    })
+            }
+            Self::Chat => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn paths_and_stream_modes_are_operation_specific() {
+        let url = Operation::GeminiStream
+            .path("https://example.test/v1beta/", "vendor/model")
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://example.test/v1beta/models/vendor%2Fmodel:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            Operation::parse_model_action("model:countTokens"),
+            Some(("model", Operation::GeminiCount))
+        );
+        assert_eq!(Operation::parse_model_action(":countTokens"), None);
+        assert_eq!(Operation::Chat.streaming(&json!({"stream":"yes"})), None);
+        assert_eq!(Operation::GeminiStream.streaming(&json!({})), Some(true));
+    }
+
+    #[test]
+    fn aliases_and_usage_cover_nested_stream_events() {
+        let mut event = json!({"type":"message_start","message":{"model":"private","usage":{"input_tokens":10,"cache_read_input_tokens":3}}});
+        assert_eq!(
+            Operation::Messages.usage(&event),
+            Some(json!({"prompt_tokens":13}))
+        );
+        Operation::Messages.rewrite_reply(&mut event, "public");
+        assert_eq!(event["message"]["model"], "public");
+        assert_eq!(
+            Operation::Messages.usage(&json!({"type":"message_delta","usage":{"output_tokens":7}})),
+            Some(json!({"completion_tokens":7}))
+        );
+        assert_eq!(Operation::GeminiStream.usage(&json!({"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"thoughtsTokenCount":2,"totalTokenCount":10}})), Some(json!({"prompt_tokens":5,"completion_tokens":5,"total_tokens":10})));
+    }
+
+    #[test]
+    fn terminal_errors_and_scoped_references() {
+        assert_eq!(
+            Operation::Responses.stream_end(&json!({"type":"response.completed"})),
+            Some(200)
+        );
+        assert_eq!(
+            Operation::Responses.stream_end(&json!({"type":"response.failed"})),
+            Some(502)
+        );
+        assert_eq!(
+            Operation::Messages.stream_end(&json!({"type":"message_stop"})),
+            Some(200)
+        );
+        assert!(
+            Operation::GeminiStream
+                .gemini_finished(&json!({"candidates":[{"finishReason":"STOP"}]}))
+        );
+        assert!(
+            Operation::Responses
+                .external_context(&json!({"input":[{"type":"item_reference","id":"item_1"}]}))
+        );
+        assert!(
+            !Operation::Responses
+                .external_context(&json!({"input":[{"type":"message","content":"hello"}]}))
+        );
+        assert!(
+            Operation::GeminiGenerate
+                .external_context(&json!({"cachedContent":"cachedContents/1"}))
+        );
+    }
+}

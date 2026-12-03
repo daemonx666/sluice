@@ -18,6 +18,7 @@ pub struct Audit {
     completion: Option<u64>,
     total: Option<u64>,
     finished: bool,
+    pub protocol: crate::capabilities::Protocol,
 }
 
 impl Audit {
@@ -37,6 +38,7 @@ impl Audit {
             completion: None,
             total: None,
             finished: false,
+            protocol: crate::capabilities::Protocol::ChatCompletions,
         }
     }
 
@@ -83,9 +85,9 @@ impl Audit {
         self.admission = Admission::default();
         tracing::info!(event="request_completed", request_id=%self.id, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, account=%self.account, model=%self.model,
-            attempts=self.attempts, status, outcome, first_byte_ms=self.first_ms,
+            attempts=self.attempts, protocol=?self.protocol, status, outcome, first_byte_ms=self.first_ms,
             duration_ms=self.started.elapsed().as_millis() as u64, prompt_tokens=self.prompt,
-            completion_tokens=self.completion, total_tokens=self.total);
+            completion_tokens=self.completion, total_tokens=self.total.or_else(|| self.prompt?.checked_add(self.completion?)));
     }
 }
 

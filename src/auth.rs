@@ -23,20 +23,37 @@ impl Auth {
         Ok(Self { credentials })
     }
 
-    pub fn identify(&self, headers: &HeaderMap) -> Option<&str> {
-        let mut values = headers.get_all(AUTHORIZATION).iter();
-        let value = values.next()?.to_str().ok()?;
-        if values.next().is_some() {
-            return None;
-        }
-        let (scheme, key) = value.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("bearer") || key.is_empty() {
+    pub fn identify_with_header(
+        &self,
+        headers: &HeaderMap,
+        native: Option<&'static str>,
+    ) -> Option<&str> {
+        let mut bearer = headers.get_all(AUTHORIZATION).iter();
+        let mut api_keys = native
+            .into_iter()
+            .flat_map(|name| headers.get_all(name).iter());
+        let key = match (bearer.next(), api_keys.next()) {
+            (Some(value), None) => {
+                let (scheme, key) = value.to_str().ok()?.split_once(' ')?;
+                if !scheme.eq_ignore_ascii_case("bearer") {
+                    return None;
+                }
+                key
+            }
+            (None, Some(value)) => value.to_str().ok()?,
+            _ => return None,
+        };
+        if key.is_empty() || bearer.next().is_some() || api_keys.next().is_some() {
             return None;
         }
         self.credentials
             .iter()
             .find(|(_, expected)| expected == key)
             .map(|(name, _)| name.as_str())
+    }
+
+    pub fn identify(&self, headers: &HeaderMap) -> Option<&str> {
+        self.identify_with_header(headers, None)
     }
 }
 

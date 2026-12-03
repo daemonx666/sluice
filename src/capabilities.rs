@@ -71,6 +71,253 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub fn native(protocol: Protocol, body: &Value, streaming: bool) -> Self {
+        if protocol == Protocol::ChatCompletions {
+            return Self::chat(body, streaming);
+        }
+        let mut result = Self {
+            protocol,
+            tools: false,
+            streaming,
+            inputs: BTreeSet::new(),
+            unknown_input: false,
+        };
+        for key in ["tools", "tool_choice", "toolConfig", "tool_config"] {
+            if body.get(key).is_some_and(|v| {
+                !v.is_null() && v != "none" && v.as_array().is_none_or(|a| !a.is_empty())
+            }) {
+                result.tools = true;
+            }
+        }
+        if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
+            match tools.as_array() {
+                Some(tools) => {
+                    for tool in tools {
+                        let supported = match protocol {
+                            Protocol::Responses => {
+                                tool.get("type").and_then(Value::as_str) == Some("function")
+                            }
+                            Protocol::Messages => tool.is_object() && tool.get("type").is_none(),
+                            Protocol::Gemini => tool.as_object().is_some_and(|object| {
+                                !object.is_empty()
+                                    && object.keys().all(|key| {
+                                        matches!(
+                                            key.as_str(),
+                                            "functionDeclarations" | "function_declarations"
+                                        )
+                                    })
+                            }),
+                            Protocol::ChatCompletions => true,
+                        };
+                        if !supported {
+                            result.unknown_input = true;
+                        }
+                    }
+                }
+                None => result.unknown_input = true,
+            }
+        }
+        match protocol {
+            Protocol::Responses => {
+                if let Some(instructions) = body.get("instructions") {
+                    result.text_value(instructions);
+                }
+                match body.get("input") {
+                    Some(Value::String(_)) => {
+                        result.inputs.insert(Input::Text);
+                    }
+                    Some(Value::Array(items)) => {
+                        for item in items {
+                            result.responses_item(item);
+                        }
+                    }
+                    _ => result.unknown_input = true,
+                }
+            }
+            Protocol::Messages => {
+                if let Some(system) = body.get("system") {
+                    result.anthropic_content(system);
+                }
+                match body.get("messages").and_then(Value::as_array) {
+                    Some(messages) => {
+                        for message in messages {
+                            match message.get("content") {
+                                Some(content) => result.anthropic_content(content),
+                                None => result.unknown_input = true,
+                            }
+                        }
+                    }
+                    None => result.unknown_input = true,
+                }
+            }
+            Protocol::Gemini => {
+                if let Some(system) = body
+                    .get("systemInstruction")
+                    .or_else(|| body.get("system_instruction"))
+                {
+                    result.gemini_content(system);
+                }
+                match body.get("contents").and_then(Value::as_array) {
+                    Some(contents) => {
+                        for content in contents {
+                            result.gemini_content(content);
+                        }
+                    }
+                    None => result.unknown_input = true,
+                }
+            }
+            Protocol::ChatCompletions => unreachable!(),
+        }
+        result
+    }
+
+    fn text_value(&mut self, value: &Value) {
+        if value.is_string() {
+            self.inputs.insert(Input::Text);
+        } else {
+            self.unknown_input = true;
+        }
+    }
+
+    fn responses_item(&mut self, item: &Value) {
+        match item.get("type").and_then(Value::as_str) {
+            Some("input_text" | "output_text" | "text" | "refusal") => {
+                self.inputs.insert(Input::Text);
+            }
+            Some("input_image") => {
+                self.inputs.insert(Input::Image);
+            }
+            Some("input_file") => {
+                self.inputs.insert(Input::File);
+            }
+            Some("function_call" | "function_call_output") => {
+                self.tools = true;
+                if let Some(output) = item.get("output") {
+                    match output {
+                        Value::String(_) => {
+                            self.inputs.insert(Input::Text);
+                        }
+                        Value::Array(items) => {
+                            for item in items {
+                                self.responses_item(item);
+                            }
+                        }
+                        _ => self.unknown_input = true,
+                    }
+                }
+            }
+            Some("message") | None if item.is_object() && item.get("content").is_some() => {
+                match &item["content"] {
+                    Value::String(_) => {
+                        self.inputs.insert(Input::Text);
+                    }
+                    Value::Array(items) => {
+                        for item in items {
+                            self.responses_item(item);
+                        }
+                    }
+                    _ => self.unknown_input = true,
+                }
+            }
+            // Reasoning and item references can be returned by Responses and supplied as context.
+            Some("reasoning" | "item_reference") => {}
+            _ => self.unknown_input = true,
+        }
+    }
+
+    fn anthropic_content(&mut self, content: &Value) {
+        match content {
+            Value::String(_) => {
+                self.inputs.insert(Input::Text);
+            }
+            Value::Array(items) => {
+                for item in items {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text" | "thinking" | "redacted_thinking") => {
+                            self.inputs.insert(Input::Text);
+                        }
+                        Some("image") => {
+                            self.inputs.insert(Input::Image);
+                        }
+                        Some("document") => {
+                            self.inputs.insert(Input::File);
+                        }
+                        Some("tool_use") => self.tools = true,
+                        Some("tool_result") => {
+                            self.tools = true;
+                            if let Some(nested) = item.get("content") {
+                                self.anthropic_content(nested);
+                            }
+                        }
+                        _ => self.unknown_input = true,
+                    }
+                }
+            }
+            _ => self.unknown_input = true,
+        }
+    }
+
+    fn gemini_content(&mut self, content: &Value) {
+        match content.get("parts").and_then(Value::as_array) {
+            Some(parts) => {
+                for part in parts {
+                    let Some(object) = part.as_object() else {
+                        self.unknown_input = true;
+                        continue;
+                    };
+                    let mut recognized = false;
+                    for (key, value) in object {
+                        match key.as_str() {
+                            "text" => {
+                                self.text_value(value);
+                                recognized = true;
+                            }
+                            "inlineData" | "inline_data" | "fileData" | "file_data" => {
+                                recognized = true;
+                                let mime = value
+                                    .get("mimeType")
+                                    .or_else(|| value.get("mime_type"))
+                                    .and_then(Value::as_str);
+                                match mime {
+                                    Some(mime) if mime.starts_with("image/") => {
+                                        self.inputs.insert(Input::Image);
+                                    }
+                                    Some(mime) if mime.starts_with("audio/") => {
+                                        self.inputs.insert(Input::Audio);
+                                    }
+                                    Some(mime) if !mime.is_empty() => {
+                                        self.inputs.insert(Input::File);
+                                    }
+                                    _ => self.unknown_input = true,
+                                }
+                            }
+                            "functionCall" | "function_call" | "functionResponse"
+                            | "function_response" => {
+                                self.tools = true;
+                                recognized = true;
+                            }
+                            "thought" | "thoughtSignature" | "thought_signature"
+                            | "videoMetadata" | "video_metadata" => {}
+                            _ => self.unknown_input = true,
+                        }
+                    }
+                    if !recognized {
+                        self.unknown_input = true;
+                    }
+                }
+            }
+            None => self.unknown_input = true,
+        }
+    }
+
+    pub fn mismatch_optional(&self, profile: Option<&Profile>) -> Option<&'static str> {
+        match profile {
+            Some(profile) => self.mismatch(profile),
+            None if self.protocol == Protocol::ChatCompletions => None,
+            None => Some("unsupported_protocol"),
+        }
+    }
+
     pub fn chat(input: &Value, streaming: bool) -> Self {
         let mut result = Self {
             protocol: Protocol::ChatCompletions,
@@ -192,6 +439,100 @@ mod tests {
         assert_eq!(
             Requirements::chat(&json!({"messages":[]}), true).mismatch(&profile),
             Some("unsupported_streaming")
+        );
+    }
+
+    fn full_profile(protocol: Protocol) -> Profile {
+        Profile {
+            protocols: [protocol].into_iter().collect(),
+            tools: true,
+            streaming: true,
+            inputs: [Input::Text, Input::Image, Input::Audio, Input::File]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn native_requires_explicit_profile_and_chat_remains_compatible() {
+        let chat = Requirements::native(Protocol::ChatCompletions, &json!({"messages":[]}), false);
+        assert_eq!(chat.mismatch_optional(None), None);
+        let native = Requirements::native(Protocol::Responses, &json!({"input":"hello"}), false);
+        assert_eq!(native.mismatch_optional(None), Some("unsupported_protocol"));
+        assert_eq!(
+            native.mismatch_optional(Some(&full_profile(Protocol::Responses))),
+            None
+        );
+    }
+
+    #[test]
+    fn responses_recognizes_context_and_modalities() {
+        let body = json!({"instructions":"help", "input":[
+            {"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_image","image_url":"url"},{"type":"input_file","file_id":"id"}]},
+            {"type":"function_call","name":"f","arguments":"{}","call_id":"1"},
+            {"type":"function_call_output","call_id":"1","output":"done"},
+            {"type":"reasoning","id":"r","summary":[]}, {"type":"item_reference","id":"i"}
+        ],"tools":[{"type":"function","name":"f"}]});
+        let req = Requirements::native(Protocol::Responses, &body, true);
+        assert_eq!(req.mismatch(&full_profile(Protocol::Responses)), None);
+        let mut profile = full_profile(Protocol::Responses);
+        profile.inputs.remove(&Input::Image);
+        assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
+        profile.tools = false;
+        assert_eq!(req.mismatch(&profile), Some("unsupported_tools"));
+        let unknown = Requirements::native(
+            Protocol::Responses,
+            &json!({"input":[{"type":"future"}]}),
+            false,
+        );
+        assert_eq!(
+            unknown.mismatch(&full_profile(Protocol::Responses)),
+            Some("unsupported_input")
+        );
+    }
+
+    #[test]
+    fn anthropic_nested_tool_results_are_inspected() {
+        let body = json!({"system":[{"type":"text","text":"system"}],"tools":[{"name":"f","input_schema":{}}],"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","name":"f","id":"1","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":[{"type":"image","source":{}},{"type":"document","source":{}}]}]}
+        ]});
+        let req = Requirements::native(Protocol::Messages, &body, false);
+        assert_eq!(req.mismatch(&full_profile(Protocol::Messages)), None);
+        let mut profile = full_profile(Protocol::Messages);
+        profile.inputs.remove(&Input::File);
+        assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
+        let unknown = Requirements::native(
+            Protocol::Messages,
+            &json!({"messages":[{"content":[{"type":"tool_result","content":[{"type":"future"}]}]}]}),
+            false,
+        );
+        assert_eq!(
+            unknown.mismatch(&full_profile(Protocol::Messages)),
+            Some("unsupported_input")
+        );
+    }
+
+    #[test]
+    fn gemini_classifies_mime_and_function_parts() {
+        let body = json!({"systemInstruction":{"parts":[{"text":"system"}]}, "tools":[{"functionDeclarations":[]}],"contents":[{"parts":[
+            {"text":"hello"},{"inlineData":{"mimeType":"image/png","data":"x"}},
+            {"fileData":{"mimeType":"audio/wav","fileUri":"x"}},{"fileData":{"mimeType":"application/pdf","fileUri":"x"}},
+            {"functionCall":{"name":"f","args":{}}},{"functionResponse":{"name":"f","response":{}}}
+        ]}]});
+        let req = Requirements::native(Protocol::Gemini, &body, false);
+        assert_eq!(req.mismatch(&full_profile(Protocol::Gemini)), None);
+        let mut profile = full_profile(Protocol::Gemini);
+        profile.inputs.remove(&Input::Audio);
+        assert_eq!(req.mismatch(&profile), Some("unsupported_input"));
+        let unknown = Requirements::native(
+            Protocol::Gemini,
+            &json!({"contents":[{"parts":[{"inlineData":{"data":"x"}}]}]}),
+            false,
+        );
+        assert_eq!(
+            unknown.mismatch(&full_profile(Protocol::Gemini)),
+            Some("unsupported_input")
         );
     }
 }
