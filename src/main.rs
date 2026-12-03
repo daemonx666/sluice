@@ -69,6 +69,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/usage/budget", get(budget_http::snapshot))
         .route("/admin/usage/reconciliations", post(budget_http::reconcile))
         .route("/v1/chat/completions", post(gateway::chat))
+        .route("/v1/embeddings", post(gateway::embeddings))
+        .route("/v1/rerank", post(gateway::rerank))
+        .route("/v2/rerank", post(gateway::rerank))
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))
         .route(

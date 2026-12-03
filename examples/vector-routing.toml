@@ -1,0 +1,29 @@
+listen = "127.0.0.1:8787"
+
+[upstreams.openai]
+base_url = "https://api.openai.com/v1"
+[upstreams.openai.accounts]
+openai-primary = "SLUICE_OPENAI_KEY"
+
+[upstreams.openai.models.text-embedding-3-small]
+protocols = ["embeddings"]
+
+[upstreams.cohere]
+base_url = "https://api.cohere.com/v2"
+[upstreams.cohere.accounts]
+cohere-primary = "SLUICE_COHERE_KEY"
+
+[upstreams.cohere.models."rerank-v5.0-fast"]
+protocols = ["rerank"]
+
+[[models.team-embedding]]
+upstream = "openai"
+model = "text-embedding-3-small"
+
+[[models.team-reranker]]
+upstream = "cohere"
+model = "rerank-v5.0-fast"
+
+[callers.app]
+key_env = "SLUICE_APP_KEY"
+models = ["team-embedding", "team-reranker"]

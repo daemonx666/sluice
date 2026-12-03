@@ -235,6 +235,14 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Chat, None).await
 }
 
+pub async fn embeddings(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Embeddings, None).await
+}
+
+pub async fn rerank(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::Rerank, None).await
+}
+
 pub async fn responses(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Responses, None).await
 }
@@ -420,6 +428,13 @@ async fn forward(
     let Some(streaming) = operation.streaming(&input) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_stream_flag");
     };
+    if !operation.valid_request(&input) {
+        return reject(
+            &mut audit,
+            StatusCode::BAD_REQUEST,
+            "invalid_operation_input",
+        );
+    }
     if operation.external_context(&input) {
         return reject(
             &mut audit,
@@ -480,7 +495,7 @@ async fn forward(
         match timeout_at(deadline, store.reserve()).await {
             Ok(Ok(permit)) => {
                 audit.reserve_usage(permit);
-                if operation.is_generation() {
+                if operation.is_billable() {
                     audit.enable_pricing(g.pricing.clone());
                 }
             }
@@ -500,7 +515,7 @@ async fn forward(
         .as_ref()
         .and_then(|usage| usage.budget.as_ref())
         .and_then(|budget| budget.callers.get(name))
-        .filter(|_| operation.is_generation());
+        .filter(|_| operation.is_billable());
     let mut tried = HashSet::new();
     while tried.len() < MAX_ATTEMPTS {
         if Instant::now() >= deadline {
@@ -942,10 +957,11 @@ async fn complete(
         );
     }
     operation.rewrite_reply(&mut value, &alias);
-    if operation == Operation::Chat && value.get("model").is_none() {
+    if matches!(operation, Operation::Chat | Operation::Embeddings) && value.get("model").is_none()
+    {
         value["model"] = Value::String(alias);
     }
-    if operation.is_generation()
+    if operation.is_billable()
         && let Some(usage) = upstream_usage
     {
         audit.usage(&usage);

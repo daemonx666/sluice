@@ -50,6 +50,12 @@ ttl_secs = 86400
 
 使用 `store: true` 创建可续聊的响应。后续传回 Sluice 返回的 `resp_sluice_…` 作为 `previous_response_id`，并使用同一调用方 Key 和模型别名。也可通过 `GET /v1/responses/{id}` 查询，或通过 `DELETE /v1/responses/{id}` 删除。过期、已删除、未知或其他调用方所有的标识返回 404。续聊、查询和删除固定使用原账号，原账号暂不可用时返回 503。运维可轮换同一账号的凭证，迁移到不同的供应商身份时应使用新的账号 ID。网关原样转发 `store` 字段。仅当配置了 SQLite 且请求显式指定 `store: true`，网关才登记本地映射；其余请求由供应商决定是否保存，无法通过 Sluice 的资源接口续接或查询。映射的有效期还受上游实际留存时间约束。
 
+### 向量与重排
+
+`POST /v1/embeddings` 支持 OpenAI SDK，保留字符串、Token 数组和 float/base64 编码。模型需声明 `embeddings`。Cohere V2 重排使用 `POST /v2/rerank` 或 `POST /v1/rerank`，共用 `rerank` 能力及响应格式。上游 `base_url` 带目标版本（Cohere 为 `https://api.cohere.com/v2`），网关追加操作路径。[完整配置](examples/vector-routing.toml)
+
+向量和重排共用调用方权限、账号池、流控和预算。仅按上游显式计量的输入 Token 估算。只返回搜索单元的重排请求保留原响应，Token 费用未知，预算可按现有对账 API 结算。模型报价应与对应供应商计费单位一致。
+
 ## 模型路由与账号恢复
 
 [双上游配置示例](examples/model-routing.toml)将一个公开别名映射到两个目标。两者健康时，普通文本请求按 3∶1 分流；工具调用、流式或图片请求只发往声明了对应能力的目标。所有别名继续共用上游账号池。
@@ -204,6 +210,7 @@ python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0
 /tmp/sluice-openai-sdk-venv/bin/python tests/openai_client.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/vector_api.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

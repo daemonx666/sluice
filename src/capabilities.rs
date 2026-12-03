@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     ChatCompletions,
+    Embeddings,
+    Rerank,
     Responses,
     Messages,
     Gemini,
@@ -15,6 +17,8 @@ impl Protocol {
     pub fn name(self) -> &'static str {
         match self {
             Self::ChatCompletions => "chat_completions",
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
@@ -123,6 +127,7 @@ impl Requirements {
                                     })
                             }),
                             Protocol::ChatCompletions => true,
+                            Protocol::Embeddings | Protocol::Rerank => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -133,6 +138,9 @@ impl Requirements {
             }
         }
         match protocol {
+            Protocol::Embeddings | Protocol::Rerank => {
+                result.inputs.insert(Input::Text);
+            }
             Protocol::Responses => {
                 if let Some(instructions) = body.get("instructions") {
                     result.text_value(instructions);

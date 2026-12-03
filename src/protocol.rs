@@ -4,6 +4,8 @@ use serde_json::{Map, Value};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Operation {
     Chat,
+    Embeddings,
+    Rerank,
     Responses,
     ResponsesCount,
     ResponsesGet,
@@ -16,10 +18,12 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub fn is_generation(self) -> bool {
+    pub fn is_billable(self) -> bool {
         matches!(
             self,
             Self::Chat
+                | Self::Embeddings
+                | Self::Rerank
                 | Self::Responses
                 | Self::Messages
                 | Self::GeminiGenerate
@@ -30,6 +34,8 @@ impl Operation {
     pub fn protocol(self) -> Protocol {
         match self {
             Self::Chat => Protocol::ChatCompletions,
+            Self::Embeddings => Protocol::Embeddings,
+            Self::Rerank => Protocol::Rerank,
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 Protocol::Responses
             }
@@ -46,6 +52,12 @@ impl Operation {
             match self {
                 Self::Chat => {
                     segments.extend(["chat", "completions"]);
+                }
+                Self::Embeddings => {
+                    segments.push("embeddings");
+                }
+                Self::Rerank => {
+                    segments.push("rerank");
                 }
                 Self::Responses => {
                     segments.push("responses");
@@ -105,6 +117,10 @@ impl Operation {
 
     pub fn streaming(self, input: &Value) -> Option<bool> {
         match self {
+            Self::Embeddings | Self::Rerank => match input.get("stream") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
+                _ => None,
+            },
             Self::GeminiStream => Some(true),
             Self::GeminiGenerate
             | Self::GeminiCount
@@ -115,6 +131,39 @@ impl Operation {
                 Some(Value::Bool(value)) => Some(*value),
                 _ => None,
             },
+        }
+    }
+
+    pub fn valid_request(self, body: &Value) -> bool {
+        fn tokens(value: &Value) -> bool {
+            value.as_array().is_some_and(|items| {
+                !items.is_empty() && items.iter().all(|v| v.as_u64().is_some())
+            })
+        }
+        fn text(value: &Value) -> bool {
+            value.as_str().is_some_and(|s| !s.is_empty())
+        }
+        match self {
+            Self::Embeddings => match body.get("input") {
+                Some(Value::String(s)) => !s.is_empty(),
+                Some(Value::Array(values)) if !values.is_empty() => {
+                    values.iter().all(text)
+                        || values.iter().all(|v| v.as_u64().is_some())
+                        || values.iter().all(tokens)
+                }
+                _ => false,
+            },
+            Self::Rerank => {
+                body.get("query").is_some_and(text)
+                    && body
+                        .get("documents")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| !values.is_empty() && values.iter().all(text))
+                    && body
+                        .get("top_n")
+                        .is_none_or(|v| v.is_null() || v.as_u64().is_some_and(|n| n > 0))
+            }
+            _ => true,
         }
     }
 
@@ -141,6 +190,43 @@ impl Operation {
         }
         match self {
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
+            Self::Embeddings => {
+                object.get("object").and_then(Value::as_str) == Some("list")
+                    && object
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| {
+                            !items.is_empty()
+                                && items.iter().all(|item| {
+                                    item.get("object").and_then(Value::as_str) == Some("embedding")
+                                        && item.get("index").and_then(Value::as_u64).is_some()
+                                        && item.get("embedding").is_some_and(|embedding| {
+                                            match embedding {
+                                                Value::String(s) => !s.is_empty(),
+                                                Value::Array(values) => {
+                                                    !values.is_empty()
+                                                        && values.iter().all(|v| {
+                                                            v.as_f64().is_some_and(f64::is_finite)
+                                                        })
+                                                }
+                                                _ => false,
+                                            }
+                                        })
+                                })
+                        })
+            }
+            Self::Rerank => object
+                .get("results")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().all(|item| {
+                        item.get("index").and_then(Value::as_u64).is_some()
+                            && item
+                                .get("relevance_score")
+                                .and_then(Value::as_f64)
+                                .is_some_and(f64::is_finite)
+                    })
+                }),
             Self::Responses | Self::ResponsesGet => {
                 object.get("output").is_some_and(Value::is_array)
             }
@@ -182,7 +268,8 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
-            Self::Chat => value.get("usage"),
+            Self::Chat | Self::Embeddings => value.get("usage"),
+            Self::Rerank => value.pointer("/meta/billed_units"),
             Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
                 value
                     .get("usage")
@@ -197,6 +284,14 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
+            Self::Embeddings => {
+                let input = number("prompt_tokens");
+                (input, input.map(|_| 0), number("total_tokens"))
+            }
+            Self::Rerank => {
+                let input = number("input_tokens");
+                (input, input.map(|_| 0), None)
+            }
             Self::Chat => (
                 number("prompt_tokens"),
                 number("completion_tokens"),
@@ -246,6 +341,7 @@ impl Operation {
                 .and_then(Value::as_u64),
             Protocol::Messages => number("cache_read_input_tokens"),
             Protocol::Gemini => number("cachedContentTokenCount"),
+            Protocol::Embeddings | Protocol::Rerank => None,
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -329,7 +425,7 @@ impl Operation {
                         })
                     })
             }
-            Self::Chat => false,
+            Self::Chat | Self::Embeddings | Self::Rerank => false,
         }
     }
 }
@@ -402,6 +498,38 @@ mod tests {
         assert!(
             Operation::GeminiGenerate
                 .external_context(&json!({"cachedContent":"cachedContents/1"}))
+        );
+    }
+    #[test]
+    fn embedding_and_rerank_validate_and_normalize_usage() {
+        assert!(Operation::Embeddings.valid_request(&json!({"input":[[0,2],[3]]})));
+        assert!(Operation::Embeddings.valid_request(&json!({"input":["a","b"]})));
+        assert!(!Operation::Embeddings.valid_request(&json!({"input":["a",1]})));
+        assert!(!Operation::Embeddings.valid_request(&json!({"input":[]})));
+        assert!(Operation::Rerank.valid_request(&json!({"query":"q","documents":["a"],"top_n":1})));
+        assert!(
+            !Operation::Rerank.valid_request(&json!({"query":"q","documents":["a"],"top_n":0}))
+        );
+        assert_eq!(Operation::Rerank.streaming(&json!({"stream":true})), None);
+        let embeddings = json!({"object":"list","data":[{"object":"embedding","index":0,"embedding":"AA=="}],"usage":{"prompt_tokens":3,"total_tokens":3}});
+        assert!(Operation::Embeddings.valid_reply(&embeddings));
+        assert_eq!(
+            Operation::Embeddings.usage(&embeddings),
+            Some(json!({"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}))
+        );
+        assert_eq!(
+            Operation::Embeddings.usage(&json!({"usage":{"total_tokens":3}})),
+            Some(json!({"total_tokens":3}))
+        );
+        let rerank = json!({"results":[{"index":0,"relevance_score":0.7}],"meta":{"billed_units":{"input_tokens":8,"search_units":1}}});
+        assert!(Operation::Rerank.valid_reply(&rerank));
+        assert_eq!(
+            Operation::Rerank.usage(&rerank),
+            Some(json!({"prompt_tokens":8,"completion_tokens":0}))
+        );
+        assert_eq!(
+            Operation::Rerank.usage(&json!({"meta":{"billed_units":{"search_units":1}}})),
+            None
         );
     }
 }
