@@ -338,6 +338,26 @@ curl --fail-with-body --silent --show-error \
 
 `GET /v1/subscriptions` 返回可购买套餐、续期排队状态以及本周期已用请求数。重试购买时复用原幂等键。出站前终止的请求会释放周期名额；已尝试调用上游的请求会计入周期。
 
+### 钱包兑换码
+
+Operator 可签发带金额、有效期和总兑换次数的兑换码，调用方用自己的 Key 将额度兑换进钱包。每个调用方对同一个码最多入账一次，重试返回原收据。数据库保存兑换码摘要和收据。兑换码默认使用当前用量配置的币种。
+
+以下命令通过 `openssl` 生成随机码，`jq` 生成请求，示例有效期为一天。
+
+```bash
+sluice_voucher_code="$(openssl rand -hex 24)"
+sluice_voucher_payload="$(jq -nc \
+  --arg reference "promo-$(date +%s)" --arg code "$sluice_voucher_code" \
+  --argjson expires_at "$(($(date +%s) + 86400))" \
+  '{reference:$reference,code:$code,expires_at:$expires_at,amount_micros:1000000,max_redemptions:20}')"
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' --data-binary "$sluice_voucher_payload" \
+  http://127.0.0.1:8080/admin/v1/wallet/vouchers
+```
+
+Viewer 或 Operator 使用 `GET /admin/v1/wallet/vouchers/{id}` 查询，Operator 可用 `POST /admin/v1/wallet/vouchers/{id}/revoke` 终止新的兑换。调用方在 `POST /v1/wallet/redeem` 提交 JSON 字段 `code`。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -373,6 +393,7 @@ python3 -B tests/prepaid_wallet.py
 python3 -B tests/stripe_checkout.py
 python3 -B tests/stripe_refunds.py
 python3 -B tests/subscriptions.py
+python3 -B tests/vouchers.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv

@@ -2,6 +2,7 @@ mod budget;
 mod orders;
 mod refunds;
 mod subscriptions;
+mod vouchers;
 mod wallet;
 pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
@@ -18,6 +19,7 @@ use std::{
 };
 pub(crate) use subscriptions::SubscriptionError;
 use tokio::sync::{mpsc, oneshot};
+pub(crate) use vouchers::{VoucherError, VoucherSpec};
 pub(crate) use wallet::WalletError;
 
 const QUEUE_CAPACITY: usize = 4096;
@@ -174,7 +176,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=7 => {
+            1..=8 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -217,6 +219,11 @@ impl Store {
                 .map_err(|_| "failed to migrate subscriptions".to_owned())?;
             tx.pragma_update(None, "user_version", 7)
                 .map_err(|_| "failed to advance subscription schema".to_owned())?;
+        }
+        if version <= 7 {
+            vouchers::migrate(&tx).map_err(|_| "failed to migrate vouchers".to_owned())?;
+            tx.pragma_update(None, "user_version", 8)
+                .map_err(|_| "failed to advance voucher schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;

@@ -34,6 +34,7 @@ mod subscription_http;
 mod traffic;
 mod usage_http;
 mod usage_store;
+mod voucher_http;
 mod wallet_http;
 
 use axum::{
@@ -105,6 +106,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
         .route("/admin/v1/wallet", get(wallet_http::admin_wallet))
+        .route("/admin/v1/wallet/vouchers", post(voucher_http::create))
+        .route("/admin/v1/wallet/vouchers/{id}", get(voucher_http::view))
+        .route(
+            "/admin/v1/wallet/vouchers/{id}/revoke",
+            post(voucher_http::revoke),
+        )
         .route(
             "/admin/v1/wallet/orders/{id}/refunds",
             post(stripe_http::create_refund),
@@ -123,6 +130,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/models", get(gateway::models))
         .route("/v1/usage", get(usage_http::list))
         .route("/v1/wallet", get(wallet_http::wallet))
+        .route("/v1/wallet/redeem", post(voucher_http::redeem))
         .route(
             "/v1/subscriptions",
             get(subscription_http::list).post(subscription_http::purchase),
