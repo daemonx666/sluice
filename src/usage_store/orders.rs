@@ -1,8 +1,9 @@
+use super::database::{Queries, Row};
 use super::{
     Store,
     wallet::{self, Posting, WalletError},
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -51,7 +52,7 @@ pub struct CheckoutUpdate {
     pub now: u64,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE wallet_orders (
         id TEXT PRIMARY KEY NOT NULL, caller TEXT NOT NULL, idempotency_hash TEXT NOT NULL,
@@ -109,7 +110,7 @@ fn db_error(error: rusqlite::Error) -> OrderError {
         _ => OrderError::Unavailable,
     }
 }
-fn order_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WalletOrder> {
+fn order_row(row: &Row<'_>) -> rusqlite::Result<WalletOrder> {
     let amount: i64 = row.get(1)?;
     let created: i64 = row.get(5)?;
     let updated: i64 = row.get(6)?;

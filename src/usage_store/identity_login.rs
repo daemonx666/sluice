@@ -1,5 +1,6 @@
+use super::database::{Queries, Transaction};
 use super::{IdentityError, Store, TeamRole, valid_identity_id};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -28,7 +29,7 @@ pub struct VerifiedLogin {
     pub expires_at: u64,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE identity_invitations (
         team_id TEXT NOT NULL, member_id TEXT NOT NULL, digest BLOB NOT NULL UNIQUE, expires_at INTEGER NOT NULL,
         PRIMARY KEY(team_id,member_id), FOREIGN KEY(team_id,member_id) REFERENCES identity_members(team_id,id)
@@ -160,7 +161,7 @@ impl Store {
                 active(&tx,&team,&member)?;
                 if bound.as_ref().is_some_and(|b|b!=&member) {return Err(IdentityError::Conflict);}
                 if bound.is_none() {
-                    let count:i64=tx.query_row("SELECT COUNT(*) FROM identity_login_bindings",[],|r|r.get(0)).map_err(sql)?;
+                    let count:i64=tx.query_row("SELECT COUNT(*) FROM identity_login_bindings",rusqlite::params![],|r|r.get(0)).map_err(sql)?;
                     if count>=MAX_BINDINGS {return Err(IdentityError::Unavailable);}
                     tx.execute("INSERT INTO identity_login_bindings(team_id,issuer,subject,member_id) VALUES(?1,?2,?3,?4)",params![login.team,login.issuer,login.subject,member]).map_err(sql)?;
                 }
@@ -170,7 +171,7 @@ impl Store {
             if !valid_identity_id(&member) {return Err(IdentityError::Unavailable);}
             active(&tx,&login.team,&member)?;
             tx.execute("DELETE FROM identity_login_sessions WHERE expires_at<=?1",[now]).map_err(sql)?;
-            let count:i64=tx.query_row("SELECT COUNT(*) FROM identity_login_sessions",[],|r|r.get(0)).map_err(sql)?;
+            let count:i64=tx.query_row("SELECT COUNT(*) FROM identity_login_sessions",rusqlite::params![],|r|r.get(0)).map_err(sql)?;
             if count>=MAX_SESSIONS {return Err(IdentityError::Unavailable);}
             let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_login_sessions WHERE digest=?1)",[login.session.as_slice()],|r|r.get(0)).map_err(sql)?;
             if duplicate {return Err(IdentityError::Conflict);}
@@ -210,13 +211,16 @@ impl Store {
         }
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
-            let db = connection.lock().map_err(|_| IdentityError::Unavailable)?;
-            db.execute(
+            let mut db = connection.lock().map_err(|_| IdentityError::Unavailable)?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            tx.execute(
                 "DELETE FROM identity_login_sessions WHERE digest=?1",
                 [digest.as_slice()],
             )
             .map_err(sql)?;
-            Ok(())
+            tx.commit().map_err(sql)
         })
         .await
         .map_err(|_| IdentityError::Unavailable)?

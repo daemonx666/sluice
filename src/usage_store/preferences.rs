@@ -1,5 +1,6 @@
 use super::Store;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use super::database::{Queries, Row};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -52,7 +53,7 @@ fn valid_caller(value: &str) -> bool {
         && value.trim() == value
         && !value.chars().any(char::is_control)
 }
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE user_preferences (
         caller TEXT PRIMARY KEY NOT NULL, display_name TEXT NOT NULL, default_model TEXT,
@@ -60,7 +61,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     );",
     )
 }
-fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Preferences> {
+fn read_row(row: &Row<'_>) -> rusqlite::Result<Preferences> {
     let streaming: i64 = row.get(2)?;
     let theme: String = row.get(3)?;
     let value = Preferences {

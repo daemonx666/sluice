@@ -180,6 +180,17 @@ async fn next_event(
     Ok(Some(event))
 }
 
+pub(crate) async fn finish_usage(
+    audit: &mut crate::audit::Audit,
+    status: u16,
+    outcome: &str,
+) -> Result<(), io::Error> {
+    audit
+        .finish_durable(status, outcome)
+        .await
+        .map_err(|_| io::Error::other("usage persistence unavailable"))
+}
+
 pub async fn relay(
     response: reqwest::Response,
     mut audit: crate::audit::Audit,
@@ -230,7 +241,10 @@ pub async fn relay(
             yield Ok::<Bytes, io::Error>(Bytes::from(prefix));
         }
         if let Some(status) = first.2 {
-            audit.finish(status, if status == 200 { "success" } else { "stream_error" });
+            if let Err(error) = finish_usage(&mut audit, status, if status == 200 { "success" } else { "stream_error" }).await {
+                yield Err(error);
+                return;
+            }
             yield Ok::<Bytes, io::Error>(first.0);
             return;
         }
@@ -240,7 +254,7 @@ pub async fn relay(
             let result = match next_event(&mut reader,deadline,&alias,operation,&mut context).await {
                 Ok(Some(event)) => Ok(event),
                 Ok(None) if gemini_finished => {
-                    audit.finish(200, "success");
+                    if let Err(error) = finish_usage(&mut audit, 200, "success").await { yield Err(error); }
                     break;
                 }
                 Ok(None) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "upstream ended without a terminal event")),
@@ -256,12 +270,17 @@ pub async fn relay(
                     let usage=operation.usage(&value);
                     gemini_finished |= finished;
                     if let Some(usage) = usage.as_ref() { audit.usage(usage); }
-                    if let Some(status) = end { audit.finish(status, if status == 200 { "success" } else { "stream_error" }); }
+                    if let Some(status) = end
+                        && let Err(error) = finish_usage(&mut audit, status, if status == 200 { "success" } else { "stream_error" }).await
+                    {
+                        yield Err(error);
+                        break;
+                    }
                     yield Ok(bytes);
                     if end.is_some() { break; }
                 }
                 Ok(ParsedEvent::Done(bytes)) => {
-                    audit.finish(200, "success");
+                    if let Err(error) = finish_usage(&mut audit, 200, "success").await { yield Err(error); break; }
                     yield Ok(bytes);
                     break;
                 }
@@ -363,7 +382,10 @@ pub async fn relay_bridged(
         let mut next=first;
         loop {
             let (bytes, done)=next;
-            if done { audit.finish(200,"success"); }
+            if done && let Err(error) = finish_usage(&mut audit, 200, "success").await {
+                yield Err(error);
+                break;
+            }
             yield Ok::<Bytes,io::Error>(bytes);
             if done { break; }
             match reader.next(deadline,&mut audit).await {
@@ -463,7 +485,7 @@ pub async fn relay_binary(
                     yield Ok(bytes);
                 }
                 Ok(None) => {
-                    audit.finish(200, "success");
+                    if let Err(error) = finish_usage(&mut audit, 200, "success").await { yield Err(error); }
                     break;
                 }
                 Ok(Some(_)) => {

@@ -26,6 +26,10 @@ pub(crate) struct DispatchAuth<'a> {
 }
 
 impl DispatchAuth<'_> {
+    pub fn digest(&self) -> Option<IssuedKeyDigest> {
+        self.issued
+    }
+
     pub async fn allows(&self, caller: &str) -> bool {
         match self.issued {
             Some(digest) => self.auth.resolve_issued(digest).await.as_deref() == Some(caller),
@@ -60,12 +64,12 @@ impl Auth {
                 .management
                 .as_ref()
                 .is_some_and(|admin| admin.identity);
-            let shared_local = config
+            let shared_authority = config
                 .usage
                 .as_ref()
-                .is_some_and(|usage| usage.shared_local);
-            if has_bindings || management_enabled || shared_local {
-                if config.distributed_traffic.is_some() && !shared_local {
+                .is_some_and(crate::usage_store::UsageConfig::shared_authority);
+            if has_bindings || management_enabled || shared_authority {
+                if config.distributed_traffic.is_some() && !shared_authority {
                     return Err("team identity requires a single identity authority".into());
                 }
                 identity = Some(store.clone());

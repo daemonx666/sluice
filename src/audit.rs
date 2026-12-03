@@ -2,7 +2,7 @@ use crate::distributed_traffic::SharedAdmission;
 use crate::{
     pricing::{Pricing, SaleScope, UsageTokens},
     traffic::Admission,
-    usage_store::{AttemptRecord, UsagePermit, UsageRecord},
+    usage_store::{AttemptRecord, DispatchIntent, Store, UsagePermit, UsageRecord},
 };
 use serde_json::Value;
 use std::{
@@ -131,6 +131,31 @@ impl Audit {
         }
     }
 
+    pub async fn persist_dispatch(
+        &mut self,
+        store: Option<&Store>,
+        issued: Option<crate::auth::IssuedKeyDigest>,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, ()> {
+        let Some(store) = store.filter(|store| store.postgres_enabled()) else {
+            return Ok(true);
+        };
+        let attempt = self.attempt_rows.last().ok_or(())?;
+        let intent = DispatchIntent {
+            request_id: self.id.clone(),
+            attempt_index: i64::try_from(attempt.index).map_err(|_| ())?,
+            caller: self.caller.clone(),
+            alias: self.alias.clone(),
+            upstream: attempt.upstream.clone(),
+            account: attempt.account.clone(),
+            model: attempt.model.clone(),
+            issued,
+        };
+        tokio::time::timeout_at(deadline, store.record_dispatch(intent))
+            .await
+            .map_err(|_| ())?
+    }
+
     pub fn dispatch_attempt(&mut self) {
         self.dispatched_count = self.dispatched_count.saturating_add(1);
         if let Some(attempt) = self.attempt_rows.last_mut() {
@@ -156,8 +181,26 @@ impl Audit {
     }
 
     pub fn finish(&mut self, status: u16, outcome: &str) {
+        self.record_completion(status, outcome);
+    }
+
+    pub async fn finish_durable(&mut self, status: u16, outcome: &str) -> Result<(), ()> {
+        let Some(pending) = self.record_completion(status, outcome) else {
+            return Ok(());
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(6), pending)
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?
+    }
+
+    fn record_completion(
+        &mut self,
+        status: u16,
+        outcome: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ()>>> {
         if self.finished {
-            return;
+            return None;
         }
         self.finished = true;
         self.admission = Admission::default();
@@ -216,7 +259,7 @@ impl Audit {
         } else {
             (None, None, None)
         };
-        if let Some(permit) = self.usage_permit.take() {
+        let completion = self.usage_permit.take().and_then(|permit| {
             permit.send(UsageRecord {
                 request_id: self.id.clone(),
                 caller: self.caller.clone(),
@@ -241,14 +284,15 @@ impl Audit {
                 charge,
                 upstream_cost_micros,
                 attempts: std::mem::take(&mut self.attempt_rows),
-            });
-        }
+            })
+        });
         tracing::info!(event="request_completed", request_id=%self.id, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, account=%self.account, model=%self.model,
             attempts=self.attempts, protocol=?self.protocol, status, outcome, first_byte_ms=self.first_ms,
             duration_ms=elapsed, prompt_tokens=self.prompt,
             completion_tokens=self.completion, cached_input_tokens=self.cached,
             cache_write_input_tokens=self.cache_write, total_tokens);
+        completion
     }
 }
 

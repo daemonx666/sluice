@@ -247,10 +247,9 @@ impl Config {
                 egress.check_url(&endpoint)?;
             }
             if management.identity
-                && self
-                    .usage
-                    .as_ref()
-                    .is_none_or(|usage| self.distributed_traffic.is_some() && !usage.shared_local)
+                && self.usage.as_ref().is_none_or(|usage| {
+                    self.distributed_traffic.is_some() && !usage.shared_authority()
+                })
             {
                 return Err("team identity management requires a single usage authority".into());
             }
@@ -285,8 +284,15 @@ impl Config {
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;
-            if usage.shared_local && self.distributed_traffic.is_none() {
-                return Err("shared local usage requires Redis coordination".into());
+            if usage.shared_authority() && self.distributed_traffic.is_none() {
+                return Err("shared usage requires Redis coordination".into());
+            }
+            if usage
+                .postgres_url_env
+                .as_deref()
+                .is_some_and(|key| !has_secret(key))
+            {
+                return Err("missing PostgreSQL usage URL environment variable".into());
             }
             if let Some(pricing) = &usage.pricing {
                 pricing.validate_sale_routes(&self.models)?;

@@ -1,5 +1,6 @@
 use super::Store;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use super::database::{Queries, Row, Transaction};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -63,7 +64,7 @@ fn valid_currency(value: &str) -> bool {
     value.len() == 3 && value.bytes().all(|b| b.is_ascii_uppercase())
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE wallet_accounts (
         caller TEXT NOT NULL, currency TEXT NOT NULL, balance_micros INTEGER NOT NULL,
@@ -81,7 +82,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
-fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WalletEntry> {
+fn row(r: &Row<'_>) -> rusqlite::Result<WalletEntry> {
     let created: i64 = r.get(5)?;
     let created_at =
         u64::try_from(created).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, created))?;
@@ -113,7 +114,7 @@ pub(super) fn balance_and_held(
     if bad {
         return Err(WalletError::Unavailable);
     }
-    let held: i64 = tx.query_row("SELECT COALESCE(SUM(held_micros),0) FROM budget_reservations WHERE caller=?1 AND currency=?2 AND wallet_enabled=1 AND state='held'", params![caller,currency], |r|r.get(0)).map_err(|_| WalletError::Unavailable)?;
+    let held: i64 = tx.query_row("SELECT CAST(COALESCE(SUM(held_micros),0) AS BIGINT) FROM budget_reservations WHERE caller=?1 AND currency=?2 AND wallet_enabled=1 AND state='held'", params![caller,currency], |r|r.get(0)).map_err(|_| WalletError::Unavailable)?;
     Ok((
         balance,
         u64::try_from(held).map_err(|_| WalletError::Unavailable)?,

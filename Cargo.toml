@@ -32,3 +32,6 @@ redis = { version = "1.8", default-features = false, features = ["tokio-rustls-c
 ring = "0.17"
 subtle = "2.6"
 sha2 = "0.11"
+postgres = "0.19"
+postgres-native-tls = "0.5"
+native-tls = "0.2"

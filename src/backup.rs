@@ -203,6 +203,13 @@ fn manifest_file(destination: &Path, manifest: &Manifest) -> Result<(), String> 
 }
 
 pub fn backup(config: &Config, destination: &Path) -> Result<usize, String> {
+    if config
+        .usage
+        .as_ref()
+        .is_some_and(crate::usage_store::UsageConfig::postgres_enabled)
+    {
+        return Err("PostgreSQL usage requires PostgreSQL backup tooling".into());
+    }
     let sources = [
         (
             "usage.sqlite",

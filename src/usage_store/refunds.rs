@@ -1,8 +1,9 @@
+use super::database::{Queries, Row};
 use super::{
     Store,
     wallet::{self, Posting, WalletError},
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,7 +51,7 @@ pub struct RefundUpdate {
     pub event_at: Option<u64>,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE wallet_refunds (
         id TEXT PRIMARY KEY NOT NULL, order_id TEXT NOT NULL REFERENCES wallet_orders(id),
@@ -113,7 +114,7 @@ struct Stored {
     event_at: Option<i64>,
 }
 const SELECT: &str = "SELECT id,order_id,amount_micros,currency,state,created_at,updated_at,payment_intent,provider_id,caller,event_at FROM wallet_refunds";
-fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stored> {
+fn row(r: &Row<'_>) -> rusqlite::Result<Stored> {
     let amount: i64 = r.get(2)?;
     let created: i64 = r.get(5)?;
     let updated: i64 = r.get(6)?;
@@ -185,7 +186,7 @@ impl Store {
             if state != "paid" || currency != "USD" || order_amount <= 0 { return Err(RefundError::Conflict); }
             let invalid: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wallet_refunds WHERE order_id=?1 AND (state NOT IN ('draft','pending','succeeded','failed') OR amount_micros<=0 OR currency!='USD'))",[&order_id],|r|r.get(0)).map_err(|_| RefundError::Unavailable)?;
             if invalid { return Err(RefundError::Unavailable); }
-            let reserved: i64=tx.query_row("SELECT COALESCE(SUM(amount_micros),0) FROM wallet_refunds WHERE order_id=?1 AND state IN ('draft','pending','succeeded')",[&order_id],|r|r.get(0)).map_err(|_| RefundError::Unavailable)?;
+            let reserved: i64=tx.query_row("SELECT CAST(COALESCE(SUM(amount_micros),0) AS BIGINT) FROM wallet_refunds WHERE order_id=?1 AND state IN ('draft','pending','succeeded')",[&order_id],|r|r.get(0)).map_err(|_| RefundError::Unavailable)?;
             if reserved.checked_add(quantity).is_none_or(|total|total>order_amount) { return Err(RefundError::Conflict); }
             let id=uuid::Uuid::new_v4().to_string();
             wallet::append(&tx,Posting {caller:&caller,currency:"USD",kind:"refund_hold",reference:&id,delta_micros:-quantity,now,protect_held:true}).map_err(wallet_error)?;

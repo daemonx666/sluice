@@ -1,0 +1,50 @@
+listen = "127.0.0.1:8080"
+
+[distributed_traffic]
+url_env = "SLUICE_REDIS_URL"
+namespace = "sluice-postgres-wallet"
+# Use a different node_id on each gateway in this namespace.
+node_id = "postgres-wallet-a"
+
+[usage]
+backend = "postgres"
+postgres_url_env = "SLUICE_USAGE_POSTGRES_URL"
+
+[usage.pricing]
+currency = "USD"
+
+[usage.pricing.sales.team-chat]
+version = "postgres-wallet-example"
+tiers = [{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 3000000 }]
+
+[usage.budget]
+admin_key_env = "SLUICE_BUDGET_ADMIN_KEY"
+
+[usage.budget.callers.app]
+daily_limit_micros = 10000000
+reservation_micros = 10000
+
+[usage.wallet]
+callers = ["app"]
+
+[management]
+identity = true
+
+[management.admins.operator]
+role = "operator"
+key_env = "SLUICE_OPERATOR_KEY"
+
+[management.admins.viewer]
+role = "viewer"
+key_env = "SLUICE_VIEWER_KEY"
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]
+
+[models]
+team-chat = [{ upstream = "provider", model = "gpt-4.1-mini" }]
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+accounts = { primary = "SLUICE_UPSTREAM_KEY" }

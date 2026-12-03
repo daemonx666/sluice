@@ -205,21 +205,21 @@ impl Gateway {
             .map_err(|_| ())
     }
 
-    pub(crate) fn uses_shared_local_usage(&self) -> bool {
+    pub(crate) fn uses_shared_usage(&self) -> bool {
         self.config
             .usage
             .as_ref()
-            .is_some_and(|usage| usage.shared_local)
+            .is_some_and(crate::usage_store::UsageConfig::shared_authority)
     }
 
     pub(crate) async fn claim_usage_authority(&self) -> Result<(), String> {
-        if !self.uses_shared_local_usage() {
+        if !self.uses_shared_usage() {
             return Ok(());
         }
         let fingerprint = self
             .usage
             .as_ref()
-            .and_then(|store| store.shared_local_fingerprint())
+            .and_then(|store| store.authority_fingerprint())
             .ok_or("shared usage authority fingerprint unavailable")?;
         let shared = self
             .distributed_traffic
@@ -238,25 +238,27 @@ impl Gateway {
     }
 
     pub(crate) async fn shared_usage_ready(&self) -> bool {
-        if !self.uses_shared_local_usage() {
+        if !self.uses_shared_usage() {
             return true;
         }
         let (Some(fingerprint), Some(shared)) = (
             self.usage
                 .as_ref()
-                .and_then(|store| store.shared_local_fingerprint()),
+                .and_then(|store| store.authority_fingerprint()),
             self.distributed_traffic.as_ref(),
         ) else {
             return false;
         };
-        matches!(
-            timeout(
-                Duration::from_secs(3),
-                shared.verify_shared_usage(fingerprint)
-            )
-            .await,
-            Ok(Ok(true))
-        )
+        let store = self
+            .usage
+            .as_ref()
+            .expect("validated shared usage has store");
+        let check = async {
+            let (database, namespace) =
+                tokio::join!(store.ready(), shared.verify_shared_usage(fingerprint));
+            database && matches!(namespace, Ok(true))
+        };
+        matches!(timeout(Duration::from_secs(3), check).await, Ok(true))
     }
 
     pub(crate) fn permits_upstream(&self, url: &reqwest::Url) -> bool {
@@ -1420,6 +1422,23 @@ async fn forward(
         } else {
             None
         };
+        let dispatch_status = match audit
+            .persist_dispatch(g.usage.as_ref(), dispatch.digest(), first_deadline)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some((StatusCode::UNAUTHORIZED, "invalid_api_key")),
+            Err(()) => Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "usage_dispatch_unavailable",
+            )),
+        };
+        if let Some((status, code)) = dispatch_status {
+            if let (Some(binding), Some(store)) = (submitted.as_ref(), job_store) {
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+            }
+            return reject(&mut audit, status, code);
+        }
         audit.dispatch_attempt();
         let sent_auth = request.headers().get(header::AUTHORIZATION).cloned();
         let response = match timeout_at(first_deadline, g.client.execute(request)).await {
@@ -2283,7 +2302,13 @@ async fn complete(
                 "invalid_transcript_text",
             );
         };
-        audit.finish(200, "success");
+        if audit.finish_durable(200, "success").await.is_err() {
+            return reject(
+                &mut audit,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "usage_commit_unavailable",
+            );
+        }
         return tagged(
             (
                 [
@@ -2433,7 +2458,13 @@ async fn complete(
     {
         audit.usage(&usage);
     }
-    audit.finish(200, "success");
+    if audit.finish_durable(200, "success").await.is_err() {
+        return reject(
+            &mut audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "usage_commit_unavailable",
+        );
+    }
     tagged(Json(value).into_response(), &audit.id)
 }
 

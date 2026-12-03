@@ -1,10 +1,14 @@
 mod budget;
+mod database;
+mod dispatch;
 mod extensions;
 mod identity;
 mod identity_issued_keys;
 mod identity_login;
 mod identity_roles;
 mod orders;
+mod pg_driver;
+mod pg_migrate;
 mod preferences;
 mod provider_bills;
 mod referrals;
@@ -13,6 +17,8 @@ mod subscriptions;
 mod vouchers;
 mod wallet;
 pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
+use database::{Connection, PgConnection, Queries, Row};
+pub(crate) use dispatch::DispatchIntent;
 pub(crate) use extensions::{ExtensionError, ExtensionSpec};
 pub use identity::IdentityError;
 pub(crate) use identity::{valid_identity_caller, valid_identity_id};
@@ -24,7 +30,7 @@ pub(crate) use preferences::Preferences;
 pub use provider_bills::{ProviderBillError, ProviderBillInput};
 pub(crate) use referrals::ReferralError;
 pub(crate) use refunds::{RefundError, RefundState, RefundUpdate};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -43,10 +49,22 @@ const QUEUE_CAPACITY: usize = 4096;
 const MAX_QUERY: usize = 1000;
 const MAX_QUOTE_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Deserialize, Default, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Backend {
+    #[default]
+    Sqlite,
+    Postgres,
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UsageConfig {
+    #[serde(default)]
+    backend: Backend,
+    #[serde(default)]
     pub path: PathBuf,
+    pub postgres_url_env: Option<String>,
     #[serde(default)]
     pub shared_local: bool,
     #[serde(default)]
@@ -61,14 +79,37 @@ pub struct UsageConfig {
 }
 
 impl UsageConfig {
+    pub fn postgres_enabled(&self) -> bool {
+        self.backend == Backend::Postgres
+    }
+
+    pub fn shared_authority(&self) -> bool {
+        self.shared_local || self.postgres_enabled()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let path = self.path.as_os_str();
-        if path.is_empty()
+        if self.postgres_enabled() {
+            if self.shared_local
+                || !path.is_empty()
+                || self.postgres_url_env.as_ref().is_none_or(|name| {
+                    name.is_empty() || name.contains(['=', '\0']) || name.trim() != name
+                })
+            {
+                return Err(
+                    "PostgreSQL usage requires a URL environment variable and no SQLite settings"
+                        .into(),
+                );
+            }
+        } else if self.postgres_url_env.is_some()
+            || path.is_empty()
             || path
                 .to_str()
                 .is_some_and(|s| s.trim().is_empty() || s == ":memory:" || s.starts_with("file:"))
         {
-            return Err("usage store path must be a persistent file path".into());
+            return Err(
+                "SQLite usage requires a persistent file path and no PostgreSQL settings".into(),
+            );
         }
         if let Some(pricing) = &self.pricing {
             pricing.validate()?;
@@ -151,15 +192,25 @@ pub struct UsageRecord {
 }
 
 enum Command {
-    Record(Box<UsageRecord>),
+    Record(Box<UsageRecord>, Option<oneshot::Sender<Result<(), ()>>>),
     Flush(oneshot::Sender<()>),
 }
 
-pub struct UsagePermit(mpsc::OwnedPermit<Command>);
+pub struct UsagePermit {
+    permit: mpsc::OwnedPermit<Command>,
+    durable: bool,
+}
 
 impl UsagePermit {
-    pub fn send(self, row: UsageRecord) {
-        self.0.send(Command::Record(Box::new(row)));
+    pub fn send(self, row: UsageRecord) -> Option<oneshot::Receiver<Result<(), ()>>> {
+        let (sent, received) = if self.durable {
+            let (sent, received) = oneshot::channel();
+            (Some(sent), Some(received))
+        } else {
+            (None, None)
+        };
+        self.permit.send(Command::Record(Box::new(row), sent));
+        received
     }
 }
 
@@ -168,7 +219,8 @@ pub struct Store {
     sender: mpsc::Sender<Command>,
     connection: Arc<Mutex<Connection>>,
     failed: Arc<AtomicBool>,
-    shared_local_fingerprint: Option<String>,
+    authority_fingerprint: Option<String>,
+    postgres: bool,
 }
 
 #[cfg(unix)]
@@ -206,9 +258,15 @@ fn local_fingerprint(_path: &std::path::Path, _uuid: &uuid::Uuid) -> Result<Stri
     Err("shared local usage database requires Unix".into())
 }
 
+pub(crate) fn import_postgres(
+    config: &UsageConfig,
+    source: &std::path::Path,
+) -> Result<usize, String> {
+    pg_migrate::import(config, source)
+}
+
 impl Store {
-    pub fn open(config: &UsageConfig) -> Result<Self, String> {
-        config.validate()?;
+    fn open_sqlite(config: &UsageConfig) -> Result<rusqlite::Connection, String> {
         #[cfg(unix)]
         if config.shared_local
             && let Ok(metadata) = std::fs::metadata(&config.path)
@@ -221,7 +279,7 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut connection = Connection::open_with_flags(&config.path, flags)
+        let mut connection = rusqlite::Connection::open_with_flags(&config.path, flags)
             .map_err(|_| "failed to open usage store".to_string())?;
         connection
             .busy_timeout(Duration::from_secs(3))
@@ -229,6 +287,14 @@ impl Store {
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(|_| "failed to configure usage store".to_string())?;
+        Self::migrate_sqlite(&mut connection)?;
+        Ok(connection)
+    }
+
+    fn migrate_sqlite(connection: &mut rusqlite::Connection) -> Result<(), String> {
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(|_| "failed to configure usage store".to_owned())?;
         let tx = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| "failed to lock usage store".to_string())?;
@@ -381,10 +447,37 @@ impl Store {
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
-        let shared_local_fingerprint = if config.shared_local {
-            Some(local_fingerprint(&config.path, &db_uuid)?)
+        Ok(())
+    }
+
+    pub fn open(config: &UsageConfig) -> Result<Self, String> {
+        config.validate()?;
+        let (connection, authority_fingerprint) = if config.postgres_enabled() {
+            let db = PgConnection::open(config)?;
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write as _;
+            let mut fingerprint = String::with_capacity(64);
+            for byte in Sha256::digest(format!("sluice-postgres-usage-v1:{}", db.authority)) {
+                write!(&mut fingerprint, "{byte:02x}").expect("format usage authority");
+            }
+            (Connection::Postgres(Box::new(db)), Some(fingerprint))
         } else {
-            None
+            let db = Self::open_sqlite(config)?;
+            let fingerprint = if config.shared_local {
+                let id: String = db
+                    .query_row(
+                        "SELECT uuid FROM usage_registry_identity WHERE singleton=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| "invalid usage identity".to_string())?;
+                let id =
+                    uuid::Uuid::parse_str(&id).map_err(|_| "invalid usage identity".to_string())?;
+                Some(local_fingerprint(&config.path, &id)?)
+            } else {
+                None
+            };
+            (Connection::Sqlite(db), fingerprint)
         };
         let connection = Arc::new(Mutex::new(connection));
         let failed = Arc::new(AtomicBool::new(false));
@@ -396,11 +489,14 @@ impl Store {
             .spawn(move || {
                 while let Some(command) = receiver.blocking_recv() {
                     match command {
-                        Command::Record(record) => {
+                        Command::Record(mut record, completion) => {
                             let result = writer_connection
                                 .lock()
                                 .map_err(|_| ())
-                                .and_then(|mut conn| write_record(&mut conn, &record));
+                                .and_then(|mut conn| write_record(&mut conn, &mut record));
+                            if let Some(completion) = completion {
+                                let _ = completion.send(result);
+                            }
                             if result.is_err() {
                                 writer_failed.store(true, Ordering::Release);
                                 tracing::error!(event = "usage_store_write_failed");
@@ -418,12 +514,37 @@ impl Store {
             sender,
             connection,
             failed,
-            shared_local_fingerprint,
+            authority_fingerprint,
+            postgres: config.postgres_enabled(),
         })
     }
 
-    pub fn shared_local_fingerprint(&self) -> Option<&str> {
-        self.shared_local_fingerprint.as_deref()
+    pub fn authority_fingerprint(&self) -> Option<&str> {
+        self.authority_fingerprint.as_deref()
+    }
+
+    pub fn postgres_enabled(&self) -> bool {
+        self.postgres
+    }
+
+    pub async fn ready(&self) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.postgres {
+            return true;
+        }
+        let connection = Arc::clone(&self.connection);
+        tokio::task::spawn_blocking(move || {
+            connection
+                .lock()
+                .is_ok_and(|connection| match &*connection {
+                    Connection::Postgres(connection) => connection.ready().unwrap_or(false),
+                    Connection::Sqlite(_) => false,
+                })
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn reserve(&self) -> Result<UsagePermit, ()> {
@@ -434,7 +555,10 @@ impl Store {
         if self.failed.load(Ordering::Acquire) {
             return Err(());
         }
-        Ok(UsagePermit(permit))
+        Ok(UsagePermit {
+            permit,
+            durable: self.postgres,
+        })
     }
 
     pub async fn flush(&self) -> Result<(), ()> {
@@ -473,8 +597,8 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn = connection.lock().map_err(|_| ())?;
             let mut stmt = conn.prepare("SELECT request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros, cache_write_input_tokens
-                FROM usage_requests WHERE caller = ?1 AND (?2 IS NULL OR request_id = ?2)
-                AND (?3 IS NULL OR started_at >= ?3) AND (?4 IS NULL OR started_at < ?4)
+                FROM usage_requests WHERE caller = ?1 AND (CAST(?2 AS TEXT) IS NULL OR request_id = ?2)
+                AND (CAST(?3 AS BIGINT) IS NULL OR started_at >= ?3) AND (CAST(?4 AS BIGINT) IS NULL OR started_at < ?4)
                 ORDER BY started_at DESC, request_id DESC LIMIT ?5").map_err(|_| ())?;
             let rows = stmt.query_map(params![caller, request_id, after, before, limit as i64], request_row).map_err(|_| ())?;
             let mut results = Vec::new();
@@ -499,12 +623,12 @@ impl Store {
     }
 }
 
-fn read_number<T: TryFrom<i64>>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<T> {
+fn read_number<T: TryFrom<i64>>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     let value: i64 = row.get(index)?;
     T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
-fn read_optional(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+fn read_optional(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
     row.get::<_, Option<i64>>(index)?
         .map(|value| {
             u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
@@ -512,10 +636,7 @@ fn read_optional(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Opti
         .transpose()
 }
 
-fn read_quote(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<crate::pricing::Quote>> {
+fn read_quote(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<crate::pricing::Quote>> {
     row.get::<_, Option<String>>(index)?
         .map(|value| {
             if value.len() > MAX_QUOTE_BYTES {
@@ -553,7 +674,7 @@ fn encode_quote(quote: Option<&crate::pricing::Quote>) -> Result<Option<String>,
     Ok(value)
 }
 
-fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
+fn request_row(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {
     Ok(UsageRecord {
         request_id: row.get(0)?,
         caller: row.get(1)?,
@@ -579,13 +700,35 @@ fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
     })
 }
 
-fn write_record(conn: &mut Connection, record: &UsageRecord) -> Result<(), ()> {
+fn write_record(conn: &mut Connection, record: &mut UsageRecord) -> Result<(), ()> {
     if record.request_id.is_empty() || record.caller.is_empty() {
         return Err(());
     }
     let number = |n: u64| i64::try_from(n).map_err(|_| ());
     let optional = |n: Option<u64>| n.map(number).transpose();
-    let tx = conn.transaction().map_err(|_| ())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| ())?;
+    if tx.is_postgres() {
+        let mut statement = tx
+            .prepare("SELECT attempt_index FROM sluice_dispatch WHERE request_id=?1")
+            .map_err(|_| ())?;
+        for index in statement
+            .query_map([&record.request_id], |row| row.get::<_, i64>(0))
+            .map_err(|_| ())?
+        {
+            let index = usize::try_from(index.map_err(|_| ())?).map_err(|_| ())?;
+            let attempt = record
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.index == index)
+                .ok_or(())?;
+            if !attempt.dispatched {
+                attempt.dispatched = true;
+                record.upstream_cost_micros = None;
+            }
+        }
+    }
     let charge = encode_quote(record.charge.as_ref())?;
     tx.execute("INSERT INTO usage_requests (request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros, cache_write_input_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![record.request_id, record.caller, record.alias, record.protocol, record.outcome, record.upstream, record.account, record.model, record.status, number(record.started_at)?, number(record.duration_ms)?, optional(record.first_byte_ms)?, optional(record.prompt_tokens)?, optional(record.completion_tokens)?, optional(record.total_tokens)?, optional(record.cached_input_tokens)?, record.currency, charge, optional(record.upstream_cost_micros)?, optional(record.cache_write_input_tokens)?]).map_err(|_| ())?;

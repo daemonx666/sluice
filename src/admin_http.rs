@@ -515,6 +515,38 @@ pub async fn usage(
     usage_for(g, id, actor, uri).await
 }
 
+pub async fn pending_usage(
+    State(g): State<Arc<Gateway>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let action = "pending_usage";
+    let (actor, _) = match authenticate(&g, &headers, false, &id, action) {
+        Ok(actor) => actor,
+        Err(error) => return error,
+    };
+    let Ok(filter) = usage_filter(uri.query()) else {
+        audit(&actor, action, "invalid_query", &id);
+        return error(&id, StatusCode::BAD_REQUEST, "invalid_usage_query");
+    };
+    let Some(store) = g.usage.as_ref().filter(|store| store.postgres_enabled()) else {
+        return error(&id, StatusCode::NOT_FOUND, "pending_usage_not_found");
+    };
+    match tokio::time::timeout(
+        TIMEOUT,
+        store.pending_dispatches(&filter.caller, filter.request_id, filter.limit),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => {
+            audit(&actor, action, "success", &id);
+            response(&id, StatusCode::OK, json!({"object":"list","data":rows}))
+        }
+        _ => state_error(&id, &actor, action, AdminError::Unavailable),
+    }
+}
+
 pub(crate) async fn usage_for(
     g: Arc<Gateway>,
     id: String,

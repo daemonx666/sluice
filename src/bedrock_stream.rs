@@ -264,7 +264,10 @@ pub async fn relay(
             yield Ok::<Bytes,io::Error>(current.bytes);
             match reader.next(deadline).await {
                 Ok(Some(event))=>current=event,
-                Ok(None)=>{audit.finish(200,"success");break;}
+                Ok(None)=>{
+                    if let Err(error) = crate::stream::finish_usage(&mut audit, 200, "success").await { yield Err(error); }
+                    break;
+                }
                 Err(error)=>{audit.finish(status(&error),"bedrock_stream_error");yield Err(error);break;}
             }
         }

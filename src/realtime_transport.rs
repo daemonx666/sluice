@@ -583,7 +583,14 @@ pub async fn relay(
         }
     }
     usage.apply(&mut audit);
-    audit.finish(outcome.0, outcome.1);
+    if audit.finish_durable(outcome.0, outcome.1).await.is_err() {
+        let message = json!({"type":"error","error":{"type":"server_error","code":"usage_commit_unavailable","message":"usage persistence unavailable"}});
+        let _ = timeout(
+            Duration::from_millis(500),
+            client.send(ClientMessage::Text(message.to_string().into())),
+        )
+        .await;
+    }
     let close_timeout = Duration::from_millis(500);
     let _ = tokio::join!(
         timeout(close_timeout, upstream.close(None)),

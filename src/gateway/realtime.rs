@@ -185,6 +185,20 @@ pub(super) async fn connect_upstream(
             continue;
         }
         let authorization = request.headers().get(header::AUTHORIZATION).cloned();
+        let dispatch_status = match audit
+            .persist_dispatch(g.usage.as_ref(), issued, first_deadline)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some((StatusCode::UNAUTHORIZED, "invalid_api_key")),
+            Err(()) => Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "usage_dispatch_unavailable",
+            )),
+        };
+        if let Some((status, code)) = dispatch_status {
+            return Err(Box::new(reject(&mut audit, status, code)));
+        }
         audit.dispatch_attempt();
         let connect = realtime_transport::connect(request, first_deadline, g.egress.as_ref());
         let socket = match connect.await {

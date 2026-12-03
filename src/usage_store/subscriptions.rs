@@ -1,8 +1,9 @@
+use super::database::{Queries, Row, Transaction};
 use super::{
     Store,
     wallet::{self, Posting, WalletError},
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,7 +84,7 @@ impl SubscriptionConfig {
     }
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE wallet_subscriptions (
         id TEXT PRIMARY KEY NOT NULL, caller TEXT NOT NULL, currency TEXT NOT NULL, plan_id TEXT NOT NULL,
         idempotency_hash TEXT NOT NULL, price_micros INTEGER NOT NULL, starts_at INTEGER NOT NULL,
@@ -123,7 +124,7 @@ fn db_error(value: rusqlite::Error) -> SubscriptionError {
     }
 }
 const SELECT: &str = "SELECT s.id,s.plan_id,s.price_micros,s.currency,s.starts_at,s.ends_at,s.model_aliases_json,s.max_requests,(SELECT COUNT(*) FROM budget_reservations r WHERE r.subscription_id=s.id AND r.state IN ('held','settled')) FROM wallet_subscriptions s";
-fn row(r: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Subscription> {
+fn row(r: &Row<'_>, now: i64) -> rusqlite::Result<Subscription> {
     let price: i64 = r.get(2)?;
     let starts: i64 = r.get(4)?;
     let ends: i64 = r.get(5)?;

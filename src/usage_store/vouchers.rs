@@ -1,8 +1,9 @@
+use super::database::{Queries, Row};
 use super::{
     Store,
     wallet::{self, Posting, WalletError},
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,7 +47,7 @@ pub enum VoucherError {
     Unavailable,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE wallet_vouchers (
         id TEXT PRIMARY KEY NOT NULL, reference TEXT NOT NULL UNIQUE, code_hash TEXT NOT NULL UNIQUE,
         currency TEXT NOT NULL, amount_micros INTEGER NOT NULL, max_redemptions INTEGER NOT NULL,
@@ -106,7 +107,7 @@ struct StoredVoucher {
     hash: String,
 }
 const SELECT: &str = "SELECT id,reference,currency,amount_micros,max_redemptions,redeemed_count,expires_at,revoked_at,code_hash FROM wallet_vouchers";
-fn voucher_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredVoucher> {
+fn voucher_row(row: &Row<'_>) -> rusqlite::Result<StoredVoucher> {
     let id: String = row.get(0)?;
     let reference: String = row.get(1)?;
     let currency: String = row.get(2)?;
@@ -146,7 +147,7 @@ fn voucher_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredVoucher> {
         hash,
     })
 }
-fn redemption_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Redemption> {
+fn redemption_row(row: &Row<'_>) -> rusqlite::Result<Redemption> {
     let id: String = row.get(0)?;
     let voucher_id: String = row.get(1)?;
     let amount: i64 = row.get(2)?;

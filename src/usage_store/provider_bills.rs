@@ -1,5 +1,6 @@
 use super::Store;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use super::database::{Queries, Row};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -61,7 +62,7 @@ pub struct ProviderBillDetail {
     pub lines: Vec<ProviderBillLine>,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE provider_bills (id TEXT PRIMARY KEY NOT NULL,upstream TEXT NOT NULL,reference TEXT NOT NULL,currency TEXT NOT NULL,imported_at INTEGER NOT NULL,line_count INTEGER NOT NULL,payload_hash BLOB NOT NULL,UNIQUE(upstream,reference), UNIQUE(id,upstream));
 CREATE TABLE provider_bill_lines (bill_id TEXT NOT NULL,upstream TEXT NOT NULL,id TEXT NOT NULL,request_id TEXT,attempt_index INTEGER,actual_micros INTEGER NOT NULL,PRIMARY KEY(bill_id,id),FOREIGN KEY(bill_id,upstream) REFERENCES provider_bills(id,upstream));
 CREATE UNIQUE INDEX provider_bill_attempt ON provider_bill_lines(upstream,request_id,attempt_index) WHERE request_id IS NOT NULL AND attempt_index IS NOT NULL;
@@ -90,7 +91,7 @@ fn currency(s: &str) -> bool {
 }
 type BillRow = (String, String, String, String, i64, i64);
 
-fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillRow> {
+fn summary(row: &Row<'_>) -> rusqlite::Result<BillRow> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -204,7 +205,7 @@ impl Store {
         }
         let upstream = upstream.map(str::to_owned);
         let connection = Arc::clone(&self.connection);
-        tokio::task::spawn_blocking(move || {let db=connection.lock().map_err(|_|ProviderBillError::Unavailable)?;let mut stmt=db.prepare("SELECT id,upstream,reference,currency,imported_at,line_count FROM provider_bills WHERE (?1 IS NULL OR upstream=?1) ORDER BY imported_at DESC,id DESC LIMIT ?2").map_err(sql)?;let rows=stmt.query_map(params![upstream,limit as i64],summary).map_err(sql)?;let mut out=Vec::new();for row in rows {out.push(decode(row.map_err(sql)?)?);}Ok(out)}).await.map_err(|_|ProviderBillError::Unavailable)?
+        tokio::task::spawn_blocking(move || {let db=connection.lock().map_err(|_|ProviderBillError::Unavailable)?;let mut stmt=db.prepare("SELECT id,upstream,reference,currency,imported_at,line_count FROM provider_bills WHERE (CAST(?1 AS TEXT) IS NULL OR upstream=?1) ORDER BY imported_at DESC,id DESC LIMIT ?2").map_err(sql)?;let rows=stmt.query_map(params![upstream,limit as i64],summary).map_err(sql)?;let mut out=Vec::new();for row in rows {out.push(decode(row.map_err(sql)?)?);}Ok(out)}).await.map_err(|_|ProviderBillError::Unavailable)?
     }
     pub async fn provider_bill(&self, id: &str) -> Result<ProviderBillDetail, ProviderBillError> {
         if !name(id) {

@@ -1,8 +1,9 @@
+use super::database::{Queries, Transaction};
 use super::{
     Store,
     wallet::{self, Posting},
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -61,7 +62,7 @@ fn db_error(e: rusqlite::Error) -> ReferralError {
         _ => ReferralError::Unavailable,
     }
 }
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE wallet_referral_codes (
         code TEXT PRIMARY KEY NOT NULL, caller TEXT NOT NULL, currency TEXT NOT NULL, UNIQUE(caller,currency)
     );
@@ -105,7 +106,7 @@ fn status(
     if invalid {
         return Err(ReferralError::Unavailable);
     }
-    let (credited,total):(i64,i64)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(reward_micros),0) FROM wallet_referral_rewards WHERE inviter=?1 AND currency=?2 AND active=1",params![caller,currency],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|ReferralError::Unavailable)?;
+    let (credited,total):(i64,i64)=tx.query_row("SELECT COUNT(*),CAST(COALESCE(SUM(reward_micros),0) AS BIGINT) FROM wallet_referral_rewards WHERE inviter=?1 AND currency=?2 AND active=1",params![caller,currency],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|ReferralError::Unavailable)?;
     Ok(ReferralStatus {
         code,
         bound,
@@ -217,7 +218,7 @@ fn net_payment(tx: &Transaction<'_>, order_id: &str) -> Result<(String, String, 
     if invalid {
         return Err(());
     }
-    let refunded:i64=tx.query_row("SELECT COALESCE(SUM(amount_micros),0) FROM wallet_refunds WHERE order_id=?1 AND state='succeeded'",[order_id],|r|r.get(0)).map_err(|_|())?;
+    let refunded:i64=tx.query_row("SELECT CAST(COALESCE(SUM(amount_micros),0) AS BIGINT) FROM wallet_refunds WHERE order_id=?1 AND state='succeeded'",[order_id],|r|r.get(0)).map_err(|_|())?;
     let net = gross.checked_sub(refunded).filter(|v| *v >= 0).ok_or(())?;
     Ok((caller, currency, net))
 }

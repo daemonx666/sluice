@@ -1,5 +1,6 @@
+use super::database::{Queries, Transaction};
 use super::{Store, TeamRole};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -85,7 +86,7 @@ fn database(error: rusqlite::Error) -> IdentityError {
         _ => IdentityError::Unavailable,
     }
 }
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE identity_teams (
         id TEXT PRIMARY KEY NOT NULL, revoked_at INTEGER
     );
@@ -132,10 +133,7 @@ fn active_parent(tx: &Transaction<'_>, team: &str, member: &str) -> Result<(), I
     }
     Ok(())
 }
-fn owner(
-    tx: &rusqlite::Connection,
-    caller: &str,
-) -> Result<Option<(IdentityOwner, bool)>, IdentityError> {
+fn owner(tx: &impl Queries, caller: &str) -> Result<Option<(IdentityOwner, bool)>, IdentityError> {
     type Row = (
         String,
         String,
@@ -166,6 +164,10 @@ fn owner(
         && read_time(member_rev)?.is_none();
     Ok(Some((IdentityOwner { team, member }, allowed)))
 }
+pub(super) fn caller_allowed(db: &impl Queries, caller: &str) -> Result<bool, IdentityError> {
+    Ok(owner(db, caller)?.is_none_or(|(_, allowed)| allowed))
+}
+
 pub(super) fn create_member(
     tx: &Transaction<'_>,
     team: &str,
@@ -249,9 +251,11 @@ impl Store {
             .connection
             .lock()
             .map_err(|_| "identity store unavailable".to_string())?;
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM identity_keys)", [], |r| {
-            r.get(0)
-        })
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_keys)",
+            rusqlite::params![],
+            |r| r.get(0),
+        )
         .map_err(|_| "identity store unavailable".into())
     }
     pub async fn identity_allows(&self, caller: &str) -> Result<bool, IdentityError> {
@@ -262,7 +266,7 @@ impl Store {
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
             let conn = connection.lock().map_err(|_| IdentityError::Unavailable)?;
-            Ok(owner(&conn, &caller)?.is_none_or(|(_, allowed)| allowed))
+            caller_allowed(&*conn, &caller)
         })
         .await
         .map_err(|_| IdentityError::Unavailable)?
@@ -278,7 +282,7 @@ impl Store {
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
             let conn = connection.lock().map_err(|_| IdentityError::Unavailable)?;
-            Ok(owner(&conn, &caller)?.map(|(value, _)| value))
+            Ok(owner(&*conn, &caller)?.map(|(value, _)| value))
         })
         .await
         .map_err(|_| IdentityError::Unavailable)?
@@ -305,7 +309,11 @@ impl Store {
                 };
             }
             let count: i64 = tx
-                .query_row("SELECT COUNT(*) FROM identity_teams", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM identity_teams",
+                    rusqlite::params![],
+                    |r| r.get(0),
+                )
                 .map_err(|_| IdentityError::Unavailable)?;
             if count >= MAX_TEAMS {
                 return Err(IdentityError::Conflict);
@@ -414,7 +422,7 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let conn=connection.lock().map_err(|_|IdentityError::Unavailable)?;
             let mut stmt=conn.prepare("SELECT t.id,t.revoked_at,(SELECT COUNT(*) FROM identity_members m WHERE m.team_id=t.id),(SELECT COUNT(*) FROM identity_keys k WHERE k.team_id=t.id) FROM identity_teams t ORDER BY t.id LIMIT 1025").map_err(|_|IdentityError::Unavailable)?;
-            let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).map_err(|_|IdentityError::Unavailable)?;
+            let rows=stmt.query_map(rusqlite::params![],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).map_err(|_|IdentityError::Unavailable)?;
             let mut result=Vec::new();
             for row in rows {
                 let (id,revoked,members,keys)=row.map_err(|_|IdentityError::Unavailable)?;

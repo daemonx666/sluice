@@ -1,5 +1,6 @@
+use super::database::{Queries, Row, Transaction};
 use super::{IdentityError, Store, valid_identity_caller, valid_identity_id};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -33,7 +34,7 @@ pub struct IssueKey {
     pub expires_at: u64,
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE UNIQUE INDEX identity_keys_ownership ON identity_keys(caller,team_id,member_id);
     CREATE TABLE identity_issued_keys (
         id TEXT PRIMARY KEY NOT NULL, caller TEXT NOT NULL, team_id TEXT NOT NULL, member_id TEXT NOT NULL,
@@ -63,7 +64,7 @@ fn authorize(tx: &Transaction<'_>, owner: &KeyOwner, now: i64) -> Result<(), Ide
     }
 }
 type KeyRow = (String, String, String, i64, i64, Option<i64>);
-fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
+fn row(r: &Row<'_>) -> rusqlite::Result<KeyRow> {
     Ok((
         r.get(0)?,
         r.get(1)?,
@@ -94,6 +95,18 @@ fn decode(
         revoked_at: revoked.map(|v| v as u64),
     })
 }
+pub(super) fn resolve_at(
+    db: &impl Queries,
+    digest: &[u8; 32],
+    now: i64,
+) -> Result<Option<String>, IdentityError> {
+    let caller:Option<String>=db.query_row("SELECT k.caller FROM identity_issued_keys k JOIN identity_keys c ON c.caller=k.caller AND c.team_id=k.team_id AND c.member_id=k.member_id JOIN identity_members m ON m.team_id=k.team_id AND m.id=k.member_id JOIN identity_teams t ON t.id=k.team_id WHERE k.digest=?1 AND k.expires_at>max(?2,unixepoch()) AND k.revoked_at IS NULL AND c.revoked_at IS NULL AND m.revoked_at IS NULL AND t.revoked_at IS NULL",params![digest.as_slice(),now],|r|r.get(0)).optional().map_err(sql)?;
+    if caller.as_ref().is_some_and(|s| !valid_identity_caller(s)) {
+        return Err(IdentityError::Unavailable);
+    }
+    Ok(caller)
+}
+
 impl Store {
     pub async fn member_key_callers(&self, owner: &KeyOwner) -> Result<Vec<String>, IdentityError> {
         let now = valid_owner(owner)?;
@@ -193,9 +206,10 @@ impl Store {
         }
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
-            let db=connection.lock().map_err(|_|IdentityError::Unavailable)?;
-            let caller:Option<String>=db.query_row("SELECT k.caller FROM identity_issued_keys k JOIN identity_keys c ON c.caller=k.caller AND c.team_id=k.team_id AND c.member_id=k.member_id JOIN identity_members m ON m.team_id=k.team_id AND m.id=k.member_id JOIN identity_teams t ON t.id=k.team_id WHERE k.digest=?1 AND k.expires_at>max(?2,unixepoch()) AND k.revoked_at IS NULL AND c.revoked_at IS NULL AND m.revoked_at IS NULL AND t.revoked_at IS NULL",params![digest.as_slice(),now],|r|r.get(0)).optional().map_err(sql)?;
-            if caller.as_ref().is_some_and(|s|!valid_identity_caller(s)){return Err(IdentityError::Unavailable);} Ok(caller)
-        }).await.map_err(|_|IdentityError::Unavailable)?
+            let db = connection.lock().map_err(|_| IdentityError::Unavailable)?;
+            resolve_at(&*db, &digest, now)
+        })
+        .await
+        .map_err(|_| IdentityError::Unavailable)?
     }
 }

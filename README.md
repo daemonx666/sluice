@@ -649,6 +649,26 @@ sh scripts/package-macos-desktop.sh ./target/release/sluice ./Sluice.app "$PWD/s
 
 应用包引用配置文件的原路径，从配置所在目录启动。配置使用的 Key 由启动环境提供。打包产物为本地使用的未签名应用。
 
+## 跨主机共享账本
+
+[配置示例](examples/shared-postgres-usage.toml)使用一个可写 PostgreSQL 实例为多个网关共享钱包、预算、订阅、订单、退款、对账与团队身份。各节点使用同一个 PostgreSQL schema、Redis 命名空间和账本业务配置。为每个节点分配独立的 `node_id`。默认配置继续使用 SQLite。
+
+数据库连接字符串由 `SLUICE_USAGE_POSTGRES_URL` 提供。TCP 连接默认启用 TLS 并验证证书和主机名。仅在 IP 回环测试环境中可设置 `sslmode=disable`。应用账号需要读取、写入和初始化专用 schema 的权限。运维侧可以通过 `/readyz` 检查 Redis 与账本可用性。出站已登记而用量未确定的请求保留预留，Viewer 可通过 `GET /admin/v1/usage/pending?caller=app` 查阅并交给已有对账流程。库故障后的 PG 连接会尝试重新建立并核对账本标识。用量写入失败会触发准入保护，恢复服务前应对账并重启故障节点。
+
+### 从 SQLite 快照迁移
+
+在维护窗口暂停旧库写入、排空网关请求，然后用原部署配置生成独立的 SQLite 快照。准备空的 PostgreSQL schema、目标配置及新的 Redis 命名空间。迁移时保持目标网关停止。
+
+```bash
+SLUICE_CONFIG=/etc/sluice/sqlite.toml sluice backup /var/backups/sluice-snapshot
+SLUICE_CONFIG=/etc/sluice/postgres.toml sluice migrate-usage-postgres /var/backups/sluice-snapshot/usage.sqlite
+SLUICE_CONFIG=/etc/sluice/postgres.toml sluice serve
+```
+
+导入按需升级内存中的只读快照副本，且在一个 PostgreSQL 事务中恢复账本和幂等记录。相同快照可以重放。原 SQLite 文件保留作审计与离线检查。大数据库需按源快照体积预留迁移进程的内存并先做演练。切换后核对既有 Key、钱包余额、未结预留、历史订单及回调重放。新库接受写入后，以 PostgreSQL 的备份和变更日志作为恢复依据。
+
+Responses 上下文、Gemini 缓存和媒体制品沿用独立存储。采用跨主机网关时，这些有状态入口需要固定归属。PostgreSQL 的备份和恢复由数据库备份工具负责。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。

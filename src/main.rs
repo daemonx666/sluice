@@ -93,7 +93,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|settings| cluster::Cluster::new(settings.node_id.clone(), &source).map(Arc::new))
         .transpose()?;
-    let mut gateway = gateway::Gateway::new(config)?;
+    let mut gateway = tokio::task::spawn_blocking(move || {
+        gateway::Gateway::new(config).map_err(|error| error.to_string())
+    })
+    .await??;
     gateway.cluster = node;
     if gateway.management.is_some() {
         gateway.admin_state = Some(admin_state::AdminState::new(path.clone(), &source));
@@ -148,6 +151,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
+        .route("/admin/v1/usage/pending", get(admin_http::pending_usage))
         .route("/admin/v1/model-deployments", get(deployment_http::list))
         .route(
             "/admin/v1/model-deployments/{id}/{action}",
@@ -287,7 +291,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let app = member_keys_http::routes(app);
     let app = team_members_http::routes(app);
     let mut app = provider_bills_http::routes(app);
-    if state.uses_shared_local_usage() {
+    if state.uses_shared_usage() {
         app = app.layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             gateway::require_shared_usage,
@@ -326,7 +330,7 @@ async fn run_maintenance(
     args: &[std::ffi::OsString],
 ) -> Result<bool, String> {
     use std::path::Path;
-    let usage = "usage: sluice [serve | desktop [--no-open] | backup <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account> | oauth-authorize <upstream> <account>]";
+    let usage = "usage: sluice [serve | desktop [--no-open] | migrate-usage-postgres <sqlite-snapshot> | backup <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account> | oauth-authorize <upstream> <account>]";
     let (operation, databases) = match args {
         [] => return Ok(false),
         [command] if command == "serve" => return Ok(false),
@@ -357,6 +361,23 @@ async fn run_maintenance(
             println!(
                 "{}",
                 serde_json::json!({"operation":operation,"upstream":upstream,"account":account})
+            );
+            return Ok(true);
+        }
+        [command, source] if command == "migrate-usage-postgres" => {
+            let config = parse_config(&read_config_source(config_path)?)?;
+            let usage = config
+                .usage
+                .filter(usage_store::UsageConfig::postgres_enabled)
+                .ok_or("migration requires the PostgreSQL usage backend")?;
+            let source = std::path::PathBuf::from(source);
+            let rows =
+                tokio::task::spawn_blocking(move || usage_store::import_postgres(&usage, &source))
+                    .await
+                    .map_err(|_| "PostgreSQL migration worker unavailable")??;
+            println!(
+                "{}",
+                serde_json::json!({"operation":"migrate_usage_postgres","rows":rows})
             );
             return Ok(true);
         }

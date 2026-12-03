@@ -1,8 +1,9 @@
+use super::database::{Queries, Transaction};
 use super::{
     Store, UsageRecord,
     wallet::{self, Posting},
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -101,7 +102,7 @@ fn day(now: u64) -> Result<i64, BudgetError> {
     integer(now - now % DAY)
 }
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE budget_reservations (
         request_id TEXT PRIMARY KEY NOT NULL,
@@ -128,9 +129,9 @@ fn snapshot(
         return Err(BudgetError::Unavailable);
     }
     let (settled, held, count): (i64, i64, i64) = tx.query_row(
-        "SELECT COALESCE(SUM(CASE WHEN state = 'settled' AND day_start = ?3 THEN actual_micros ELSE 0 END),0),
-         COALESCE(SUM(CASE WHEN state = 'held' THEN held_micros ELSE 0 END),0),
-         COALESCE(SUM(CASE WHEN state = 'held' THEN 1 ELSE 0 END),0)
+        "SELECT CAST(COALESCE(SUM(CASE WHEN state = 'settled' AND day_start = ?3 THEN actual_micros ELSE 0 END),0) AS BIGINT),
+         CAST(COALESCE(SUM(CASE WHEN state = 'held' THEN held_micros ELSE 0 END),0) AS BIGINT),
+         CAST(COALESCE(SUM(CASE WHEN state = 'held' THEN 1 ELSE 0 END),0) AS BIGINT)
          FROM budget_reservations WHERE caller = ?1 AND currency = ?2", params![caller, currency, day],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).map_err(|_| BudgetError::Unavailable)?;
@@ -173,7 +174,7 @@ impl Store {
         let policy = policy.clone();
         tokio::task::spawn_blocking(move || {
             let mut conn = connection.lock().map_err(|_| BudgetError::Unavailable)?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| BudgetError::Unavailable)?;
+            let tx = conn.transaction_for_account(&caller, &currency).map_err(|_| BudgetError::Unavailable)?;
             let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM budget_reservations WHERE request_id=?1 UNION ALL SELECT 1 FROM usage_requests WHERE request_id=?1)", [&request_id], |r| r.get(0)).map_err(|_| BudgetError::Unavailable)?;
             if exists { return Err(BudgetError::Conflict); }
             let subscription_id = required_alias.as_deref().map(|alias|super::subscriptions::authorize(&tx,&caller,&currency,alias,now)).transpose()?;

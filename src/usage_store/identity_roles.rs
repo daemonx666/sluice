@@ -1,9 +1,10 @@
+use super::database::{Queries, Transaction};
 use super::{IdentityError, KeyOwner, Store, valid_identity_id};
 use super::{
     identity::{MAX_MEMBERS, create_member, revoke_member},
     identity_login::issue_invitation,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -35,7 +36,7 @@ pub struct TeamMemberView {
     pub role: TeamRole,
     pub revoked_at: Option<u64>,
 }
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE identity_members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'; ALTER TABLE identity_login_sessions ADD COLUMN assurance BLOB;")
 }
 fn sql(_: rusqlite::Error) -> IdentityError {

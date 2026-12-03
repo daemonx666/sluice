@@ -1,6 +1,7 @@
 use super::Store;
+use super::database::{Queries, Row, Transaction};
 use crate::admin_http::Role;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -83,7 +84,7 @@ fn read_role(value: &str) -> rusqlite::Result<Role> {
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
-pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("CREATE TABLE extensions (
         id TEXT PRIMARY KEY NOT NULL, active_version TEXT, previous_version TEXT, generation INTEGER NOT NULL
     );
@@ -102,7 +103,7 @@ fn db_error(error: rusqlite::Error) -> ExtensionError {
         _ => ExtensionError::Unavailable,
     }
 }
-fn version_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionVersion> {
+fn version_row(row: &Row<'_>) -> rusqlite::Result<ExtensionVersion> {
     let id: String = row.get(0)?;
     let version: String = row.get(1)?;
     let endpoint: String = row.get(2)?;
@@ -200,9 +201,9 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let mut conn=connection.lock().map_err(|_|ExtensionError::Unavailable)?;
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_|ExtensionError::Unavailable)?;
-            let inserted = tx.execute("INSERT OR IGNORE INTO extensions(id,active_version,previous_version,generation) VALUES (?1,NULL,NULL,0)",[&id]).map_err(db_error)?;
+            let inserted = tx.execute("INSERT INTO extensions(id,active_version,previous_version,generation) VALUES (?1,NULL,NULL,0) ON CONFLICT DO NOTHING",[&id]).map_err(db_error)?;
             if inserted != 0 {
-                let count:i64 = tx.query_row("SELECT COUNT(*) FROM extensions", [], |row| row.get(0)).map_err(db_error)?;
+                let count:i64 = tx.query_row("SELECT COUNT(*) FROM extensions", rusqlite::params![], |row| row.get(0)).map_err(db_error)?;
                 if count > 4096 { return Err(ExtensionError::Conflict); }
             }
             let existing=tx.query_row("SELECT extension_id,version,endpoint,role FROM extension_versions WHERE extension_id=?1 AND version=?2",params![id,version],version_row).optional().map_err(|_|ExtensionError::Unavailable)?;
@@ -235,7 +236,7 @@ impl Store {
                     .prepare("SELECT id FROM extensions ORDER BY id ASC LIMIT 4097")
                     .map_err(|_| ExtensionError::Unavailable)?;
                 let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(0))
+                    .query_map(rusqlite::params![], |r| r.get::<_, String>(0))
                     .map_err(|_| ExtensionError::Unavailable)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(|_| ExtensionError::Unavailable)?
