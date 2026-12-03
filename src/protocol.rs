@@ -7,6 +7,7 @@ pub enum Operation {
     Embeddings,
     Rerank,
     Moderations,
+    SystemOne,
     ImageGenerate,
     ImageEdit,
     Speech,
@@ -44,6 +45,7 @@ impl Operation {
             Self::Chat
                 | Self::Embeddings
                 | Self::Rerank
+                | Self::SystemOne
                 | Self::ImageGenerate
                 | Self::ImageEdit
                 | Self::Speech
@@ -130,6 +132,7 @@ impl Operation {
             Self::Embeddings => Protocol::Embeddings,
             Self::Rerank => Protocol::Rerank,
             Self::Moderations => Protocol::Moderations,
+            Self::SystemOne => Protocol::SystemOne,
             Self::ImageGenerate => Protocol::Images,
             Self::ImageEdit => Protocol::ImageEdits,
             Self::Speech => Protocol::AudioSpeech,
@@ -200,6 +203,9 @@ impl Operation {
                 }
                 Self::Moderations => {
                     segments.push("moderations");
+                }
+                Self::SystemOne => {
+                    segments.push("systemone");
                 }
                 Self::ImageGenerate => {
                     segments.extend(["images", "generations"]);
@@ -310,6 +316,7 @@ impl Operation {
             | Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
+            | Self::SystemOne
             | Self::GeminiCacheDelete => match input.get("stream") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
                 _ => None,
@@ -603,6 +610,7 @@ impl Operation {
                     })
             }
             Self::Moderations => Self::moderation_inputs(body).is_some(),
+            Self::SystemOne => crate::system_one::valid_request(body),
             Self::GeminiCacheCreate => body.as_object().is_some_and(|object| {
                 !object.contains_key("name")
                     && expiration(body, false)
@@ -670,7 +678,7 @@ impl Operation {
                     object.remove("model");
                 }
             }
-            Protocol::Moderations => {
+            Protocol::SystemOne | Protocol::Moderations => {
                 if let Some(object) = body.as_object_mut() {
                     object.remove("stream");
                     object.insert("model".into(), Value::String(model.to_owned()));
@@ -722,6 +730,7 @@ impl Operation {
             }
             Self::BedrockCountTokens => object.get("inputTokens").and_then(Value::as_u64).is_some(),
             Self::BedrockInvoke => true,
+            Self::SystemOne => crate::system_one::valid_reply(value),
             Self::Moderations => {
                 object
                     .get("results")
@@ -1000,6 +1009,7 @@ impl Operation {
             | Self::BedrockInvoke
             | Self::BedrockInvokeStream => None,
             Self::Moderations => None,
+            Self::SystemOne => value.get("usage"),
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -1039,6 +1049,7 @@ impl Operation {
                 return None;
             }
             Self::Moderations => return None,
+            Self::SystemOne => (number("input_tokens"), number("output_tokens"), None),
             Self::GeminiCacheCreate
             | Self::GeminiCacheGet
             | Self::GeminiCacheUpdate
@@ -1121,6 +1132,7 @@ impl Operation {
             | Protocol::VideoJobs
             | Protocol::Realtime
             | Protocol::Moderations
+            | Protocol::SystemOne
             | Protocol::BedrockConverse
             | Protocol::BedrockInvoke => None,
         };
@@ -1223,6 +1235,7 @@ impl Operation {
             | Self::BedrockConverse
             | Self::BedrockConverseStream
             | Self::BedrockCountTokens
+            | Self::SystemOne
             | Self::BedrockInvoke
             | Self::BedrockInvokeStream
             | Self::GeminiCacheCreate

@@ -34,6 +34,12 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 Grok Voice 复用 `/v1/realtime?model=grok-voice`。设置 `binary_audio = true` 后，带音频能力的模型可传递双向 WebSocket 二进制帧。函数完成事件按当前连接登记调用 ID，客户端可提交该调用的结果。网关记录连接耗时及上游返回的可识别用量。按音频时长收费的供应商仍使用账单对账。[完整配置](examples/grok-voice.toml) · [Grok Speech to Speech](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech)
 
+Grok 的 `X-Grok-Conv-Id` 可以作为 Chat Completions 和 Responses 的缓存键输入。请求体里的 `prompt_cache_key` 优先，上游只接收按调用方、路由和工具定义隔离后的缓存键。[Grok Prompt Caching](https://docs.grok.com/developers/advanced-api-usage/prompt-caching)
+
+### TypeSafe System One
+
+`POST /v1/systemone` 接受调用方授权的模型别名、`state` 与 `questions`。支持同一请求混合 `noul`、`choice` 与 `score` 文本问题。网关校验答复与原问题的键、类型和选项，直接返回原生结果。上游返回的输入与输出 Token 进入账本。[完整配置](examples/system-one.toml) · [TypeSafe OpenAPI](https://api.typesafe.ai/openapi.json)
+
 ### Amazon Bedrock Converse
 
 通过 `POST /v1/bedrock/converse`、`POST /v1/bedrock/converse-stream` 或 `POST /v1/bedrock/count-tokens` 调用。客户端使用 Sluice Bearer Key，在 AWS JSON 请求体中加上 `model` 别名。计数使用 `input.converse`。网关使用映射后的模型 ID 或推理配置 ARN 构造路径，并用上游账号执行 SigV4 签名。能力声明为 `bedrock_converse`，按模型选择工具、流式和内联媒体类型。上游 IAM 角色应仅授予所需的模型调用权限。[配置示例](examples/bedrock.toml) · [AWS Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) · [AWS CountTokens](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html)

@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from gateway_e2e import BINARY, CALLER, ROOT, free_port
 
+SYSTEM_KEY = "system-one-private-key"
 KEYS = {"responses": "response-upstream-key", "messages": "messages-upstream-key", "gemini": "gemini-upstream-key"}
 ALIASES = {"responses": "response-alias", "messages": "message-alias", "gemini": "gemini-alias"}
 MODELS = {"responses": "response-real", "messages": "message-real", "gemini": "gemini-real"}
@@ -52,6 +53,7 @@ class NativeProtocols(unittest.TestCase):
         upstream_port = self.server.server_address[1]
         config = f'''listen = "127.0.0.1:{self.port}"
 [models]
+decision-alias = [{{ upstream = "typesafe", model = "decision-real" }}]
 response-alias = [{{ upstream = "responses", model = "response-real" }}]
 message-alias = [{{ upstream = "messages", model = "message-real" }}]
 gemini-alias = [{{ upstream = "gemini", model = "gemini-real" }}]
@@ -82,9 +84,16 @@ protocols = ["gemini"]
 inputs = ["text"]
 tools = true
 streaming = true
+[upstreams.typesafe]
+base_url = "http://127.0.0.1:{upstream_port}/v1"
+[upstreams.typesafe.accounts]
+a = "TYPE_SAFE_TEST_KEY"
+[upstreams.typesafe.models.decision-real]
+protocols = ["system_one"]
+inputs = ["text"]
 [callers.team]
 key_env = "NATIVE_CALLER_KEY"
-models = ["response-alias", "message-alias", "gemini-alias"]
+models = ["decision-alias", "response-alias", "message-alias", "gemini-alias"]
 [traffic.models.limited-alias]
 requests_per_minute = 1
 '''
@@ -98,7 +107,7 @@ requests_per_minute = 1
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), NATIVE_CALLER_KEY=CALLER,
                    NATIVE_RESPONSES_KEY=KEYS["responses"], NATIVE_MESSAGES_KEY=KEYS["messages"],
-                   NATIVE_GEMINI_KEY=KEYS["gemini"])
+                   NATIVE_GEMINI_KEY=KEYS["gemini"], TYPE_SAFE_TEST_KEY=SYSTEM_KEY)
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
         self.addCleanup(self.stop_process)
         deadline = time.monotonic() + 10
@@ -198,6 +207,57 @@ requests_per_minute = 1
                     self.assertEqual(outgoing.get("anthropic-version"), "2023-06-01")
                 audit = self.completed(headers["x-request-id"])
                 self.assertEqual((audit.get("prompt_tokens"), audit.get("completion_tokens"), audit.get("total_tokens")), (3, 2, 5))
+
+    def test_system_one_preserves_typed_answers_and_accounts_for_usage(self):
+        request = {"model": "decision-alias", "state": {"message": "synthetic duplicate invoice"},
+                   "questions": {
+                       "billing": {"type": "noul", "instructions": "Is this billing?"},
+                       "tone": {"type": "choice", "criteria": {"calm": "neutral", "firm": "direct"}},
+                       "urgency": {"type": "score", "criteria": ["later", "today"]},
+                   }}
+        answers = {"billing": {"type": "noul", "noul": 0.8},
+                   "tone": {"type": "choice", "choice": "calm", "confidence": 0.9, "probabilities": {"calm": 0.9}},
+                   "urgency": {"type": "score", "score": 2, "confidence": 0.7,
+                               "legend": {"1": "later", "2": "today"}, "probabilities": {"2": 0.7}}}
+        self.reply({"model": "decision-real", "answers": answers, "usage": {"input_tokens": 12, "output_tokens": 3}})
+        status, headers, raw = self.request("/v1/systemone", request)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["model"], "decision-alias")
+        self.assertEqual(json.loads(raw)["answers"], answers)
+        upstream, auth, forwarded = self.calls()[-1]
+        self.assertEqual(upstream, "/v1/systemone")
+        self.assertEqual(auth["authorization"], "Bearer " + SYSTEM_KEY)
+        self.assertEqual(forwarded, {**request, "model": "decision-real"})
+        audit = self.completed(headers["x-request-id"])
+        self.assertEqual((audit["prompt_tokens"], audit["completion_tokens"], audit["total_tokens"]), (12, 3, 15))
+
+        self.reply({"model": "decision-real", "answers": answers})
+        status, headers, raw = self.request("/v1/systemone", request)
+        self.assertEqual(status, 200, raw)
+        audit = self.completed(headers["x-request-id"])
+        self.assertIsNone(audit.get("prompt_tokens"))
+        self.assertIsNone(audit.get("completion_tokens"))
+
+    def test_system_one_rejects_unsupported_requests_and_mismatched_answers(self):
+        request = {"model": "decision-alias", "state": ["example"],
+                   "questions": {"question": {"type": "noul"}}}
+        for patch in ({"stream": True}, {"questions": {}}, {"state": 5}, {"assets": []},
+                      {"questions": {"question": {"type": "box", "criteria": ["text"]}}}):
+            with self.subTest(patch=patch):
+                before = len(self.calls())
+                status, _, raw = self.request("/v1/systemone", {**request, **patch})
+                self.assertEqual(status, 400, raw)
+                self.assertEqual(len(self.calls()), before)
+        for answers in ({"different": {"type": "noul", "noul": 0.8}},
+                        {"question": {"type": "score", "score": 1, "confidence": 1,
+                                      "legend": {}, "probabilities": {}}}):
+            self.reply({"model": "decision-real", "answers": answers})
+            status, _, raw = self.request("/v1/systemone", request)
+            self.assertEqual(status, 502, raw)
+        self.reply({"detail": [{"msg": "private-validation-input"}]}, status=422)
+        status, _, raw = self.request("/v1/systemone", request)
+        self.assertEqual(status, 422, raw)
+        self.assertNotIn(b"private-validation-input", raw)
 
     def test_count_endpoints_and_default_anthropic_version(self):
         cases = [

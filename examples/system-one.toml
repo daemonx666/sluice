@@ -1,0 +1,16 @@
+listen = "127.0.0.1:8080"
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["system-one"]
+
+[models]
+system-one = [{ upstream = "typesafe", model = "jev-latest" }]
+
+[upstreams.typesafe]
+base_url = "https://api.typesafe.ai/v1"
+accounts = { primary = "TYPESAFE_API_KEY" }
+
+[upstreams.typesafe.models.jev-latest]
+protocols = ["system_one"]
+inputs = ["text"]

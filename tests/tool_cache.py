@@ -31,6 +31,7 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with self.server.lock:
             self.server.calls.append((self.path, self.headers.get("Authorization"), body))
+            self.server.received_conv_headers.append(self.headers.get("x-grok-conv-id"))
         if self.path.endswith("/chat/completions"):
             result = {"id": "chat_local", "object": "chat.completion", "created": 1, "model": body["model"],
                       "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
@@ -58,6 +59,7 @@ class ToolCache(unittest.TestCase):
         self.server.daemon_threads = True
         self.server.lock = threading.Lock()
         self.server.calls = []
+        self.server.received_conv_headers = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.stop_server)
         self.port = free_port()
@@ -142,9 +144,11 @@ models = ["single", "other", "accounts", "upstreams", "converted"]
                 self.proc.kill()
                 self.proc.wait(timeout=3)
 
-    def request(self, method, path, body=None, key=CALLER_A):
+    def request(self, method, path, body=None, key=CALLER_A, *, extra_headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {} if key is None else {"Authorization": "Bearer " + key}
+        if extra_headers:
+            headers.update(extra_headers)
         payload = None if body is None else json.dumps(body).encode()
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -242,6 +246,29 @@ models = ["single", "other", "accounts", "upstreams", "converted"]
                     status, _ = self.make(protocol, prompt_cache_key=invalid)
                     self.assertEqual(status, 400)
                     self.assertEqual(len(self.calls()), before)
+
+    def test_grok_header_uses_the_existing_scope_and_body_key_precedence(self):
+        path = "/v1/responses"
+        body = {"model": "single", "input": "hello", "store": False, "tools": RESP_TOOLS}
+        public_key, _ = self.scoped(protocol="responses", tools=RESP_TOOLS)
+        headers = {"X-Grok-Conv-Id": USER_KEY}
+        result, raw = self.request("POST", path, body, extra_headers=headers)
+        self.assertEqual(result, 200, raw)
+        self.assertEqual(self.calls()[-1][2]["prompt_cache_key"], public_key)
+        self.assertEqual(self.calls()[-1][2]["tools"], RESP_TOOLS)
+        result, raw = self.request("POST", path, body, CALLER_B, extra_headers=headers)
+        self.assertEqual(result, 200, raw)
+        self.assertNotEqual(self.calls()[-1][2]["prompt_cache_key"], public_key)
+        preferred, _ = self.scoped(protocol="responses", tools=RESP_TOOLS)
+        result, raw = self.request("POST", path, {**body, "prompt_cache_key": USER_KEY},
+                                   extra_headers={"x-grok-conv-id": "different-conversation"})
+        self.assertEqual(result, 200, raw)
+        self.assertEqual(self.calls()[-1][2]["prompt_cache_key"], preferred)
+        self.assertEqual(set(self.server.received_conv_headers), {None})
+        before = len(self.calls())
+        result, _ = self.request("POST", path, body, extra_headers={"x-grok-conv-id": "x" * 65})
+        self.assertEqual(result, 400)
+        self.assertEqual(len(self.calls()), before)
 
     def test_chat_to_responses_conversion_passes_scoped_key(self):
         first, result = self.scoped(alias="converted", tools=CHAT_TOOLS)

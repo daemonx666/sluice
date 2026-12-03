@@ -9,6 +9,7 @@ pub enum Protocol {
     Embeddings,
     Rerank,
     Moderations,
+    SystemOne,
     Images,
     ImageEdits,
     AudioSpeech,
@@ -32,6 +33,7 @@ impl Protocol {
             Self::Embeddings => "embeddings",
             Self::Rerank => "rerank",
             Self::Moderations => "moderations",
+            Self::SystemOne => "system_one",
             Self::Images => "images",
             Self::ImageEdits => "image_edits",
             Self::AudioSpeech => "audio_speech",
@@ -182,6 +184,7 @@ impl Requirements {
                             | Protocol::VideoJobs
                             | Protocol::Realtime
                             | Protocol::Moderations
+                            | Protocol::SystemOne
                             | Protocol::BedrockConverse => false,
                         };
                         if !supported {
@@ -193,7 +196,11 @@ impl Requirements {
             }
         }
         match protocol {
-            Protocol::Embeddings | Protocol::Rerank | Protocol::Images | Protocol::AudioSpeech => {
+            Protocol::Embeddings
+            | Protocol::Rerank
+            | Protocol::Images
+            | Protocol::AudioSpeech
+            | Protocol::SystemOne => {
                 result.inputs.insert(Input::Text);
             }
             Protocol::ImageEdits => {

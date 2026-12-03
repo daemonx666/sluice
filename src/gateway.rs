@@ -523,6 +523,10 @@ pub async fn messages_count(State(g): State<Arc<Gateway>>, req: Request) -> Resp
     forward(&g, req, Operation::MessagesCount, None).await
 }
 
+pub async fn system_one(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    forward(&g, req, Operation::SystemOne, None).await
+}
+
 pub async fn bedrock_converse(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::BedrockConverse, None).await
 }
@@ -607,6 +611,7 @@ async fn forward(
         Ok(value) => value.map(str::to_owned),
         Err(()) => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_session_id"),
     };
+    let header_cache_key = PromptCacheKey::from_grok_header(operation, req.headers());
     let job_store = if operation.is_job() {
         match &g.media_jobs {
             Some(store) => Some(store),
@@ -953,9 +958,16 @@ async fn forward(
         } else {
             None
         };
+    let system_answers = (operation == Operation::SystemOne)
+        .then(|| crate::system_one::ExpectedAnswers::from_request(&input));
     let mut context = ResponseContext::new(previous, writable_store);
     context.lease = lease;
-    let prompt_cache_key = match PromptCacheKey::take(operation, &mut input) {
+    let cache_key =
+        PromptCacheKey::take(operation, &mut input).and_then(|body_key| match body_key {
+            Some(key) => Ok(Some(key)),
+            None => header_cache_key,
+        });
+    let prompt_cache_key = match cache_key {
         Ok(key) => key,
         Err(()) => {
             return reject(
@@ -1434,6 +1446,7 @@ async fn forward(
                         transcript_type,
                         job_reply,
                         cache_reply,
+                        system_answers,
                         include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
                     },
                     g.response_store.as_ref(),
@@ -1757,6 +1770,7 @@ struct ReplyTiming<'a> {
     transcript_type: Option<&'static str>,
     job_reply: Option<(&'a JobStore, StoredResponse)>,
     cache_reply: Option<(&'a ResponseStore, StoredResponse)>,
+    system_answers: Option<crate::system_one::ExpectedAnswers>,
     include_usage: bool,
 }
 
@@ -1777,6 +1791,7 @@ async fn complete(
         transcript_type,
         job_reply,
         cache_reply,
+        system_answers,
         include_usage,
     } = timing;
     if matches!(
@@ -2013,6 +2028,16 @@ async fn complete(
             Ok(body) => resource_result(audit, StatusCode::OK, body, "success"),
             Err((status, reason)) => reject(&mut audit, status, reason),
         };
+    }
+    if system_answers
+        .as_ref()
+        .is_some_and(|expected| !expected.matches(&value))
+    {
+        return reject(
+            &mut audit,
+            StatusCode::BAD_GATEWAY,
+            "system_one_answers_mismatch",
+        );
     }
     let upstream_usage = upstream_operation.usage(&value);
     if upstream_operation != operation {

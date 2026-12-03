@@ -47,6 +47,7 @@ mod stream;
 mod stripe;
 mod stripe_http;
 mod subscription_http;
+mod system_one;
 mod team_members_http;
 mod traffic;
 mod usage_http;
@@ -237,6 +238,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/v1/messages", post(gateway::messages))
         .route("/v1/messages/count_tokens", post(gateway::messages_count))
+        .route("/v1/systemone", post(gateway::system_one))
         .route("/v1/bedrock/converse", post(gateway::bedrock_converse))
         .route(
             "/v1/bedrock/model/{model}/invoke",
