@@ -15,6 +15,8 @@ pub struct AccountStatus {
     pub state: &'static str,
     pub probe: Option<&'static str>,
     pub models: Vec<String>,
+    pub model_sample_age_seconds: Option<u64>,
+    pub quota_remaining: Option<f64>,
 }
 
 impl Account {
@@ -28,6 +30,8 @@ impl Account {
             probe_version: 0,
             last_probe: None,
             models: Vec::new(),
+            model_sample_at: None,
+            quota_remaining: None,
             cooldown: None,
         }
     }
@@ -179,6 +183,10 @@ impl Routing {
                     state: status,
                     probe: account.last_probe,
                     models: account.models.clone(),
+                    model_sample_age_seconds: account
+                        .model_sample_at
+                        .map(|at| now.saturating_duration_since(at).as_secs()),
+                    quota_remaining: account.quota_remaining,
                 });
             }
         }
@@ -263,7 +271,9 @@ impl Routing {
             }
         };
         a.probe_version = a.probe_version.wrapping_add(1);
+        a.quota_remaining = remaining;
         if let Some(mut models) = models {
+            a.model_sample_at = Some(Instant::now());
             models.sort_unstable();
             if a.models != models {
                 tracing::info!(event="models_discovered",upstream=%c.upstream,account=%c.account,models=?models);

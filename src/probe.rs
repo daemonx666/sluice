@@ -32,6 +32,8 @@ pub struct ProbeConfig {
     pub models_path: String,
     #[serde(default)]
     pub quota_path: Option<String>,
+    #[serde(default)]
+    pub quota_remaining_pointer: Option<String>,
 }
 
 fn default_models_path() -> String {
@@ -48,8 +50,26 @@ impl ProbeConfig {
         {
             return Err("probe paths must be safe relative paths".into());
         }
+        if self
+            .quota_remaining_pointer
+            .as_deref()
+            .is_some_and(|pointer| self.quota_path.is_none() || !valid_quota_pointer(pointer))
+        {
+            return Err(
+                "quota_remaining_pointer requires quota_path and a valid JSON pointer".into(),
+            );
+        }
         Ok(())
     }
+}
+
+fn valid_quota_pointer(pointer: &str) -> bool {
+    pointer.starts_with('/')
+        && pointer.len() <= 512
+        && !pointer.chars().any(char::is_control)
+        && pointer
+            .match_indices('~')
+            .all(|(index, _)| matches!(pointer.as_bytes().get(index + 1), Some(b'0' | b'1')))
 }
 
 fn valid_path(path: &str) -> bool {
@@ -239,7 +259,7 @@ async fn probe(
             Err(ProbeResult::Temporary) => return ProbeResult::QuotaUnavailable { models },
             Err(result) => return result,
         };
-        match parse_quota(&body) {
+        match parse_quota(&body, config.quota_remaining_pointer.as_deref()) {
             Some(0.0) => return ProbeResult::Exhausted { models },
             Some(value) => Some(value),
             None => return ProbeResult::QuotaUnavailable { models },
@@ -378,8 +398,14 @@ fn parse_models(body: &[u8]) -> Option<Vec<String>> {
 struct Quota {
     remaining: f64,
 }
-fn parse_quota(body: &[u8]) -> Option<f64> {
-    let value = serde_json::from_slice::<Quota>(body).ok()?.remaining;
+fn parse_quota(body: &[u8], pointer: Option<&str>) -> Option<f64> {
+    let value = match pointer {
+        Some(pointer) => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()?
+            .pointer(pointer)?
+            .as_f64()?,
+        None => serde_json::from_slice::<Quota>(body).ok()?.remaining,
+    };
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
@@ -414,8 +440,18 @@ mod tests {
             Some(vec!["a".into(), "b".into()])
         );
         assert!(parse_models(br#"{"data":[{"id":""}]}"#).is_none());
-        assert_eq!(parse_quota(br#"{"remaining":0}"#), Some(0.0));
-        assert!(parse_quota(br#"{"remaining":-1}"#).is_none());
-        assert!(parse_quota(br#"{"remaining":"10"}"#).is_none());
+        assert_eq!(parse_quota(br#"{"remaining":0}"#, None), Some(0.0));
+        assert!(parse_quota(br#"{"remaining":-1}"#, None).is_none());
+        assert!(parse_quota(br#"{"remaining":"10"}"#, None).is_none());
+        assert!(valid_quota_pointer("/quota/balance~1credits"));
+        assert!(!valid_quota_pointer("/quota/~2"));
+        assert!(!valid_quota_pointer("quota/remaining"));
+        let nested = br#"{"quota":{"balance/credits":2.5,"string":"10"}}"#;
+        assert_eq!(
+            parse_quota(nested, Some("/quota/balance~1credits")),
+            Some(2.5)
+        );
+        assert!(parse_quota(nested, Some("/quota/string")).is_none());
+        assert!(parse_quota(nested, Some("/quota/missing")).is_none());
     }
 }

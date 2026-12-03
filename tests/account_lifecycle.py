@@ -20,6 +20,7 @@ OLD = "lifecycle-old-secret"
 NEW = "lifecycle-new-secret"
 BACKUP = "lifecycle-backup-secret"
 BACKUP2 = "lifecycle-backup2-secret"
+VIEWER = "lifecycle-viewer-secret"
 
 
 def free_port():
@@ -57,10 +58,13 @@ class Upstream(BaseHTTPRequestHandler):
         if action == "temporary":
             return self.respond(503, {"error": "temporary"})
         if self.path == "/v1/models":
-            return self.respond(200, {"data": [{"id": "discovered-model"}]})
+            models = [] if action == "empty_catalog" else [{"id": "discovered-model"}]
+            return self.respond(200, {"data": models})
         if self.path == "/v1/quota" and action == "quota_forbidden":
             return self.respond(401, {"error": "billing permission required"})
         if self.path == "/v1/quota":
+            if action in ("nested_quota", "empty_catalog"):
+                return self.respond(200, {"account": {"remaining": 2.5}})
             return self.respond(200, {"remaining": 0 if action == "exhausted" else 10})
         self.respond(404, {})
 
@@ -125,11 +129,18 @@ class AccountLifecycle(unittest.TestCase):
                 self.proc.kill()
                 self.proc.wait(timeout=3)
 
-    def config(self, enabled=True, probe=True, env_account=False):
+    def config(self, enabled=True, probe=True, env_account=False, management=False, quota_pointer=False):
         address = self.server.server_address[1]
         account = '"TEST_LIFECYCLE_OLD"' if env_account else (
             '{ enabled = ' + str(enabled).lower() + ', key_file = ' + json.dumps(str(self.key)) + ' }')
         probe_config = '\n[upstreams.primary.probe]\ninterval_secs = 1\nmodels_path = "models"\nquota_path = "quota"\n' if probe else ''
+        if quota_pointer:
+            probe_config += 'quota_remaining_pointer = "/account/remaining"\n'
+        management_config = '''
+[management.admins.viewer]
+role = "viewer"
+key_env = "TEST_LIFECYCLE_VIEWER"
+''' if management else ""
         return f'''listen = "127.0.0.1:{self.port}"
 [models]
 chat = [{{ upstream = "primary", model = "actual-model" }}]
@@ -144,12 +155,13 @@ accounts = {{ b = "TEST_LIFECYCLE_BACKUP", c = "TEST_LIFECYCLE_BACKUP2" }}
 [callers.test]
 key_env = "TEST_LIFECYCLE_CALLER"
 models = ["chat", "backup"]
-'''
+{management_config}'''
 
     def start(self, **options):
         self.config_path.write_text(self.config(**options))
         env = dict(os.environ, SLUICE_CONFIG=str(self.config_path), TEST_LIFECYCLE_OLD=OLD,
-                   TEST_LIFECYCLE_BACKUP=BACKUP, TEST_LIFECYCLE_BACKUP2=BACKUP2, TEST_LIFECYCLE_CALLER=CALLER)
+                   TEST_LIFECYCLE_BACKUP=BACKUP, TEST_LIFECYCLE_BACKUP2=BACKUP2, TEST_LIFECYCLE_CALLER=CALLER,
+                   TEST_LIFECYCLE_VIEWER=VIEWER)
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
         def ready():
             if self.proc.poll() is not None:
@@ -210,6 +222,47 @@ models = ["chat", "backup"]
         self.wait_for(lambda: any(r.get("upstream") == "primary" and r.get("account") == "a"
                                   and r.get("outcome") == outcome for r in self.records("account_probe")),
                       "probe " + outcome)
+
+    def test_admin_discovery_distinguishes_unobserved_empty_and_stale_samples(self):
+        self.state["probe"][OLD] = "temporary"
+        self.start(management=True, quota_pointer=True)
+        headers = {"Authorization": "Bearer " + VIEWER}
+
+        def snapshot():
+            status, result = self.request("GET", "/admin/v1/status", headers=headers)
+            self.assertEqual(status, 200, result)
+            data = json.loads(result)
+            discovery = {row["account"]: row for row in data["model_discovery"]}
+            accounts = {row["account"]: row for row in data["accounts"]}
+            return discovery, accounts
+
+        self.wait_probe("temporary")
+        discovery, accounts = snapshot()
+        self.assertEqual(discovery["a"]["state"], "unobserved")
+        self.assertIsNone(discovery["a"]["sample_age_seconds"])
+        self.assertEqual(discovery["a"]["configured_only"], [])
+        self.assertEqual(discovery["b"]["state"], "disabled")
+        self.assertIsNone(accounts["a"]["quota_remaining"])
+
+        self.state["probe"][OLD] = "nested_quota"
+        self.wait_for(lambda: snapshot()[0]["a"]["state"] == "fresh", "first valid sample")
+        discovery, accounts = snapshot()
+        self.assertEqual(discovery["a"]["discovered_only"], ["discovered-model"])
+        self.assertEqual(discovery["a"]["configured_only"], ["actual-model"])
+        self.assertEqual(accounts["a"]["quota_remaining"], 2.5)
+
+        self.state["probe"][OLD] = "empty_catalog"
+        self.wait_for(lambda: snapshot()[0]["a"]["discovered_only"] == [], "successful empty catalog")
+        discovery, _ = snapshot()
+        self.assertEqual(discovery["a"]["state"], "fresh")
+        self.assertIsNotNone(discovery["a"]["sample_age_seconds"])
+        self.assertEqual(discovery["a"]["configured_only"], ["actual-model"])
+
+        self.state["probe"][OLD] = "temporary"
+        self.wait_for(lambda: snapshot()[0]["a"]["state"] == "stale", "marked stale")
+        discovery, accounts = snapshot()
+        self.assertEqual(discovery["a"]["configured_only"], ["actual-model"])
+        self.assertIsNone(accounts["a"]["quota_remaining"])
 
     def test_disabled_account_has_no_probe_or_forward_and_can_be_enabled(self):
         self.start(enabled=False)

@@ -138,6 +138,31 @@ class AdminConsole(unittest.TestCase):
         self.assertEqual(self.path.read_text(), staged)
         self.assertEqual(errors, [])
 
+    def test_mobile_shows_model_discovery_and_remaining_quota(self):
+        page, errors = self.browser({"width": 390, "height": 844})
+
+        def status_route(route):
+            response = route.fetch()
+            data = response.json()
+            data["accounts"][0]["quota_remaining"] = 2.5
+            data["model_discovery"] = [{
+                "upstream": "provider", "account": "a", "state": "stale",
+                "sample_age_seconds": 98,
+                "discovered_only": ["new-model"], "configured_only": ["real-model"],
+            }]
+            route.fulfill(response=response, json=data)
+
+        page.route("**/admin/v1/status", status_route)
+        self.login(page, VIEWER)
+        expect(page.locator("#accounts")).to_contain_text("2.5")
+        discovery = page.locator("#model-discovery")
+        expect(discovery).to_be_visible()
+        expect(discovery.get_by_role("rowheader", name="provider / a")).to_be_visible()
+        expect(discovery.get_by_role("cell", name="上次样本")).to_be_visible()
+        expect(discovery).to_contain_text("new-model")
+        expect(discovery).to_contain_text("real-model")
+        self.assertEqual(errors, [])
+
     def test_cluster_nodes_and_config_drift_with_viewer_credentials(self):
         page, errors = self.browser()
         headers = {}

@@ -116,7 +116,8 @@ ttl_secs = 86400
 - Unix 部署通过进程管理器向 Sluice 主进程发送 SIGHUP。进程首先读取并验证整份配置和所有启用的凭证，再原子更新账号池。成功记录 `accounts_reloaded`，失败记录 `accounts_reload_failed` 并保留当前状态。更改监听地址、上游 URL、探测路径或调用方权限时需重启。Windows 可通过重启应用配置变更。
 - OAuth 需要已授权的 refresh token。客户端密钥可选；配置 confidential client 时使用 HTTP Basic。访问令牌缓存在内存，同一账号的并发请求共用一次刷新。会轮换 refresh token 的供应商应使用 Unix 绝对路径 `refresh_token_file`，由单个实例独占可写目录，通过 0600 临时文件原子替换。环境变量方式 `refresh_token_env` 的轮换结果仅保存在进程内。如果授权服务已消费旧令牌但在网络中断后无法取回新令牌，需要重新授权。令牌端点必须使用 HTTPS，loopback 可用 HTTP 做本地验收。[OAuth 刷新协议](https://datatracker.ietf.org/doc/html/rfc6749#section-6)
 - SigV4 按配置的区域、服务、HTTP 方法、路径和请求体签名，支持临时 AWS session token。上游仍需提供兼容的 Chat Completions 接口；例如通过启用 IAM 的 API Gateway 暴露该接口。[AWS IAM 调用授权](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-access-control-iam.html)
-- 仅配置了 `probe` 的上游会发出探测。每个启用账号使用自己的凭证 GET 模型列表（默认相对路径 `models`，读取 `data[].id`）。配置 `quota_path` 时再读取同源接口的 `{"remaining": 10}`，数值单位由供应商定义。余额为零时路由暂停选择该账号，继续探测，恢复正余额后重新可用。对于没有该格式接口的供应商，省略 `quota_path`。
+- 仅配置了 `probe` 的上游会发出探测。每个启用账号使用自己的凭证 GET 模型列表（默认相对路径 `models`，读取 `data[].id`）。配置 `quota_path` 时再读取同源接口的 `{"remaining": 10}`。嵌套响应可设置 `quota_remaining_pointer = "/account/remaining"` 提取非负数值，单位由供应商定义。余额为零时路由暂停选择该账号，继续探测，恢复正余额后重新可用。供应商无余额接口时可省略 `quota_path`。
+- 运维台比较账号探测到的模型与该上游的能力资料和路由目标，并显示最近余额。模型列表为空代表探测已成功，未采集状态单独显示。失败或过期时，差异标记为上次样本。差异仅供运维查阅。
 - 探测间隔可设 1–86400 秒，单次最多 10 秒，全进程最多 16 个探测并发。429 遵循已有账号级/上游级退避。临时连接错误、服务端错误和探测端点权限不足会标记探测异常，同时保留最后确认的配额状态。模型探测成功但配额接口缺少权限时，记录 `quota_unavailable` 并保留模型发现结果。模型发现记录进日志，发布别名及调用方权限仍由管理员配置。
 - `account_probe` 记录结果和剩余配额，`models_discovered` 记录模型列表变更，`account_alert` 标记异常/恢复转换。可由日志平台订阅这些事件；`/healthz` 用于服务进程探活。
 

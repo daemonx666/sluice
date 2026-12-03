@@ -9,7 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     sync::Arc,
     time::Duration,
@@ -212,6 +212,80 @@ fn state_error(id: &str, actor: &str, action: &'static str, err: AdminError) -> 
     error(id, status, code)
 }
 
+#[derive(Serialize)]
+struct ModelDiscovery<'a> {
+    upstream: &'a str,
+    account: &'a str,
+    state: &'static str,
+    sample_age_seconds: Option<u64>,
+    discovered_only: Vec<&'a str>,
+    configured_only: Vec<&'a str>,
+}
+
+fn model_discovery<'a>(
+    config: &'a crate::config::Config,
+    accounts: &'a [crate::routing::AccountStatus],
+) -> Vec<ModelDiscovery<'a>> {
+    let mut configured: BTreeMap<&str, BTreeSet<&str>> = config
+        .upstreams
+        .iter()
+        .map(|(name, upstream)| {
+            (
+                name.as_str(),
+                upstream.models.keys().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    for target in config.models.values().flatten() {
+        configured
+            .entry(&target.upstream)
+            .or_default()
+            .insert(&target.model);
+    }
+    accounts
+        .iter()
+        .map(|account| {
+            let upstream = account.upstream.as_str();
+            let interval = config.upstreams[upstream]
+                .probe
+                .as_ref()
+                .map(|probe| probe.interval_secs);
+            let recent_probe = matches!(
+                account.probe,
+                Some("healthy" | "exhausted" | "quota_unavailable")
+            );
+            let age = account.model_sample_age_seconds;
+            let state = match (interval, age) {
+                (None, _) => "disabled",
+                (_, None) => "unobserved",
+                (Some(interval), Some(age))
+                    if recent_probe
+                        && age <= interval.saturating_mul(2).saturating_add(10)
+                        && account.state != "rejected" =>
+                {
+                    "fresh"
+                }
+                _ => "stale",
+            };
+            let mut discovery = ModelDiscovery {
+                upstream,
+                account: &account.account,
+                state,
+                sample_age_seconds: age,
+                discovered_only: Vec::new(),
+                configured_only: Vec::new(),
+            };
+            if age.is_some() {
+                let seen: BTreeSet<&str> = account.models.iter().map(String::as_str).collect();
+                let configured = &configured[upstream];
+                discovery.discovered_only = seen.difference(configured).copied().collect();
+                discovery.configured_only = configured.difference(&seen).copied().collect();
+            }
+            discovery
+        })
+        .collect()
+}
+
 pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     let (actor, role) = match authenticate(&g, &headers, false, &id, "status") {
@@ -247,11 +321,12 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
         .map(|(id, caller)| json!({"id":id,"models":caller.models}))
         .collect();
     let accounts = g.routing.account_status();
+    let discovery = model_discovery(&g.config, &accounts);
     audit(&actor, "status", "success", &id);
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"cluster_enabled":g.cluster.is_some()}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
     )
 }
 

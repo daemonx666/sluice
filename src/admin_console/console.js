@@ -103,7 +103,14 @@ function render(data) {
   show("config-pending", data.config_pending);
   const unavailable = data.accounts.filter((account) => account.state !== "available").length;
   text("summary", `${data.accounts.length} 个账号 · ${unavailable} 个不可用`);
-  rows("#accounts", data.accounts, (a) => [a.account, a.upstream, a.state, a.probe, a.models.join("、")], 5);
+  rows("#accounts", data.accounts, (a) => [a.account, a.upstream, a.state, a.probe, a.quota_remaining, a.models.join("、")], 6);
+  const discovery = data.model_discovery.filter((account) => account.state !== "disabled");
+  const formats = { fresh: "已采集", stale: "上次样本", unobserved: "未采集" };
+  rows("#model-discovery", discovery, (account) => [
+    `${account.upstream} / ${account.account}`, formats[account.state],
+    account.discovered_only.join("、"), account.configured_only.join("、"),
+  ], 4);
+  show("model-discovery", discovery.length > 0);
   rows("#models", data.models, (m) => [m.alias, m.targets.map((t) => `${t.upstream} / ${t.model}`).join("、")], 2);
   rows("#callers", data.callers, (c) => [c.id, c.models.join("、")], 2);
   const select = byId("usage-caller");
@@ -157,7 +164,7 @@ byId("signout").addEventListener("click", () => {
   byId("config-form").reset();
   byId("usage-form").reset();
   byId("usage-caller").replaceChildren();
-  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody", "#cluster tbody"]) {
+  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody", "#cluster tbody", "#model-discovery tbody"]) {
     document.querySelector(selector).replaceChildren();
   }
   show("config-pending", false);

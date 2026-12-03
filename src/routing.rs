@@ -66,6 +66,8 @@ struct Account {
     probe_version: u64,
     last_probe: Option<&'static str>,
     models: Vec<String>,
+    model_sample_at: Option<Instant>,
+    quota_remaining: Option<f64>,
     cooldown: Option<Cooldown>,
 }
 
