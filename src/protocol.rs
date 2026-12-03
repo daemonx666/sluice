@@ -6,6 +6,8 @@ pub enum Operation {
     Chat,
     Responses,
     ResponsesCount,
+    ResponsesGet,
+    ResponsesDelete,
     Messages,
     MessagesCount,
     GeminiGenerate,
@@ -17,7 +19,9 @@ impl Operation {
     pub fn protocol(self) -> Protocol {
         match self {
             Self::Chat => Protocol::ChatCompletions,
-            Self::Responses | Self::ResponsesCount => Protocol::Responses,
+            Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
+                Protocol::Responses
+            }
             Self::Messages | Self::MessagesCount => Protocol::Messages,
             Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => Protocol::Gemini,
         }
@@ -34,6 +38,12 @@ impl Operation {
                 }
                 Self::Responses => {
                     segments.push("responses");
+                }
+                Self::ResponsesGet | Self::ResponsesDelete => {
+                    if model.is_empty() || matches!(model, "." | "..") {
+                        return None;
+                    }
+                    segments.extend(["responses", model]);
                 }
                 Self::ResponsesCount => {
                     segments.extend(["responses", "input_tokens"]);
@@ -120,7 +130,10 @@ impl Operation {
         }
         match self {
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
-            Self::Responses => object.get("output").is_some_and(Value::is_array),
+            Self::Responses | Self::ResponsesGet => {
+                object.get("output").is_some_and(Value::is_array)
+            }
+            Self::ResponsesDelete => object.get("deleted").and_then(Value::as_bool) == Some(true),
             Self::ResponsesCount => object.get("input_tokens").and_then(Value::as_u64).is_some(),
             Self::Messages => object.get("content").is_some_and(Value::is_array),
             Self::MessagesCount => object.get("input_tokens").and_then(Value::as_u64).is_some(),
@@ -159,9 +172,11 @@ impl Operation {
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
             Self::Chat => value.get("usage"),
-            Self::Responses | Self::ResponsesCount => value
-                .get("usage")
-                .or_else(|| value.pointer("/response/usage")),
+            Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
+                value
+                    .get("usage")
+                    .or_else(|| value.pointer("/response/usage"))
+            }
             Self::Messages | Self::MessagesCount => value
                 .get("usage")
                 .or_else(|| value.pointer("/message/usage")),
@@ -176,11 +191,13 @@ impl Operation {
                 number("completion_tokens"),
                 number("total_tokens"),
             ),
-            Self::Responses | Self::ResponsesCount => (
-                number("input_tokens"),
-                number("output_tokens"),
-                number("total_tokens"),
-            ),
+            Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
+                (
+                    number("input_tokens"),
+                    number("output_tokens"),
+                    number("total_tokens"),
+                )
+            }
             Self::Messages | Self::MessagesCount => {
                 let input = number("input_tokens")
                     .and_then(|n| n.checked_add(number("cache_creation_input_tokens").unwrap_or(0)))
@@ -268,9 +285,8 @@ impl Operation {
             }
         }
         match self {
-            Self::Responses | Self::ResponsesCount => {
-                present(body.get("previous_response_id"))
-                    || present(body.get("conversation"))
+            Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
+                present(body.get("conversation"))
                     || body.get("background") == Some(&Value::Bool(true))
                     || body.get("input").is_some_and(reference)
             }

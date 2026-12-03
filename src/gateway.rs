@@ -4,6 +4,8 @@ use crate::{
     capabilities::{Protocol, Requirements},
     config::Config,
     protocol::Operation,
+    response_context::{ResponseContext, ResponseLocks, valid_public_id},
+    response_store::ResponseStore,
     routing::{NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
     stream,
@@ -34,6 +36,8 @@ const FIRST: Duration = Duration::from_secs(10);
 pub struct Gateway {
     pub(crate) config: Config,
     auth: Auth,
+    response_store: Option<ResponseStore>,
+    response_locks: ResponseLocks,
     pub(crate) routing: Routing,
     pub(crate) client: reqwest::Client,
 }
@@ -41,6 +45,11 @@ pub struct Gateway {
 impl Gateway {
     pub fn new(config: Config) -> Result<Self, Box<dyn Error>> {
         let auth = Auth::load(&config)?;
+        let response_store = config
+            .response_store
+            .as_ref()
+            .map(ResponseStore::open)
+            .transpose()?;
         let routing = Routing::new(&config)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -50,6 +59,8 @@ impl Gateway {
         Ok(Self {
             config,
             auth,
+            response_store,
+            response_locks: ResponseLocks::default(),
             routing,
             client,
         })
@@ -185,6 +196,22 @@ pub async fn responses_count(State(g): State<Arc<Gateway>>, req: Request) -> Res
     forward(&g, req, Operation::ResponsesCount, None).await
 }
 
+pub async fn response_get(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::ResponsesGet, Some(&id)).await
+}
+
+pub async fn response_delete(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    forward(&g, req, Operation::ResponsesDelete, Some(&id)).await
+}
+
 pub async fn messages(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     forward(&g, req, Operation::Messages, None).await
 }
@@ -240,24 +267,92 @@ async fn forward(
         Ok(value) => value.map(str::to_owned),
         Err(()) => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_session_id"),
     };
-    let body = match timeout_at(deadline, to_bytes(req.into_body(), MAX_REQUEST_BYTES)).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => {
-            return reject(
-                &mut audit,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_body",
-            );
-        }
-        Err(_) => return reject(&mut audit, StatusCode::REQUEST_TIMEOUT, "request_timeout"),
-    };
-    let Ok(mut input) = serde_json::from_slice::<Value>(&body) else {
-        return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_json");
-    };
-    if !input.is_object() {
-        return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_json");
+    let resource = matches!(
+        operation,
+        Operation::ResponsesGet | Operation::ResponsesDelete
+    );
+    if resource && req.uri().query().is_some() {
+        return reject(
+            &mut audit,
+            StatusCode::BAD_REQUEST,
+            "unsupported_resource_query",
+        );
     }
-    let Some(alias) = path_model.or_else(|| input["model"].as_str()) else {
+    let mut input = if resource {
+        json!({})
+    } else {
+        let body = match timeout_at(deadline, to_bytes(req.into_body(), MAX_REQUEST_BYTES)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_body",
+                );
+            }
+            Err(_) => return reject(&mut audit, StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+        };
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) if value.is_object() => value,
+            _ => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_json"),
+        }
+    };
+    let previous_id = if resource {
+        path_model
+    } else if operation.protocol() == Protocol::Responses {
+        match input.get("previous_response_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.as_str()),
+            _ => {
+                return reject(
+                    &mut audit,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_previous_response_id",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let mut lease = None;
+    let previous = if let Some(id) = previous_id {
+        let Some(store) = g.response_store.as_ref().filter(|_| valid_public_id(id)) else {
+            let (status, code) = if resource || g.response_store.is_some() {
+                (StatusCode::NOT_FOUND, "response_not_found")
+            } else {
+                (StatusCode::BAD_REQUEST, "unsupported_managed_context")
+            };
+            return reject(&mut audit, status, code);
+        };
+        lease = match timeout_at(deadline, g.response_locks.acquire(id)).await {
+            Ok(lease) => Some(lease),
+            Err(_) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "response_context_busy",
+                );
+            }
+        };
+        match store.lookup(name, id).await {
+            Ok(Some(record)) => Some(record),
+            Ok(None) => return reject(&mut audit, StatusCode::NOT_FOUND, "response_not_found"),
+            Err(_) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "response_store_unavailable",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let Some(alias) = (if resource {
+        previous.as_ref().map(|record| record.alias.as_str())
+    } else {
+        path_model.or_else(|| input["model"].as_str())
+    }) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "model_required");
     };
     if !g.config.callers[name]
@@ -266,6 +361,12 @@ async fn forward(
         .any(|allowed| allowed == alias)
     {
         return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
+    }
+    if previous
+        .as_ref()
+        .is_some_and(|record| record.alias != alias)
+    {
+        return reject(&mut audit, StatusCode::NOT_FOUND, "response_not_found");
     }
     let alias = alias.to_owned();
     audit.alias = alias.clone();
@@ -279,7 +380,25 @@ async fn forward(
             "unsupported_managed_context",
         );
     }
-    let requirements_body = if operation == Operation::GeminiCount {
+    if operation == Operation::Responses
+        && input
+            .get("store")
+            .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_store_flag");
+    }
+    let writable_store =
+        if operation == Operation::Responses && input.get("store") == Some(&Value::Bool(true)) {
+            g.response_store.clone()
+        } else {
+            None
+        };
+    let mut context = ResponseContext::new(previous, writable_store);
+    context.lease = lease;
+    let resource_requirements = json!({"input":[]});
+    let requirements_body = if resource {
+        &resource_requirements
+    } else if operation == Operation::GeminiCount {
         input
             .get("generateContentRequest")
             .or_else(|| input.get("generate_content_request"))
@@ -291,6 +410,7 @@ async fn forward(
         config: &g.config,
         alias: &alias,
         caller: name,
+        pinned: context.previous.as_ref(),
         requirements: Requirements::native(operation.protocol(), requirements_body, streaming),
         session: session_id
             .as_deref()
@@ -333,19 +453,31 @@ async fn forward(
         audit.upstream.clone_from(&candidate.upstream);
         audit.model.clone_from(&candidate.model);
         audit.account.clone_from(&candidate.account);
-        operation.rewrite_request(&mut input, &candidate.model);
+        let base_url = &g.config.upstreams[&candidate.upstream].base_url;
         let first_deadline = deadline.min(Instant::now() + FIRST);
-        let Some(endpoint) = operation.path(
-            &g.config.upstreams[&candidate.upstream].base_url,
-            &candidate.model,
-        ) else {
+        let resource_id = context
+            .previous
+            .as_ref()
+            .filter(|_| resource)
+            .map(|r| r.upstream_id.as_str());
+        let Some(endpoint) = operation.path(base_url, resource_id.unwrap_or(&candidate.model))
+        else {
             return reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,
                 "invalid_upstream_request",
             );
         };
-        let mut outbound = g.client.post(endpoint).header(
+        let outbound = match operation {
+            Operation::ResponsesGet => g.client.get(endpoint),
+            Operation::ResponsesDelete => g.client.delete(endpoint),
+            _ => {
+                operation.rewrite_request(&mut input, &candidate.model);
+                context.apply_request(&mut input);
+                g.client.post(endpoint).json(&input)
+            }
+        };
+        let mut outbound = outbound.header(
             header::ACCEPT,
             if streaming {
                 "text/event-stream"
@@ -362,7 +494,7 @@ async fn forward(
                 outbound = outbound.header("anthropic-beta", value);
             }
         }
-        let request = outbound.json(&input).build();
+        let request = outbound.build();
         let Ok(mut request) = request else {
             return reject(
                 &mut audit,
@@ -445,16 +577,31 @@ async fn forward(
                     .authentication_accepted(sent_auth.as_ref())
                     .await;
                 audit.attempt("accepted", 200, None);
+                context.prepare_write(
+                    &audit.caller,
+                    &alias,
+                    &candidate.upstream,
+                    &candidate.account,
+                    &candidate.model,
+                    base_url,
+                );
                 return complete(
                     response,
                     audit,
                     alias,
-                    streaming,
-                    deadline,
-                    first_deadline,
                     operation,
+                    context,
+                    ReplyTiming {
+                        streaming,
+                        deadline,
+                        first_deadline,
+                    },
+                    g.response_store.as_ref(),
                 )
                 .await;
+            }
+            StatusCode::NOT_FOUND if resource => {
+                return reject(&mut audit, StatusCode::NOT_FOUND, "response_not_found");
             }
             _ => {
                 audit.attempt("upstream_rejected", status.as_u16(), None);
@@ -511,15 +658,26 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Duration {
     Duration::from_secs(seconds.unwrap_or(30).max(1))
 }
 
+struct ReplyTiming {
+    streaming: bool,
+    deadline: Instant,
+    first_deadline: Instant,
+}
+
 async fn complete(
     mut response: reqwest::Response,
     mut audit: Audit,
     alias: String,
-    streaming: bool,
-    deadline: Instant,
-    first_deadline: Instant,
     operation: Operation,
+    mut context: ResponseContext,
+    timing: ReplyTiming,
+    store: Option<&ResponseStore>,
 ) -> Response {
+    let ReplyTiming {
+        streaming,
+        deadline,
+        first_deadline,
+    } = timing;
     if streaming {
         let valid = response
             .headers()
@@ -531,8 +689,16 @@ async fn complete(
             return reject(&mut audit, StatusCode::BAD_GATEWAY, "expected_event_stream");
         }
         let id = audit.id.clone();
-        return match stream::relay(response, audit, alias, deadline, first_deadline, operation)
-            .await
+        return match stream::relay(
+            response,
+            audit,
+            alias,
+            deadline,
+            first_deadline,
+            operation,
+            context,
+        )
+        .await
         {
             Ok(body) => tagged(
                 (
@@ -579,6 +745,36 @@ async fn complete(
             &mut audit,
             StatusCode::BAD_GATEWAY,
             "invalid_upstream_completion",
+        );
+    }
+    if matches!(
+        operation,
+        Operation::ResponsesGet | Operation::ResponsesDelete
+    ) {
+        let record = context.previous.as_ref().expect("resource has owner");
+        if value.get("id").and_then(Value::as_str) != Some(&record.upstream_id) {
+            return reject(&mut audit, StatusCode::BAD_GATEWAY, "response_id_mismatch");
+        }
+        value["id"] = Value::String(record.public_id.clone());
+        if operation == Operation::ResponsesDelete
+            && store
+                .expect("resource store")
+                .remove(&audit.caller, &record.public_id)
+                .await
+                .is_err()
+        {
+            return reject(
+                &mut audit,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "response_store_unavailable",
+            );
+        }
+    }
+    if context.apply_reply(&mut value).await.is_err() {
+        return reject(
+            &mut audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "response_store_unavailable",
         );
     }
     operation.rewrite_reply(&mut value, &alias);

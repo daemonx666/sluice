@@ -30,7 +30,19 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 为对应上游模型显式声明 `responses`、`messages` 或 `gemini` 能力，并把上游 `base_url` 配到相应版本根路径。客户端传调用方 Bearer Key；Anthropic 和 Gemini SDK 也可使用各自的原生 Key 请求头。请求头携带一个鉴权方式即可。Anthropic Messages 默认 API 版本为 `2023-06-01`，也可通过 `anthropic-version` 指定。Gemini 的流式响应通过 SSE 返回。
 
-原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。引用服务端资源的能力按[后续协议批次](docs/plans/2026-12-03-client-protocols.md)交付，目前会在本地返回错误。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
+原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。Responses 可通过可选的持久化服务端上下文续聊。对于供应商原生 conversation、后台作业、容器、文件标识和 Gemini 缓存标识，当前网关会在需要资源授权的入口拒绝这些引用。其余协议批次见[协议实施计划](docs/plans/2026-12-03-client-protocols.md)。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
+
+### Responses 服务端上下文
+
+在单实例部署的持久数据目录中配置 SQLite 文件。SQLite 记录调用方、模型别名、上游位置、账号 ID 与响应标识映射，正文留在供应商端。部署进程需要读写该目录。
+
+```toml
+[response_store]
+path = "/var/lib/sluice/responses.sqlite3"
+ttl_secs = 86400
+```
+
+使用 `store: true` 创建可续聊的响应。后续传回 Sluice 返回的 `resp_sluice_…` 作为 `previous_response_id`，并使用同一调用方 Key 和模型别名。也可通过 `GET /v1/responses/{id}` 查询，或通过 `DELETE /v1/responses/{id}` 删除。过期、已删除、未知或其他调用方所有的标识返回 404。续聊、查询和删除固定使用原账号，原账号暂不可用时返回 503。运维可轮换同一账号的凭证，迁移到不同的供应商身份时应使用新的账号 ID。网关原样转发 `store` 字段。仅当配置了 SQLite 且请求显式指定 `store: true`，网关才登记本地映射；其余请求由供应商决定是否保存，无法通过 Sluice 的资源接口续接或查询。映射的有效期还受上游实际留存时间约束。
 
 ## 模型路由与账号恢复
 
@@ -97,6 +109,7 @@ python3 tests/gateway_e2e.py
 python3 tests/account_lifecycle.py
 python3 -B tests/traffic_control.py
 python3 -B tests/native_protocols.py
+python3 -B tests/response_context.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0

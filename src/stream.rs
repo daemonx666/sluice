@@ -1,4 +1,4 @@
-use crate::protocol::Operation;
+use crate::{protocol::Operation, response_context::ResponseContext};
 use std::{io, time::Duration};
 
 use axum::body::Body;
@@ -84,7 +84,7 @@ impl EventReader {
 
 enum ParsedEvent {
     Keepalive(Bytes),
-    Data(Bytes, Option<Value>, Option<u16>, bool),
+    Data(String, Value, Option<u16>, bool),
     Done(Bytes),
 }
 
@@ -146,17 +146,35 @@ fn parse_event(raw: &[u8], alias: &str, operation: Operation) -> io::Result<Pars
     {
         *error = serde_json::json!({"code":"upstream_response_failed","message":"upstream_response_failed"});
     }
-    let usage = operation.usage(&value);
     operation.rewrite_reply(&mut value, alias);
-    other.push_str("data: ");
-    other.push_str(&serde_json::to_string(&value).map_err(io::Error::other)?);
-    other.push_str("\n\n");
-    Ok(ParsedEvent::Data(
-        Bytes::from(other),
-        usage,
-        end,
-        gemini_finished,
-    ))
+    Ok(ParsedEvent::Data(other, value, end, gemini_finished))
+}
+
+fn encode_event(mut prefix: String, value: &Value) -> io::Result<Bytes> {
+    prefix.push_str("data: ");
+    prefix.push_str(&serde_json::to_string(value).map_err(io::Error::other)?);
+    prefix.push_str("\n\n");
+    Ok(Bytes::from(prefix))
+}
+
+async fn next_event(
+    reader: &mut EventReader,
+    deadline: Instant,
+    alias: &str,
+    operation: Operation,
+    context: &mut ResponseContext,
+) -> io::Result<Option<ParsedEvent>> {
+    let Some(raw) = reader.next(deadline).await? else {
+        return Ok(None);
+    };
+    let mut event = parse_event(&raw, alias, operation)?;
+    if let ParsedEvent::Data(_, value, _, _) = &mut event {
+        timeout_at(deadline, context.apply_reply(value))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response store timed out"))?
+            .map_err(|_| io::Error::other("response store unavailable"))?;
+    }
+    Ok(Some(event))
 }
 
 pub async fn relay(
@@ -166,25 +184,28 @@ pub async fn relay(
     deadline: Instant,
     first_deadline: Instant,
     operation: Operation,
+    mut context: ResponseContext,
 ) -> Result<Body, (Box<crate::audit::Audit>, u16)> {
     let mut reader = EventReader::new(response);
     let first_deadline = deadline.min(first_deadline);
     let mut prefix = Vec::new();
     let first = loop {
-        match reader.next(first_deadline).await {
-            Ok(Some(raw)) => match parse_event(&raw, &alias, operation) {
-                Ok(ParsedEvent::Keepalive(bytes)) => {
-                    if prefix.len() + bytes.len() > MAX_EVENT_BYTES {
-                        return Err((Box::new(audit), 502));
-                    }
-                    prefix.extend_from_slice(&bytes);
+        match next_event(&mut reader, first_deadline, &alias, operation, &mut context).await {
+            Ok(Some(ParsedEvent::Keepalive(bytes))) => {
+                if prefix.len() + bytes.len() > MAX_EVENT_BYTES {
+                    return Err((Box::new(audit), 502));
                 }
-                Ok(ParsedEvent::Data(bytes, usage, end, gemini_finished)) => {
-                    break (bytes, usage, end, gemini_finished);
+                prefix.extend_from_slice(&bytes);
+            }
+            Ok(Some(ParsedEvent::Data(prefix, value, end, gemini_finished))) => {
+                let bytes = encode_event(prefix, &value);
+                // JSON Values received here have already been parsed and contain no non-finite numbers.
+                match bytes {
+                    Ok(bytes) => break (bytes, operation.usage(&value), end, gemini_finished),
+                    Err(_) => return Err((Box::new(audit), 502)),
                 }
-                _ => return Err((Box::new(audit), 502)),
-            },
-            Ok(None) => return Err((Box::new(audit), 502)),
+            }
+            Ok(_) => return Err((Box::new(audit), 502)),
             Err(error) => {
                 return Err((
                     Box::new(audit),
@@ -213,8 +234,8 @@ pub async fn relay(
         yield Ok::<Bytes, io::Error>(first.0);
         let mut gemini_finished = first.3;
         loop {
-            let result = match reader.next(deadline).await {
-                Ok(Some(raw)) => parse_event(&raw, &alias, operation),
+            let result = match next_event(&mut reader,deadline,&alias,operation,&mut context).await {
+                Ok(Some(event)) => Ok(event),
                 Ok(None) if gemini_finished => {
                     audit.finish(200, "success");
                     break;
@@ -224,7 +245,12 @@ pub async fn relay(
             };
             match result {
                 Ok(ParsedEvent::Keepalive(bytes)) => yield Ok(bytes),
-                Ok(ParsedEvent::Data(bytes, usage, end, finished)) => {
+                Ok(ParsedEvent::Data(prefix,value,end,finished)) => {
+                    let bytes = match encode_event(prefix,&value) {
+                        Ok(bytes) => bytes,
+                        Err(error) => { audit.finish(502,"stream_error"); yield Err(error); break; }
+                    };
+                    let usage=operation.usage(&value);
                     gemini_finished |= finished;
                     if let Some(usage) = usage.as_ref() { audit.usage(usage); }
                     if let Some(status) = end { audit.finish(status, if status == 200 { "success" } else { "stream_error" }); }
@@ -255,11 +281,12 @@ mod tests {
     #[test]
     fn rewrites_model_and_preserves_tool_delta_and_usage() {
         let raw = b": heartbeat\r\ndata: {\"model\":\"private\",\r\ndata: \"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}],\"usage\":{\"total_tokens\":3}}\r\n\r\n";
-        let ParsedEvent::Data(bytes, usage, _, _) =
+        let ParsedEvent::Data(prefix, value, _, _) =
             parse_event(raw, "public", Operation::Chat).unwrap()
         else {
             panic!()
         };
+        let bytes = encode_event(prefix, &value).unwrap();
         let output = std::str::from_utf8(&bytes).unwrap();
         assert!(!output.contains(": heartbeat"));
         let json: Value = serde_json::from_str(
@@ -271,7 +298,7 @@ mod tests {
         .unwrap();
         assert_eq!(json["model"], "public");
         assert_eq!(json["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
-        assert_eq!(usage.unwrap()["total_tokens"], 3);
+        assert_eq!(Operation::Chat.usage(&value).unwrap()["total_tokens"], 3);
     }
 
     #[test]
@@ -282,7 +309,7 @@ mod tests {
             panic!()
         };
         assert_eq!(&bytes[..], b": keepalive\n\n");
-        let ParsedEvent::Data(bytes, _, _, _) = parse_event(
+        let ParsedEvent::Data(prefix, value, _, _) = parse_event(
             b": secret\nx-private: secret\nevent: message\ndata: {}\n\n",
             "a",
             Operation::Chat,
@@ -290,7 +317,10 @@ mod tests {
         .unwrap() else {
             panic!()
         };
-        assert_eq!(&bytes[..], b"event: message\ndata: {}\n\n");
+        assert_eq!(
+            &encode_event(prefix, &value).unwrap()[..],
+            b"event: message\ndata: {}\n\n"
+        );
         assert!(matches!(
             parse_event(b"data: [DONE]\n\n", "a", Operation::Chat).unwrap(),
             ParsedEvent::Done(_)

@@ -81,6 +81,7 @@ pub struct RouteRequest<'a> {
     pub caller: &'a str,
     pub requirements: Requirements,
     pub session: Option<SessionKey>,
+    pub pinned: Option<&'a crate::response_store::StoredResponse>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -228,11 +229,48 @@ impl Routing {
             }
         };
 
+        if let Some(pin) = request.pinned {
+            if pin.caller != request.caller || pin.alias != request.alias {
+                return Decision {
+                    candidate: Err(NoRoute::ContextConflict),
+                    excluded: denied,
+                };
+            }
+            if let Some(binding) = &binding {
+                let same_owner = targets.get(binding.target).is_some_and(|target| {
+                    target.upstream == pin.upstream
+                        && target.model == pin.model
+                        && binding.account == pin.account
+                        && request
+                            .config
+                            .upstreams
+                            .get(&target.upstream)
+                            .is_some_and(|upstream| upstream.base_url == pin.base_url)
+                });
+                if !same_owner {
+                    return Decision {
+                        candidate: Err(NoRoute::ContextConflict),
+                        excluded: denied,
+                    };
+                }
+            }
+        }
+
         let mut choices = Vec::new();
         let mut pinned = None;
         let mut compatible = false;
         let mut context_compatible = false;
+        let mut owner_found = false;
         for (index, target) in targets.iter().enumerate() {
+            if let Some(pin) = request.pinned
+                && (target.upstream != pin.upstream
+                    || target.model != pin.model
+                    || request.config.upstreams[&target.upstream].base_url != pin.base_url)
+            {
+                denied.push((index, "response_owner_incompatible"));
+                continue;
+            }
+            owner_found = true;
             let profile = request.config.upstreams[&target.upstream]
                 .models
                 .get(&target.model);
@@ -246,21 +284,23 @@ impl Routing {
                 target.context_group.is_some()
                     && target.context_group == targets[b.target].context_group
             });
-            if binding.is_some() && !same_target && !shared_context {
+            if binding.is_some() && !same_target && !shared_context && request.pinned.is_none() {
                 denied.push((index, "session_context_incompatible"));
                 continue;
             }
             context_compatible = true;
             let pool = &state.upstreams[&target.upstream];
-            let bound = binding
-                .as_ref()
-                .filter(|_| same_target)
-                .map(|b| b.account.as_str());
+            let bound = request.pinned.map(|pin| pin.account.as_str()).or_else(|| {
+                binding
+                    .as_ref()
+                    .filter(|_| same_target)
+                    .map(|b| b.account.as_str())
+            });
             let mut blocked = None;
             let selection = pool.choose_account(
                 &target.upstream,
                 bound,
-                shared_context,
+                shared_context && request.pinned.is_none(),
                 now,
                 tried,
                 |account| {
@@ -295,7 +335,9 @@ impl Routing {
             choices.push(choice);
         }
         if choices.is_empty() {
-            let cause = if !compatible {
+            let cause = if !owner_found {
+                NoRoute::Unavailable
+            } else if !compatible {
                 NoRoute::Unsupported
             } else if !context_compatible {
                 NoRoute::ContextConflict
@@ -432,7 +474,82 @@ accounts = { c = "unused" }
             caller: "team",
             requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
             session: None,
+            pinned: None,
         }
+    }
+
+    #[test]
+    fn response_owner_pins_account_and_never_fails_over() {
+        let (routing, mut config) = fixture();
+        let pin = crate::response_store::StoredResponse {
+            public_id: "public".into(),
+            upstream_id: "remote".into(),
+            caller: "team".into(),
+            alias: "chat".into(),
+            upstream: "first".into(),
+            account: "b".into(),
+            model: "m1".into(),
+            base_url: "https://first.example/v1/".into(),
+        };
+        let mut route = plain(&config);
+        route.pinned = Some(&pin);
+        let selected = routing
+            .next(&route, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(
+            (&*selected.upstream, &*selected.account, &*selected.model),
+            ("first", "b", "m1")
+        );
+        let tried = [("first".to_string(), "b".to_string())]
+            .into_iter()
+            .collect();
+        assert!(matches!(
+            routing
+                .next(&route, &tried, &mut Admission::default())
+                .candidate,
+            Err(NoRoute::Unavailable)
+        ));
+        config.upstreams.get_mut("first").unwrap().base_url = "https://changed.example".into();
+        let mut changed = plain(&config);
+        changed.pinned = Some(&pin);
+        assert!(matches!(
+            routing
+                .next(&changed, &HashSet::new(), &mut Admission::default())
+                .candidate,
+            Err(NoRoute::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn response_owner_conflicts_with_existing_session_binding() {
+        let (routing, config) = fixture();
+        let key = SessionKey::new("team", "chat", "session");
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .bind(&key, 0, "a", Instant::now());
+        let pin = crate::response_store::StoredResponse {
+            public_id: "public".into(),
+            upstream_id: "remote".into(),
+            caller: "team".into(),
+            alias: "chat".into(),
+            upstream: "first".into(),
+            account: "b".into(),
+            model: "m1".into(),
+            base_url: "https://first.example/v1/".into(),
+        };
+        let mut route = plain(&config);
+        route.pinned = Some(&pin);
+        route.session = Some(key);
+        assert!(matches!(
+            routing
+                .next(&route, &HashSet::new(), &mut Admission::default())
+                .candidate,
+            Err(NoRoute::ContextConflict)
+        ));
     }
 
     #[test]

@@ -6,6 +6,8 @@ mod credential;
 mod gateway;
 mod probe;
 mod protocol;
+mod response_context;
+mod response_store;
 mod routing;
 mod routing_policy;
 mod stream;
@@ -44,6 +46,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/chat/completions", post(gateway::chat))
         .route("/v1/responses", post(gateway::responses))
         .route("/v1/responses/input_tokens", post(gateway::responses_count))
+        .route(
+            "/v1/responses/{response_id}",
+            get(gateway::response_get).delete(gateway::response_delete),
+        )
         .route("/v1/messages", post(gateway::messages))
         .route("/v1/messages/count_tokens", post(gateway::messages_count))
         .route("/v1beta/models/{model_action}", post(gateway::gemini))

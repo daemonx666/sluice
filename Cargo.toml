@@ -20,3 +20,4 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
