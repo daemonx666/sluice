@@ -23,6 +23,7 @@ LIMITED = "distributed-private-limited"
 ACCOUNT = "distributed-private-account"
 ACCOUNT_B = "distributed-private-account-b"
 VIEWER = "distributed-private-viewer"
+OPERATOR = "distributed-private-operator"
 
 
 class MockUpstream(BaseHTTPRequestHandler):
@@ -171,7 +172,7 @@ class DistributedTraffic(unittest.TestCase):
         for log in self.logs:
             log.close()
 
-    def start_gateway(self, namespace, drift=False, probe_generation=None):
+    def start_gateway(self, namespace, drift=False, probe_generation=None, distributed=True):
         port = free_port()
         upstream = self.server.server_address[1]
         config = f'''listen = "127.0.0.1:{port}"
@@ -184,6 +185,9 @@ path = {json.dumps(str(Path(self.temp.name) / ("usage-" + str(port) + ".sqlite")
 [management.admins.viewer]
 role = "viewer"
 key_env = "DIST_VIEWER"
+[management.admins.operator]
+role = "operator"
+key_env = "DIST_OPERATOR"
 [models]
 caller-model = [{{ upstream = "normal", model = "real" }}]
 model-limit = [{{ upstream = "normal", model = "real" }}]
@@ -223,6 +227,8 @@ max_concurrent = 1
 [traffic.accounts.account.a]
 requests_per_minute = 1
 '''
+        if not distributed:
+            config = config.replace(f'[distributed_traffic]\nurl_env = "TEST_REDIS_URL"\nnamespace = "{namespace}"\nnode_id = "node-{port}"\n', "")
         if probe_generation is not None:
             config = config.replace('[models]\n', '[models]\nprobed-model = [{ upstream = "probed", model = "real" }]\n', 1)
             config = config.replace('models = ["caller-model", "model-limit", "account-limit", "hold"]',
@@ -250,7 +256,7 @@ streaming = true
         path.write_text(config)
         log = open(Path(self.temp.name) / ("gateway-" + str(port) + ".log"), "w+")
         self.logs.append(log)
-        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_ACCOUNT_B=ACCOUNT_B, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED, DIST_VIEWER=VIEWER,
+        env = dict(os.environ, SLUICE_CONFIG=str(path), DIST_ACCOUNT=ACCOUNT, DIST_ACCOUNT_B=ACCOUNT_B, DIST_CALLER=CALLER, DIST_LIMITED=LIMITED, DIST_VIEWER=VIEWER, DIST_OPERATOR=OPERATOR,
                    TEST_REDIS_URL=f"redis://127.0.0.1:{self.redis_port}/0")
         proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
         self.procs.append(proc)
@@ -357,6 +363,66 @@ streaming = true
         self.assertNotIn(f"node-{changed}", [node["node_id"] for node in snapshot["nodes"]])
         self.wait_metrics(self.ports[0], {"sluice_cluster_state_available": 1,
                                           "sluice_cluster_config_drift": 0, "sluice_cluster_active_nodes": 2})
+
+    def test_desired_revision_permissions_cross_node_isolation_and_cas(self):
+        first, second = self.ports
+        snapshot = self.wait_cluster(first, lambda value: len(value["nodes"]) == 2)
+        self.assertEqual(snapshot["desired"], {"generation": 0, "revision": None})
+        self.assertEqual(snapshot["nodes_pending_revision"], 0)
+        self.assertFalse(snapshot["config_drift"])
+        actual = snapshot["nodes"][0]["revision"]
+        endpoint = "/admin/v1/cluster/desired-revision"
+        valid = {"expected_generation": 0, "revision": actual}
+        self.assertEqual(self.request(first, "POST", endpoint, valid, key=VIEWER)[0], 403)
+        self.assertEqual(self.request(first, "POST", endpoint, valid, key=CALLER)[0], 401)
+        for invalid in ({"expected_generation": -1, "revision": actual},
+                        {"expected_generation": 0, "revision": "short"},
+                        {"expected_generation": 0, "revision": "G" * 64},
+                        {"expected_generation": 0, "revision": 42},
+                        {"revision": actual}, {"expected_generation": 0}):
+            with self.subTest(invalid=invalid):
+                status, _, raw = self.request(first, "POST", endpoint, invalid, key=OPERATOR)
+                self.assertEqual(status, 400, raw)
+        self.assertEqual(self.cluster(second)["desired"], {"generation": 0, "revision": None})
+        status, _, raw = self.request(first, "POST", endpoint, valid, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), {"generation": 1, "revision": actual})
+        self.wait_cluster(second, lambda value: value["desired"] == {"generation": 1, "revision": actual}
+                          and value["nodes_pending_revision"] == 0 and not value["config_drift"])
+        mismatch = "a" * 64 if actual != "a" * 64 else "b" * 64
+        status, _, raw = self.request(second, "POST", endpoint, {"expected_generation": 1, "revision": mismatch}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), {"generation": 2, "revision": mismatch})
+        self.wait_cluster(first, lambda value: value["desired"] == {"generation": 2, "revision": mismatch}
+                          and value["nodes_pending_revision"] == 2 and value["config_drift"])
+        self.assertEqual(self.request(first, "POST", endpoint, valid, key=OPERATOR)[0], 409)
+        isolated = self.start_gateway("desired-isolated")
+        isolated_snapshot = self.wait_cluster(isolated, lambda value: len(value["nodes"]) == 1)
+        self.assertEqual(isolated_snapshot["desired"], {"generation": 0, "revision": None})
+        self.assertEqual(isolated_snapshot["nodes_pending_revision"], 0)
+        self.assertFalse(isolated_snapshot["config_drift"])
+        status, _, raw = self.request(first, "POST", endpoint, {"expected_generation": 2, "revision": None}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), {"generation": 3, "revision": None})
+        self.wait_cluster(second, lambda value: value["desired"] == {"generation": 3, "revision": None}
+                          and value["nodes_pending_revision"] == 0 and not value["config_drift"])
+        barrier = threading.Barrier(2)
+        def compete(args):
+            port, revision = args
+            barrier.wait(timeout=5)
+            return self.request(port, "POST", endpoint, {"expected_generation": 3, "revision": revision}, key=OPERATOR)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(compete, ((first, "b" * 64), (second, "c" * 64))))
+        self.assertCountEqual([result[0] for result in results], [200, 409])
+        winner = json.loads(next(result[2] for result in results if result[0] == 200))
+        self.assertEqual(winner["generation"], 4)
+        self.assertIn(winner["revision"], ("b" * 64, "c" * 64))
+        self.wait_cluster(first, lambda value: value["desired"] == winner)
+        self.assertEqual(self.cluster(isolated)["desired"], {"generation": 0, "revision": None})
+        standalone = self.start_gateway("unused", distributed=False)
+        status, _, raw = self.request(standalone, "POST", endpoint,
+                                      {"expected_generation": 0, "revision": None}, key=OPERATOR)
+        self.assertEqual(status, 404, raw)
 
     def test_viewer_metrics_show_aggregates_without_caller_secrets_or_request_id(self):
         port = self.ports[0]

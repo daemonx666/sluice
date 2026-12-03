@@ -121,12 +121,13 @@ class AdminConsole(unittest.TestCase):
             data = response.json()
             data["cluster_enabled"] = True
             route.fulfill(response=response, json=data)
+        desired = {"generation": 0, "revision": None}
         def cluster_route(route):
             headers["cluster"] = route.request.headers.get("authorization")
             route.fulfill(status=200, json={"nodes": [
                 {"node_id": "node-a", "instance": "instance-a", "revision": "revision-a", "last_seen_unix_ms": 1760000000000},
                 {"node_id": "node-b", "instance": "instance-b", "revision": "revision-b", "last_seen_unix_ms": 1760000001000},
-            ], "config_drift": True})
+            ], "config_drift": True, "desired": desired, "nodes_pending_revision": 1})
         page.route("**/admin/v1/status", status_route)
         page.route("**/admin/v1/cluster", cluster_route)
         self.login(page, VIEWER)
@@ -134,6 +135,9 @@ class AdminConsole(unittest.TestCase):
         for value in ("node-a", "node-b", "revision-a", "revision-b"):
             expect(page.locator("#cluster")).to_contain_text(value)
         expect(page.locator("#cluster-result")).to_have_text("各节点已应用的配置版本不一致。")
+        desired.update(generation=1, revision="revision-b")
+        page.get_by_role("button", name="刷新").click()
+        expect(page.locator("#cluster-result")).to_have_text("期望版本 revision-b。活跃节点 2 个，待同步 1 个。")
         self.assertEqual(headers, {"status": "Bearer " + VIEWER, "cluster": "Bearer " + VIEWER})
         self.assertEqual(errors, [])
 

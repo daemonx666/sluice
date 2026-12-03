@@ -94,6 +94,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/admin/console.js", get(admin_http::console))
         .route("/admin/v1/status", get(admin_http::status))
         .route("/admin/v1/cluster", get(admin_http::cluster))
+        .route(
+            "/admin/v1/cluster/desired-revision",
+            post(admin_http::desired_revision),
+        )
         .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
         .route("/admin/v1/config/preview", post(admin_http::preview))

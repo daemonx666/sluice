@@ -228,6 +228,23 @@ key_env = "SLUICE_OBSERVER_KEY"
 
 管理 API 在线修改上游账号配置。模型、调用方和监听地址等改动在预览中报告 `restart_required`。应用和回滚拒绝过时的 revision，成功后同时更新运行中账号池和磁盘，旧版配置写入同目录的 `.sluice-admin-rollback` 后缀文件。部署时应协调外部文件编辑与管理写入。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 不返回配置正文或秘密。
 
+### 配置版本收敛
+
+`GET /admin/v1/cluster` 返回每个活跃节点的实际版本、Redis 中的期望版本及待同步节点数。Operator 可通过 `POST /admin/v1/cluster/desired-revision` 设置期望摘要。提交需携带读取到的 `expected_generation`，并发变更后旧代次返回 409。传入 `revision: null` 可清除期望。Redis 只保存摘要与代次；每个节点仍使用原有配置部署、重载及回滚流程。
+
+下例以首个活跃节点的版本作为目标。先为当前 Shell 注入 `SLUICE_OPERATOR_KEY`，命令依赖 `jq`。
+
+```bash
+sluice_cluster="$(curl --fail --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  http://127.0.0.1:8080/admin/v1/cluster)"
+sluice_desired="$(jq -ec 'select(.nodes | length > 0) | {expected_generation: .desired.generation, revision: .nodes[0].revision}' <<< "$sluice_cluster")"
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' --data-binary "$sluice_desired" \
+  http://127.0.0.1:8080/admin/v1/cluster/desired-revision
+```
+
 ### 节点与上游告警
 
 [Prometheus 抓取配置](examples/sluice-prometheus.yml)通过 Viewer Key 读取指标。将目标按共享 Redis 命名空间分配给独立的 `cluster` 标签，配置该集群预期运行的全部节点。账号异常按原因汇总，账号名及详情可通过授权运维台查询。

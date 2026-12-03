@@ -24,7 +24,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Sluice cluster configuration differs between nodes"
+          summary: "Sluice cluster configuration has not converged"
 
       # Each cluster must use the same static target set as its expected node set.
       - alert: SluiceClusterNodesMissing

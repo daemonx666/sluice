@@ -1,3 +1,6 @@
+mod desired_config;
+pub(crate) use desired_config::{DesiredRevision, MAX_GENERATION, RevisionConflict};
+
 use crate::traffic::{Limited, Limits, TrafficConfig};
 use redis::{Client, Script, aio::ConnectionManager};
 use serde::{Deserialize, Serialize};
@@ -171,7 +174,7 @@ fn valid_node_id(value: &str) -> bool {
 fn valid_instance(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|uuid| uuid.to_string() == value)
 }
-fn valid_revision(value: &str) -> bool {
+pub(crate) fn valid_revision(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

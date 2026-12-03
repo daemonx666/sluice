@@ -81,7 +81,7 @@ tests:
               cluster: alpha
               severity: warning
             exp_annotations:
-              summary: "Sluice cluster configuration differs between nodes"
+              summary: "Sluice cluster configuration has not converged"
       - eval_time: 90s
         alertname: SluiceClusterNodesMissing
         exp_alerts:

@@ -271,6 +271,53 @@ pub async fn cluster(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respo
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredRevisionInput {
+    expected_generation: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    revision: Option<String>,
+}
+
+pub async fn desired_revision(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    use crate::distributed_traffic::{MAX_GENERATION, RevisionConflict, valid_revision};
+
+    const ACTION: &str = "cluster_desired_revision";
+    let id = uuid::Uuid::new_v4().to_string();
+    let (actor, _) = match authenticate(&g, req.headers(), true, &id, ACTION) {
+        Ok(actor) => actor,
+        Err(error) => return error,
+    };
+    let Some(shared) = &g.distributed_traffic else {
+        audit(&actor, ACTION, "cluster_not_configured", &id);
+        return error(&id, StatusCode::NOT_FOUND, "cluster_not_configured");
+    };
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let input = match tokio::time::timeout_at(deadline, to_bytes(req.into_body(), 4096)).await {
+        Ok(Ok(bytes)) => serde_json::from_slice::<DesiredRevisionInput>(&bytes).ok(),
+        _ => None,
+    };
+    let Some(input) = input.filter(|body| {
+        body.expected_generation <= MAX_GENERATION
+            && body.revision.as_deref().is_none_or(valid_revision)
+    }) else {
+        return state_error(&id, &actor, ACTION, AdminError::Invalid);
+    };
+    match tokio::time::timeout_at(
+        deadline,
+        shared.set_desired_revision(input.expected_generation, input.revision.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(value)) => {
+            audit(&actor, ACTION, "success", &id);
+            response(&id, StatusCode::OK, json!(value))
+        }
+        Ok(Err(RevisionConflict::Stale)) => state_error(&id, &actor, ACTION, AdminError::Conflict),
+        _ => state_error(&id, &actor, ACTION, AdminError::Unavailable),
+    }
+}
+
 pub async fn metrics(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     let (actor, _) = match authenticate(&g, &headers, false, &id, "metrics") {

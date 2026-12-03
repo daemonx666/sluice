@@ -82,7 +82,11 @@ async function updateCluster(current) {
     rows("#cluster", result.nodes, (node) => [
       node.node_id, node.revision, dates.format(node.last_seen_unix_ms),
     ], 3);
-    text("cluster-result", result.config_drift ? "各节点已应用的配置版本不一致。" : "");
+    if (result.desired?.revision) {
+      text("cluster-result", `期望版本 ${result.desired.revision}。活跃节点 ${result.nodes.length} 个，待同步 ${result.nodes_pending_revision} 个。`);
+    } else {
+      text("cluster-result", result.config_drift ? "各节点已应用的配置版本不一致。" : "");
+    }
   } catch (error) {
     if (current !== session || sequence !== clusterSequence) return;
     text("cluster-result", error.message);

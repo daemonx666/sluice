@@ -1,4 +1,4 @@
-use crate::distributed_traffic::DistributedTraffic;
+use crate::distributed_traffic::{DesiredRevision, DistributedTraffic};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,6 +23,8 @@ pub struct Cluster {
 pub struct Snapshot {
     pub(crate) nodes: Vec<crate::distributed_traffic::ClusterNode>,
     pub(crate) config_drift: bool,
+    desired: DesiredRevision,
+    nodes_pending_revision: usize,
 }
 
 fn revision(source: &str) -> Result<String, String> {
@@ -109,20 +111,29 @@ impl Cluster {
     }
 
     pub async fn snapshot(shared: Option<&DistributedTraffic>) -> Result<Snapshot, ()> {
-        let nodes = if let Some(shared) = shared {
-            shared.nodes().await.map_err(|_| ())?
+        let (nodes, desired) = if let Some(shared) = shared {
+            tokio::try_join!(shared.nodes(), shared.desired_revision()).map_err(|_| ())?
         } else {
-            Vec::new()
+            (Vec::new(), DesiredRevision::default())
         };
-        let config_drift = nodes
-            .iter()
-            .map(|node| &node.revision)
-            .collect::<BTreeSet<_>>()
-            .len()
-            > 1;
+        let nodes_pending_revision = desired.revision.as_ref().map_or(0, |revision| {
+            nodes
+                .iter()
+                .filter(|node| &node.revision != revision)
+                .count()
+        });
+        let config_drift = nodes_pending_revision > 0
+            || nodes
+                .iter()
+                .map(|node| &node.revision)
+                .collect::<BTreeSet<_>>()
+                .len()
+                > 1;
         Ok(Snapshot {
             nodes,
             config_drift,
+            desired,
+            nodes_pending_revision,
         })
     }
 }
