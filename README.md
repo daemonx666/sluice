@@ -36,7 +36,7 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 通过 `POST /v1/bedrock/converse`、`POST /v1/bedrock/converse-stream` 或 `POST /v1/bedrock/count-tokens` 调用。客户端使用 Sluice Bearer Key，在 AWS JSON 请求体中加上 `model` 别名。计数使用 `input.converse`。网关使用映射后的模型 ID 或推理配置 ARN 构造路径，并用上游账号执行 SigV4 签名。能力声明为 `bedrock_converse`，按模型选择工具、流式和内联媒体类型。上游 IAM 角色应仅授予所需的模型调用权限。[配置示例](examples/bedrock.toml) · [AWS Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) · [AWS CountTokens](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html)
 
-流式端点返回原生 `application/vnd.amazon.eventstream` 二进制帧。并发名额在流结束、失败或取消时释放。JSON 用量和流式 metadata 进入用量账本，常规输入及缓存读写计入总输入。含缓存写入的请求保留用量和对账记录，费用需要按供应商账单确认。调用方媒体使用内联内容。[AWS ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html) · [AWS 提示词缓存](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
+流式端点返回原生 `application/vnd.amazon.eventstream` 二进制帧。并发名额在流结束、失败或取消时释放。JSON 用量和流式 metadata 进入用量账本，常规输入及缓存读写计入总输入。缓存读写分别按配置费率计量，缺失写入费率时保留待对账用量。调用方媒体使用内联内容。[AWS ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html) · [AWS 提示词缓存](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
 
 ### OpenAI 协议转换
 
@@ -165,7 +165,7 @@ path = "/var/lib/sluice/usage.sqlite3"
 
 ### 费率与成本估算
 
-启用 `[usage.pricing]` 后，可以在 `usage.pricing.sales.<别名>` 配置调用方估算价格，在 `usage.pricing.costs.<上游>.<模型>` 配置上游成本。币种、费率版本和实际使用的档位随记录保存。示例对总输入达到 32,000 Token 的请求整量使用第二档费率。
+启用 `[usage.pricing]` 后，可以在 `usage.pricing.sales.<别名>` 配置调用方估算价格，在 `usage.pricing.costs.<上游>.<模型>` 配置上游成本。币种、费率版本和实际使用的档位随记录保存。示例对总输入达到 32,000 Token 的请求整量使用第二档费率。Bedrock 的缓存读取和写入是总输入的组成部分。可在销售和上游成本档位设置 `cache_write_input_micros_per_million`，与普通输入和缓存读费率分别计算。未配置写入费率的正写入用量保存在 `cache_write_input_tokens` 并进入待对账状态。
 
 ```toml
 [usage.pricing]

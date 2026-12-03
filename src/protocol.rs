@@ -854,7 +854,7 @@ impl Operation {
             if let Some(value) = read.or(prompt.map(|_| 0)) {
                 usage.insert("cached_input_tokens".into(), value.into());
             }
-            if let Some(value) = write.filter(|v| *v > 0) {
+            if let Some(value) = write {
                 usage.insert("cache_write_input_tokens".into(), value.into());
             }
             return (!usage.is_empty()).then_some(Value::Object(usage));

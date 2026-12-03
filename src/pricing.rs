@@ -26,6 +26,7 @@ pub struct Tier {
     pub min_input_tokens: u64,
     pub input_micros_per_million: u64,
     pub cached_input_micros_per_million: Option<u64>,
+    pub cache_write_input_micros_per_million: Option<u64>,
     pub output_micros_per_million: u64,
 }
 
@@ -36,6 +37,7 @@ pub struct Quote {
     pub tier_min_input_tokens: Option<u64>,
     pub input_micros_per_million: Option<u64>,
     pub cached_input_micros_per_million: Option<u64>,
+    pub cache_write_input_micros_per_million: Option<u64>,
     pub output_micros_per_million: Option<u64>,
     pub reason: Option<String>,
 }
@@ -75,10 +77,11 @@ impl Pricing {
         prompt: Option<u64>,
         completion: Option<u64>,
         cached: Option<u64>,
+        cache_write: Option<u64>,
     ) -> Option<Quote> {
         self.sales
             .get(alias)
-            .map(|plan| plan.quote(prompt, completion, cached))
+            .map(|plan| plan.quote(prompt, completion, cached, cache_write))
     }
 
     pub fn cost(
@@ -88,11 +91,12 @@ impl Pricing {
         prompt: Option<u64>,
         completion: Option<u64>,
         cached: Option<u64>,
+        cache_write: Option<u64>,
     ) -> Option<Quote> {
         self.costs
             .get(upstream)?
             .get(model)
-            .map(|plan| plan.quote(prompt, completion, cached))
+            .map(|plan| plan.quote(prompt, completion, cached, cache_write))
     }
 }
 
@@ -115,13 +119,20 @@ impl PricePlan {
         Ok(())
     }
 
-    fn quote(&self, prompt: Option<u64>, completion: Option<u64>, cached: Option<u64>) -> Quote {
+    fn quote(
+        &self,
+        prompt: Option<u64>,
+        completion: Option<u64>,
+        cached: Option<u64>,
+        cache_write: Option<u64>,
+    ) -> Quote {
         let mut quote = Quote {
             version: self.version.clone(),
             amount_micros: None,
             tier_min_input_tokens: None,
             input_micros_per_million: None,
             cached_input_micros_per_million: None,
+            cache_write_input_micros_per_million: None,
             output_micros_per_million: None,
             reason: None,
         };
@@ -136,25 +147,45 @@ impl PricePlan {
             quote.tier_min_input_tokens = Some(tier.min_input_tokens);
             quote.input_micros_per_million = Some(tier.input_micros_per_million);
             quote.cached_input_micros_per_million = tier.cached_input_micros_per_million;
+            quote.cache_write_input_micros_per_million = tier.cache_write_input_micros_per_million;
             quote.output_micros_per_million = Some(tier.output_micros_per_million);
             let completion = completion.ok_or("missing_completion_tokens")?;
-            if cached.is_some_and(|n| n > prompt) {
+            let writes = cache_write.unwrap_or(0);
+            if cached
+                .unwrap_or(0)
+                .checked_add(writes)
+                .is_none_or(|n| n > prompt)
+            {
                 return Err("invalid_cached_tokens");
             }
             let cache_rate = tier
                 .cached_input_micros_per_million
                 .unwrap_or(tier.input_micros_per_million);
-            let cache = if cache_rate == tier.input_micros_per_million {
-                0
-            } else {
-                cached.ok_or("missing_cached_tokens")?
+            let cache = match cached {
+                Some(tokens) => tokens,
+                None if cache_rate == tier.input_micros_per_million => 0,
+                None => return Err("missing_cached_tokens"),
             };
-            let normal = prompt.checked_sub(cache).ok_or("invalid_cached_tokens")?;
+            let write_rate = if writes > 0 {
+                tier.cache_write_input_micros_per_million
+                    .ok_or("unpriced_cache_write_tokens")?
+            } else {
+                0
+            };
+            let normal = prompt
+                .checked_sub(cache)
+                .and_then(|n| n.checked_sub(writes))
+                .ok_or("invalid_cached_tokens")?;
             let total = u128::from(normal)
                 .checked_mul(u128::from(tier.input_micros_per_million))
                 .and_then(|n| {
                     u128::from(cache)
                         .checked_mul(u128::from(cache_rate))
+                        .and_then(|c| n.checked_add(c))
+                })
+                .and_then(|n| {
+                    u128::from(writes)
+                        .checked_mul(u128::from(write_rate))
                         .and_then(|c| n.checked_add(c))
                 })
                 .and_then(|n| {
@@ -191,12 +222,14 @@ mod tests {
                             min_input_tokens: 0,
                             input_micros_per_million: 1_000_000,
                             cached_input_micros_per_million: Some(500_000),
+                            cache_write_input_micros_per_million: None,
                             output_micros_per_million: 2_000_000,
                         },
                         Tier {
                             min_input_tokens: 10,
                             input_micros_per_million: 2_000_000,
                             cached_input_micros_per_million: None,
+                            cache_write_input_micros_per_million: None,
                             output_micros_per_million: 3_000_000,
                         },
                     ],
@@ -212,34 +245,34 @@ mod tests {
     fn whole_request_tiers_and_cache() {
         let p = pricing();
         assert!(p.validate().is_ok());
-        let q = p.sale("public", Some(9), Some(2), Some(4)).unwrap();
+        let q = p.sale("public", Some(9), Some(2), Some(4), None).unwrap();
         assert_eq!(q.amount_micros, Some(11));
         assert_eq!(q.tier_min_input_tokens, Some(0));
-        let q = p.sale("public", Some(10), Some(2), None).unwrap();
+        let q = p.sale("public", Some(10), Some(2), None, None).unwrap();
         assert_eq!(q.amount_micros, Some(26));
         assert_eq!(q.tier_min_input_tokens, Some(10));
-        assert!(p.sale("missing", Some(1), Some(1), None).is_none());
+        assert!(p.sale("missing", Some(1), Some(1), None, None).is_none());
     }
 
     #[test]
     fn missing_invalid_and_overflow_are_unknown() {
         let mut p = pricing();
         assert_eq!(
-            p.sale("public", Some(3), Some(1), None)
+            p.sale("public", Some(3), Some(1), None, None)
                 .unwrap()
                 .reason
                 .as_deref(),
             Some("missing_cached_tokens")
         );
         assert_eq!(
-            p.sale("public", Some(3), Some(1), Some(4))
+            p.sale("public", Some(3), Some(1), Some(4), None)
                 .unwrap()
                 .reason
                 .as_deref(),
             Some("invalid_cached_tokens")
         );
         assert_eq!(
-            p.sale("public", None, Some(1), None)
+            p.sale("public", None, Some(1), None, None)
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -247,7 +280,7 @@ mod tests {
         );
         p.sales.get_mut("public").unwrap().tiers[1].input_micros_per_million = u64::MAX;
         assert_eq!(
-            p.sale("public", Some(u64::MAX), Some(u64::MAX), None)
+            p.sale("public", Some(u64::MAX), Some(u64::MAX), None, None)
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -263,12 +296,45 @@ mod tests {
         tier.cached_input_micros_per_million = None;
         tier.output_micros_per_million = 0;
         assert_eq!(
-            p.sale("public", Some(1), Some(0), None)
+            p.sale("public", Some(1), Some(0), None, None)
                 .unwrap()
                 .amount_micros,
             Some(1)
         );
         p.sales.get_mut("public").unwrap().tiers[1].min_input_tokens = 0;
         assert!(p.validate().is_err());
+    }
+    #[test]
+    fn cache_writes_are_separate_and_fail_closed() {
+        let mut p = pricing();
+        let tier = &mut p.sales.get_mut("public").unwrap().tiers[0];
+        tier.cache_write_input_micros_per_million = Some(1_500_000);
+        let q = p
+            .sale("public", Some(9), Some(2), Some(4), Some(2))
+            .unwrap();
+        assert_eq!(q.amount_micros, Some(12));
+        assert_eq!(q.cache_write_input_micros_per_million, Some(1_500_000));
+        assert_eq!(
+            p.sale("public", Some(5), Some(0), Some(4), Some(2))
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("invalid_cached_tokens")
+        );
+        p.sales.get_mut("public").unwrap().tiers[0].cache_write_input_micros_per_million = None;
+        assert_eq!(
+            p.sale("public", Some(5), Some(0), Some(1), Some(1))
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("unpriced_cache_write_tokens")
+        );
+        let old = r#"{"version":"v1","amount_micros":1,"tier_min_input_tokens":0,"input_micros_per_million":1,"cached_input_micros_per_million":null,"output_micros_per_million":1,"reason":null}"#;
+        assert_eq!(
+            serde_json::from_str::<Quote>(old)
+                .unwrap()
+                .cache_write_input_micros_per_million,
+            None
+        );
     }
 }

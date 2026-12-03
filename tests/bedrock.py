@@ -1,7 +1,9 @@
 """Local Bedrock native HTTP/EventStream acceptance with synthetic AWS credentials."""
+import csv
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -144,6 +146,18 @@ currency = "USD"
 version = "local-price"
 tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 1000000 }}]
 ''')
+        if self._testMethodName == "test_stream_cache_write_pricing_and_csv":
+            original = path.read_text()
+            self.assertIn('tiers = [{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 1000000 }]', original)
+            config = original.replace(
+                'tiers = [{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 1000000 }]',
+                'tiers = [{ min_input_tokens = 0, input_micros_per_million = 2000000, cached_input_micros_per_million = 1000000, cache_write_input_micros_per_million = 4000000, output_micros_per_million = 3000000 }]')
+            config += f'''
+[usage.pricing.costs.provider.{json.dumps(ARN)}]
+version = "provider-cost"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, cached_input_micros_per_million = 2000000, cache_write_input_micros_per_million = 3000000, output_micros_per_million = 1000000 }}]
+'''
+            path.write_text(config)
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), BEDROCK_ACCESS=ACCESS, BEDROCK_SECRET=SECRET,
@@ -294,6 +308,7 @@ tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, output_mic
         self.verify_signature(self.calls()[-1], ARN, "converse-stream", "application/json")
         row = self.row(headers["x-request-id"])
         self.assertEqual((row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["cached_input_tokens"]), (5, 2, 7, 1))
+        self.assertEqual(row["cache_write_input_tokens"], 1)
         self.assertIsNone(row["charge"]["amount_micros"])
         self.assertEqual(row["charge"]["reason"], "unpriced_cache_write_tokens")
 
@@ -306,6 +321,28 @@ tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1000000, output_mic
                 status, _, _ = self.request("POST", "/v1/bedrock/count-tokens", body, key=key)
                 self.assertEqual(status, expected)
                 self.assertEqual(len(self.calls()), before)
+
+    def test_stream_cache_write_pricing_and_csv(self):
+        status, headers, raw = self.request("POST", "/v1/bedrock/converse-stream",
+                                             {"model": "main", "messages": self.message()}, accept=MIME)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(raw, START + DELTA + STOP + META)
+        request_id = headers["x-request-id"]
+        row = self.row(request_id)
+        self.assertEqual((row["prompt_tokens"], row["cached_input_tokens"], row["cache_write_input_tokens"],
+                          row["completion_tokens"], row["total_tokens"]), (5, 1, 1, 2, 7))
+        self.assertEqual(row["currency"], "USD")
+        charge, cost = row["charge"], row["attempts"][0]["cost"]
+        fields = ("version", "tier_min_input_tokens", "input_micros_per_million", "cached_input_micros_per_million",
+                  "cache_write_input_micros_per_million", "output_micros_per_million", "amount_micros")
+        self.assertEqual(tuple(charge[field] for field in fields), ("local-price", 0, 2000000, 1000000, 4000000, 3000000, 17))
+        self.assertEqual(tuple(cost[field] for field in fields), ("provider-cost", 0, 1000000, 2000000, 3000000, 1000000, 10))
+        self.assertEqual(row["upstream_cost_micros"], 10)
+        status, _, raw = self.request("GET", "/v1/usage/export?" + urlencode({"request_id": request_id}))
+        self.assertEqual(status, 200, raw)
+        records = list(csv.DictReader(io.StringIO(raw.decode())))
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["request_id"], records[0]["cache_write_input_tokens"]), (request_id, "1"))
 
     def test_bad_stream_mime_or_checksum_fails(self):
         for mode in ("bad_mime", "bad_crc"):

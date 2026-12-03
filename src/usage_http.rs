@@ -182,6 +182,7 @@ const COLUMNS: &[&str] = &[
     "price_version",
     "charge_micros",
     "upstream_cost_micros",
+    "cache_write_input_tokens",
 ];
 
 fn csv_cell(value: &Value) -> String {

@@ -137,6 +137,7 @@ pub struct UsageRecord {
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
     pub currency: Option<String>,
     pub charge: Option<crate::pricing::Quote>,
     pub upstream_cost_micros: Option<u64>,
@@ -198,7 +199,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=15 => {
+            1..=16 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -285,6 +286,14 @@ impl Store {
             tx.pragma_update(None, "user_version", 15)
                 .map_err(|_| "failed to advance identity roles schema".to_owned())?;
         }
+        if version <= 15 {
+            tx.execute_batch(
+                "ALTER TABLE usage_requests ADD COLUMN cache_write_input_tokens INTEGER;",
+            )
+            .map_err(|_| "failed to migrate cache write usage".to_owned())?;
+            tx.pragma_update(None, "user_version", 16)
+                .map_err(|_| "failed to advance cache write usage schema".to_owned())?;
+        }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
         let connection = Arc::new(Mutex::new(connection));
@@ -368,7 +377,7 @@ impl Store {
         let caller = caller.to_owned();
         tokio::task::spawn_blocking(move || {
             let conn = connection.lock().map_err(|_| ())?;
-            let mut stmt = conn.prepare("SELECT request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros
+            let mut stmt = conn.prepare("SELECT request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros, cache_write_input_tokens
                 FROM usage_requests WHERE caller = ?1 AND (?2 IS NULL OR request_id = ?2)
                 AND (?3 IS NULL OR started_at >= ?3) AND (?4 IS NULL OR started_at < ?4)
                 ORDER BY started_at DESC, request_id DESC LIMIT ?5").map_err(|_| ())?;
@@ -470,6 +479,7 @@ fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
         currency: row.get(16)?,
         charge: read_quote(row, 17)?,
         upstream_cost_micros: read_optional(row, 18)?,
+        cache_write_input_tokens: read_optional(row, 19)?,
         attempts: Vec::new(),
     })
 }
@@ -482,8 +492,8 @@ fn write_record(conn: &mut Connection, record: &UsageRecord) -> Result<(), ()> {
     let optional = |n: Option<u64>| n.map(number).transpose();
     let tx = conn.transaction().map_err(|_| ())?;
     let charge = encode_quote(record.charge.as_ref())?;
-    tx.execute("INSERT INTO usage_requests (request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-        params![record.request_id, record.caller, record.alias, record.protocol, record.outcome, record.upstream, record.account, record.model, record.status, number(record.started_at)?, number(record.duration_ms)?, optional(record.first_byte_ms)?, optional(record.prompt_tokens)?, optional(record.completion_tokens)?, optional(record.total_tokens)?, optional(record.cached_input_tokens)?, record.currency, charge, optional(record.upstream_cost_micros)?]).map_err(|_| ())?;
+    tx.execute("INSERT INTO usage_requests (request_id, caller, alias, protocol, outcome, upstream, account, model, status, started_at, duration_ms, first_byte_ms, prompt_tokens, completion_tokens, total_tokens, cached_input_tokens, currency, charge_json, upstream_cost_micros, cache_write_input_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        params![record.request_id, record.caller, record.alias, record.protocol, record.outcome, record.upstream, record.account, record.model, record.status, number(record.started_at)?, number(record.duration_ms)?, optional(record.first_byte_ms)?, optional(record.prompt_tokens)?, optional(record.completion_tokens)?, optional(record.total_tokens)?, optional(record.cached_input_tokens)?, record.currency, charge, optional(record.upstream_cost_micros)?, optional(record.cache_write_input_tokens)?]).map_err(|_| ())?;
     for attempt in &record.attempts {
         let index = i64::try_from(attempt.index).map_err(|_| ())?;
         let cost = encode_quote(attempt.cost.as_ref())?;

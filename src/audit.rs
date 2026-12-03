@@ -30,7 +30,7 @@ pub struct Audit {
     prompt: Option<u64>,
     completion: Option<u64>,
     cached: Option<u64>,
-    unpriced_cache_write: bool,
+    cache_write: Option<u64>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     total: Option<u64>,
     finished: bool,
@@ -62,7 +62,7 @@ impl Audit {
             prompt: None,
             completion: None,
             cached: None,
-            unpriced_cache_write: false,
+            cache_write: None,
             pricing: None,
             total: None,
             finished: false,
@@ -77,10 +77,10 @@ impl Audit {
 
     pub fn usage(&mut self, usage: &Value) {
         if usage.is_object() {
-            self.unpriced_cache_write |= usage
+            self.cache_write = usage
                 .get("cache_write_input_tokens")
                 .and_then(Value::as_u64)
-                .is_some_and(|tokens| tokens > 0);
+                .or(self.cache_write);
             self.prompt = usage
                 .get("prompt_tokens")
                 .and_then(Value::as_u64)
@@ -171,39 +171,34 @@ impl Audit {
             .or_else(|| self.prompt?.checked_add(self.completion?))
             .filter(|tokens| *tokens <= i64::MAX as u64);
         let (currency, charge, upstream_cost_micros) = if let Some(pricing) = &self.pricing {
-            // The price table has a cache-read rate. AWS cache writes can have a separate rate.
-            let quote_for_success = |mut quote: crate::pricing::Quote| {
-                if self.unpriced_cache_write {
-                    quote.amount_micros = None;
-                    quote.reason = Some("unpriced_cache_write_tokens".into());
-                }
-                quote
-            };
             let charge = if status == 200 {
-                pricing
-                    .sale(&self.alias, self.prompt, self.completion, self.cached)
-                    .map(quote_for_success)
+                pricing.sale(
+                    &self.alias,
+                    self.prompt,
+                    self.completion,
+                    self.cached,
+                    self.cache_write,
+                )
             } else {
                 None
             };
             let last = self.attempt_rows.len();
             for (index, attempt) in self.attempt_rows.iter_mut().enumerate() {
                 if attempt.dispatched {
-                    let final_success = index + 1 == last && status == 200;
-                    let (prompt, output, cached) = if final_success {
-                        (self.prompt, self.completion, self.cached)
-                    } else {
-                        (None, None, None)
-                    };
-                    attempt.cost = pricing
-                        .cost(&attempt.upstream, &attempt.model, prompt, output, cached)
-                        .map(|quote| {
-                            if final_success {
-                                quote_for_success(quote)
-                            } else {
-                                quote
-                            }
-                        });
+                    let (prompt, output, cached, cache_write) =
+                        if index + 1 == last && status == 200 {
+                            (self.prompt, self.completion, self.cached, self.cache_write)
+                        } else {
+                            (None, None, None, None)
+                        };
+                    attempt.cost = pricing.cost(
+                        &attempt.upstream,
+                        &attempt.model,
+                        prompt,
+                        output,
+                        cached,
+                        cache_write,
+                    );
                 }
             }
             let cost = self
@@ -236,6 +231,9 @@ impl Audit {
                 completion_tokens: self.completion,
                 total_tokens,
                 cached_input_tokens: self.cached,
+                cache_write_input_tokens: self
+                    .cache_write
+                    .filter(|tokens| *tokens <= i64::MAX as u64),
                 currency,
                 charge,
                 upstream_cost_micros,
@@ -246,7 +244,8 @@ impl Audit {
             alias=%self.alias, upstream=%self.upstream, account=%self.account, model=%self.model,
             attempts=self.attempts, protocol=?self.protocol, status, outcome, first_byte_ms=self.first_ms,
             duration_ms=elapsed, prompt_tokens=self.prompt,
-            completion_tokens=self.completion, total_tokens);
+            completion_tokens=self.completion, cached_input_tokens=self.cached,
+            cache_write_input_tokens=self.cache_write, total_tokens);
     }
 }
 

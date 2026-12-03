@@ -58,22 +58,22 @@ fn model(config: &Config, alias: &str) -> Option<Value> {
             chat_stream = true;
         }
     }
-    let pricing =
-        config
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.pricing.as_ref())
-            .and_then(|pricing| {
-                pricing.sales.get(alias).map(|plan| {
-                    let tiers: Vec<_> = plan.tiers.iter().map(|tier| json!({
+    let pricing = config
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.pricing.as_ref())
+        .and_then(|pricing| {
+            pricing.sales.get(alias).map(|plan| {
+                let tiers: Vec<_> = plan.tiers.iter().map(|tier| json!({
                 "min_input_tokens":tier.min_input_tokens,
                 "input_micros_per_million":tier.input_micros_per_million,
                 "cached_input_micros_per_million":tier.cached_input_micros_per_million,
+                "cache_write_input_micros_per_million":tier.cache_write_input_micros_per_million,
                 "output_micros_per_million":tier.output_micros_per_million,
             })).collect();
-                    json!({"currency":pricing.currency,"version":plan.version,"tiers":tiers})
-                })
-            });
+                json!({"currency":pricing.currency,"version":plan.version,"tiers":tiers})
+            })
+        });
     Some(json!({"id":alias,"protocols":protocols,"inputs":inputs,
         "chat":chat,"chat_stream":chat_stream,"tools":tools,"pricing":pricing}))
 }
