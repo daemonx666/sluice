@@ -1,6 +1,7 @@
 use crate::{
     audit::Audit,
-    capabilities::{Input, Profile},
+    capabilities::{Input, Profile, Protocol},
+    chat_request_policy::{Policy, frame_error},
 };
 use axum::{
     extract::ws::{Message as ClientMessage, WebSocket},
@@ -477,15 +478,26 @@ impl Usage {
     }
 }
 
+pub struct Session {
+    pub profile: Profile,
+    pub alias: String,
+    pub upstream_model: String,
+    pub policy: Option<Policy>,
+}
+
 pub async fn relay(
     mut client: WebSocket,
     mut upstream: Upstream,
     mut audit: Audit,
-    profile: Profile,
-    alias: String,
-    upstream_model: String,
+    session: Session,
     dispatch: crate::auth::DispatchAuth<'_>,
 ) {
+    let Session {
+        profile,
+        alias,
+        upstream_model,
+        policy,
+    } = session;
     let mut calls = HashSet::<String>::new();
     let mut owned = HashSet::<String>::new();
     let mut usage = Usage::new();
@@ -502,6 +514,14 @@ pub async fn relay(
                         if text.len() > MAX_FRAME_BYTES { outcome=(400,"realtime_invalid_event"); break; }
                         let Ok(mut value) = serde_json::from_str::<Value>(&text) else { outcome=(400,"realtime_invalid_event"); break; };
                         if !client_event(&mut value,&profile,&alias,&upstream_model,&calls,&owned) { outcome=(400,"realtime_invalid_event"); break; }
+                        if let Some(policy) = &policy
+                            && let Err((status, reason)) = policy.apply_frame(Protocol::Realtime, &mut value, &audit)
+                        {
+                            outcome = (status, reason);
+                            let message = frame_error(status, reason, &audit.id);
+                            let _ = timeout(WRITE_TIMEOUT, client.send(ClientMessage::Text(message.into()))).await;
+                            break;
+                        }
                         if value.get("type").and_then(Value::as_str) == Some("response.create") {
                             if usage.pending >= MAX_IDS { outcome=(400,"realtime_limit"); break; }
                             usage.pending += 1;

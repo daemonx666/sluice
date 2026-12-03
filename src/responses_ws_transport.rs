@@ -27,6 +27,7 @@ const TOTAL: Duration = Duration::from_secs(30 * 60);
 
 pub struct Scope {
     pub profile: Profile,
+    pub policy: Option<crate::chat_request_policy::Policy>,
     pub alias: String,
     pub candidate: Candidate,
     pub base_url: String,
@@ -639,6 +640,15 @@ pub async fn relay(
                         if !dispatch.allows(&audit.caller).await { outcome=(401,"invalid_api_key"); break; }
                         if text.len()>MAX_FRAME_BYTES { outcome=(400,"responses_ws_invalid_event"); break; }
                         let Ok(mut value)=serde_json::from_str::<Value>(&text) else { outcome=(400,"responses_ws_invalid_event"); break; };
+                        if let Some(policy) = &scope.policy
+                            && let Err((status, reason)) = policy.apply_frame(
+                                crate::capabilities::Protocol::ResponsesWebSocket, &mut value, &audit)
+                        {
+                            outcome = (status, reason);
+                            let message = crate::chat_request_policy::frame_error(status, reason, &audit.id);
+                            let _ = timeout(TIMEOUT, client.send(ClientMessage::Text(message.into()))).await;
+                            break;
+                        }
                         if protect_parent(&scope,&state,&value,&mut leases,deadline.min(Instant::now()+TIMEOUT)).await.is_err() {
                             outcome=(503,"resource_lease_unavailable");break;
                         }

@@ -88,6 +88,18 @@ tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1, output_micros_pe
 daily_limit_micros = 5
 reservation_micros = 5
 ''')
+        if self._testMethodName.startswith("test_request_policy_"):
+            with path.open("a") as config:
+                config.write('''
+[request_policy.voice]
+protocols = ["realtime"]
+blocked_literals = ["blocked-ws-example"]
+redacted_literals = ["secret-ws-example"]
+[request_policy.grok]
+protocols = ["realtime"]
+blocked_literals = ["blocked-ws-example"]
+redacted_literals = ["secret-ws-example"]
+''')
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), REALTIME_ACCOUNT=ACCOUNT, REALTIME_CALLER=CALLER, REALTIME_OTHER=OTHER, REALTIME_BUDGET=BUDGET)
@@ -176,6 +188,86 @@ reservation_micros = 5
         event = json.loads(await asyncio.wait_for(ws.recv(), 3))
         self.assertEqual(event["type"], "session.created")
         self.assertEqual(event["session"]["model"], alias)
+
+    async def test_request_policy_masks_session_response_and_conversation_text(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        update = {"type": "session.update", "session": {
+            "type": "realtime", "instructions": "system secret-ws-example"}}
+        await ws.send(json.dumps(update))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "session.updated")
+        self.assertEqual((await asyncio.wait_for(self.received.get(), 3))["session"]["instructions"],
+                         "system [REDACTED]")
+        create = {"type": "response.create", "response": {
+            "instructions": "reply secret-ws-example",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "question secret-ws-example"}]}]}}
+        await ws.send(json.dumps(create))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.done")
+        forwarded = await asyncio.wait_for(self.received.get(), 3)
+        self.assertEqual(forwarded["response"]["instructions"], "reply [REDACTED]")
+        self.assertEqual(forwarded["response"]["input"][0]["content"][0]["text"],
+                         "question [REDACTED]")
+        item = {"type": "conversation.item.create", "item": {
+            "type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "message secret-ws-example"}]}}
+        await ws.send(json.dumps(item))
+        forwarded = await asyncio.wait_for(self.received.get(), 3)
+        self.assertEqual(forwarded["item"]["content"][0]["text"], "message [REDACTED]")
+        self.log.flush()
+        self.log.seek(0)
+        self.assertNotIn("secret-ws-example", self.log.read())
+
+    async def test_request_policy_blocks_each_realtime_text_entry_before_forwarding(self):
+        events = [
+            {"type": "session.update", "session": {"type": "realtime", "instructions": "blocked-ws-example"}},
+            {"type": "response.create", "response": {"instructions": "blocked-ws-example"}},
+            {"type": "response.create", "response": {"input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "blocked-ws-example"}]}]}},
+            {"type": "conversation.item.create", "item": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "blocked-ws-example"}]}},
+        ]
+        for event in events:
+            with self.subTest(kind=event["type"]):
+                ws = await self.connect()
+                try:
+                    await self.initial(ws)
+                    await asyncio.wait_for(self.accepted.get(), 3)
+                    before = len(self.frames)
+                    await ws.send(json.dumps(event))
+                    error = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                    self.assertEqual((error["type"], error["status"], error["error"]["code"]),
+                                     ("error", 403, "request_policy_blocked"))
+                    self.assertNotIn("blocked-ws-example", json.dumps(error))
+                    self.assertEqual(len(self.frames), before)
+                finally:
+                    await ws.close()
+                await asyncio.wait_for(self.disconnected.get(), 3)
+
+    async def test_request_policy_masks_and_blocks_realtime_tool_output(self):
+        ws = await self.connect("model=grok")
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws, "grok")
+        await ws.send(json.dumps({"type": "response.create"}))
+        for kind in ("response.created", "response.function_call_arguments.done", "response.done"):
+            self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], kind)
+        await asyncio.wait_for(self.received.get(), 3)
+        item = {"type": "conversation.item.create", "item": {
+            "type": "function_call_output", "call_id": "grok-call-local",
+            "output": "result secret-ws-example"}}
+        await ws.send(json.dumps(item))
+        forwarded = await asyncio.wait_for(self.received.get(), 3)
+        self.assertEqual(forwarded["item"]["output"], "result [REDACTED]")
+        before = len(self.frames)
+        item["item"]["output"] = "blocked-ws-example"
+        await ws.send(json.dumps(item))
+        error = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((error["type"], error["status"], error["error"]["code"]),
+                         ("error", 403, "request_policy_blocked"))
+        self.assertNotIn("blocked-ws-example", json.dumps(error))
+        self.assertEqual(len(self.frames), before)
 
     async def test_duplex_events_auth_upstream_model_and_public_alias(self):
         ws = await self.connect()

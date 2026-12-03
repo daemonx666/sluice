@@ -50,4 +50,4 @@
 | 管理扩展与出网 | New API 插件有独立的 allowedHosts 和管理员信任边界。Sub2API 有上游出网白名单、私网选项、计费熔断，以及面向用户或管理员的 MCP OAuth 授权和审计。统一管理身份，下设扩展权限与目的地策略。[插件规范](https://github.com/QuantumNous/new-api/blob/5911c8cca/pluginkit/v1.md) · [管理 MCP](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/mcp.go) |
 | 使用方式 | New API 提供 Electron 桌面打包；Sub2API 有适合单用户或内网的 Simple Mode。已提供回环桌面入口及 macOS 本地应用包脚本，沿用调用方门户和服务配置。[Electron](https://github.com/QuantumNous/new-api/tree/5911c8cca/electron) · [Simple Mode](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md#simple-mode) |
 
-HTTP Chat、Responses、Messages、Gemini 和 Bedrock Converse 共用可按别名配置的本地文本审核和脱敏。WebSocket 与部署后台任务待覆盖。
+HTTP Chat、Responses、Messages、Gemini 和 Bedrock Converse 共用可按别名配置的本地文本审核和脱敏。Responses 和 Realtime WebSocket 帧复用相同规则。部署后台任务待覆盖。

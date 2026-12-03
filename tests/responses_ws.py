@@ -27,6 +27,8 @@ class ResponsesWS(unittest.IsolatedAsyncioTestCase):
         self.received = asyncio.Queue()
         self.disconnected = asyncio.Queue()
         self.sequence = 0
+        self.held_lane = None
+        self.release_held = asyncio.Event()
         self.ws_server = await websockets.serve(self.provider, "127.0.0.1", 0, compression=None)
         self.ws_port = self.ws_server.sockets[0].getsockname()[1]
         self.proxy = await asyncio.start_server(self.route, "127.0.0.1", 0)
@@ -57,6 +59,14 @@ key_env = "RESPONSES_WS_OTHER"
 models = ["hidden"]
 [traffic.models.voice]
 max_concurrent = 1
+''')
+        if self._testMethodName.startswith("test_request_policy_"):
+            with path.open("a") as config:
+                config.write('''
+[request_policy.voice]
+protocols = ["responses_websocket"]
+blocked_literals = ["blocked-ws-example"]
+redacted_literals = ["secret-ws-example"]
 ''')
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
@@ -147,19 +157,34 @@ max_concurrent = 1
                 frame = json.loads(raw)
                 self.frames.append(frame)
                 await self.received.put(frame)
+                if frame["type"] == "response.steer":
+                    continue
                 self.sequence += 1
                 upstream_id = "provider_ws_" + str(self.sequence)
                 lane = frame.get("stream_id")
                 response = {"id": upstream_id, "object": "response", "created_at": 1, "status": "in_progress",
                             "model": "responses-real", "output": []}
-                for event in (
+                events = [
                     {"type": "response.created", "response": response},
                     {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": "{}"},
                     {"type": "response.completed", "response": {**response, "status": "completed"}},
-                ):
+                ]
+                for event in events:
                     if lane is not None:
                         event["stream_id"] = lane
-                    await ws.send(json.dumps(event))
+                if lane == self.held_lane:
+                    await ws.send(json.dumps(events[0]))
+                    async def finish_held(remaining):
+                        await self.release_held.wait()
+                        try:
+                            for event in remaining:
+                                await ws.send(json.dumps(event))
+                        except ConnectionClosed:
+                            pass
+                    asyncio.create_task(finish_held(events[1:]))
+                else:
+                    for event in events:
+                        await ws.send(json.dumps(event))
         except ConnectionClosed:
             pass
         finally:
@@ -197,6 +222,68 @@ max_concurrent = 1
             pass
         self.assertEqual((len(self.handshakes), len(self.frames)), before)
         await ws.close()
+
+    async def test_request_policy_first_frame_blocks_before_upstream_handshake(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame(input=[{"type": "input_text", "text": "blocked-ws-example"}])))
+        event = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((event["type"], event["status"], event["error"]["code"]),
+                         ("error", 403, "request_policy_blocked"))
+        self.assertNotIn("blocked-ws-example", json.dumps(event))
+        self.assertEqual(self.handshakes, [])
+        self.assertEqual(self.frames, [])
+
+    async def test_request_policy_masks_each_create_and_blocks_subsequent_frame(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame(input="first secret-ws-example",
+                                            instructions="use secret-ws-example")))
+        await self.result(ws)
+        first = await asyncio.wait_for(self.received.get(), 3)
+        self.assertEqual(first["input"], "first [REDACTED]")
+        self.assertEqual(first["instructions"], "use [REDACTED]")
+        await ws.send(json.dumps(self.frame("next", input=[{"role": "user", "content": [
+            {"type": "input_text", "text": "again secret-ws-example"}]}])))
+        await self.result(ws)
+        second = await asyncio.wait_for(self.received.get(), 3)
+        self.assertEqual(second["input"][0]["content"][0]["text"], "again [REDACTED]")
+        before = len(self.frames)
+        await ws.send(json.dumps(self.frame("blocked", input=[{"type": "input_text", "text": "blocked-ws-example"}])))
+        event = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((event["type"], event["status"], event["error"]["code"]),
+                         ("error", 403, "request_policy_blocked"))
+        self.assertNotIn("blocked-ws-example", json.dumps(event))
+        self.assertEqual(len(self.frames), before)
+        self.log.flush()
+        self.log.seek(0)
+        log = self.log.read()
+        self.assertNotIn("secret-ws-example", log)
+        self.assertNotIn("blocked-ws-example", log)
+
+    async def test_request_policy_masks_and_blocks_steer(self):
+        self.held_lane = "held"
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        self.addCleanup(self.release_held.set)
+        await ws.send(json.dumps(self.frame("held")))
+        created = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(created["type"], "response.created")
+        public_id = created["response"]["id"]
+        await asyncio.wait_for(self.received.get(), 3)
+        steer = {"type": "response.steer", "stream_id": "held",
+                 "previous_response_id": public_id, "input": "secret-ws-example"}
+        await ws.send(json.dumps(steer))
+        forwarded = await asyncio.wait_for(self.received.get(), 3)
+        self.assertEqual(forwarded["input"], "[REDACTED]")
+        before = len(self.frames)
+        steer["input"] = "blocked-ws-example"
+        await ws.send(json.dumps(steer))
+        event = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((event["type"], event["status"], event["error"]["code"]),
+                         ("error", 403, "request_policy_blocked"))
+        self.assertNotIn("blocked-ws-example", json.dumps(event))
+        self.assertEqual(len(self.frames), before)
 
     async def test_first_frame_validation_auth_and_resource_reference_no_upstream(self):
         with self.assertRaises(InvalidStatus) as error:

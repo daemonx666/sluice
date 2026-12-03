@@ -95,7 +95,7 @@ async fn open(
             _ => return,
         }
     };
-    let Some(first) = first.filter(responses_ws_transport::valid_first) else {
+    let Some(mut first) = first.filter(responses_ws_transport::valid_first) else {
         let err = reject(
             &mut audit,
             StatusCode::BAD_REQUEST,
@@ -109,6 +109,7 @@ async fn open(
         .get("model")
         .and_then(Value::as_str)
         .filter(|alias| !alias.is_empty())
+        .map(str::to_owned)
     else {
         let err = reject(&mut audit, StatusCode::BAD_REQUEST, "model_required");
         send_error(&mut client, err).await;
@@ -117,13 +118,13 @@ async fn open(
     if !g.config.callers[&caller]
         .models
         .iter()
-        .any(|allowed| allowed == alias)
+        .any(|allowed| allowed == &alias)
     {
         let err = reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
         send_error(&mut client, err).await;
         return;
     }
-    audit.alias = alias.into();
+    audit.alias.clone_from(&alias);
     if Operation::Responses.external_context(&first)
         || first.get("store").is_some_and(|v| !v.is_boolean())
     {
@@ -141,6 +142,20 @@ async fn open(
             StatusCode::BAD_REQUEST,
             "response_store_required",
         );
+        send_error(&mut client, err).await;
+        return;
+    }
+    let policy = g
+        .config
+        .chat_request_policy
+        .get(&alias)
+        .filter(|policy| policy.includes(Protocol::ResponsesWebSocket));
+    if let Some(policy) = policy
+        && let Err((status, reason)) =
+            policy.apply_frame(Protocol::ResponsesWebSocket, &mut first, &audit)
+    {
+        let status = StatusCode::from_u16(status).expect("valid policy status");
+        let err = reject(&mut audit, status, reason);
         send_error(&mut client, err).await;
         return;
     }
@@ -210,7 +225,7 @@ async fn open(
         };
     let route = RouteRequest {
         config: &g.config,
-        alias,
+        alias: &alias,
         caller: &caller,
         requirements,
         converted_requirements: None,
@@ -246,7 +261,8 @@ async fn open(
     };
     let scope = Scope {
         profile,
-        alias: alias.to_owned(),
+        alias,
+        policy: policy.cloned(),
         base_url: g.config.upstreams[&candidate.upstream].base_url.clone(),
         candidate,
         shared_resources: g.distributed_traffic.clone().filter(|_| {

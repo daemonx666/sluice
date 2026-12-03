@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     audit::Audit,
-    capabilities::{Profile, Requirements},
+    capabilities::{Profile, Protocol, Requirements},
     protocol::Operation,
     realtime_transport::{self, ConnectError, MAX_FRAME_BYTES},
     routing::{Candidate, RouteRequest, Scope},
@@ -71,6 +71,18 @@ pub async fn upgrade(
         Err(response) => return *response,
     };
     let id = audit.id.clone();
+    let policy = g
+        .config
+        .chat_request_policy
+        .get(&alias)
+        .filter(|policy| policy.includes(Protocol::Realtime))
+        .cloned();
+    let session = realtime_transport::Session {
+        profile,
+        alias,
+        upstream_model: candidate.model,
+        policy,
+    };
     let cancellation = g.realtime_cancel.clone();
     let token = g.realtime_tasks.token();
     let response = ws
@@ -81,7 +93,7 @@ pub async fn upgrade(
                 let _token = token;
                 tokio::select! {
                     _ = cancellation.cancelled() => {}
-                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model, g.auth.dispatcher(issued)) => {}
+                    _ = realtime_transport::relay(client, socket, audit, session, g.auth.dispatcher(issued)) => {}
                 }
             });
     tagged(response, &id)
