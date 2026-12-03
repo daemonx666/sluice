@@ -1,7 +1,9 @@
 """Local managed model deployment HTTP acceptance; no real model service."""
+import http.client
 import json
 import os
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,6 +24,9 @@ class ModelServer(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.calls.append((self.command, self.path, dict(self.headers), body))
             redirect = self.server.redirect
+        if self.command == "POST" and self.server.hold_mutations.is_set():
+            self.server.mutation_entered.set()
+            self.server.release_mutation.wait(timeout=8)
         if redirect:
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/redirect-target")
@@ -64,6 +69,10 @@ class Deployments(unittest.TestCase):
         self.model_server.lock = threading.Lock()
         self.model_server.calls = []
         self.model_server.redirect = False
+        self.model_server.hold_mutations = threading.Event()
+        self.model_server.mutation_entered = threading.Event()
+        self.model_server.release_mutation = threading.Event()
+        self.addCleanup(self.model_server.release_mutation.set)
         threading.Thread(target=self.model_server.serve_forever, daemon=True).start()
         self.addCleanup(self.stop_model_server)
         fixture.AdminAPI.setUp(self)
@@ -83,6 +92,11 @@ allow_http = true
 [deployments.local]
 base_url = "http://127.0.0.1:{self.model_server.server_address[1]}"
 managed_models = ["gemma4"]
+'''
+            if self._testMethodName.startswith("test_background_"):
+                config += f'''
+[deployment_jobs]
+path = {json.dumps(str(self.path.parent / "deployment-jobs.sqlite"))}
 '''
             if self._testMethodName == "test_serving_engines_models_health_and_no_mutations":
                 for engine in ("vllm", "sglang"):
@@ -110,6 +124,104 @@ key_env = "TEST_DEPLOYMENT_ENGINE_KEY"
 
     def action(self, action, model="gemma4", key=OPERATOR, deployment="local"):
         return self.request("POST", f"{BASE}/{deployment}/{action}", {"model": model}, key)
+
+    def submit_job(self, action="pull", model="gemma4", key=OPERATOR,
+                   idempotency="background-test-key", deployment="local"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        headers = {"Content-Type": "application/json"}
+        if key is not None:
+            headers["Authorization"] = "Bearer " + key
+        if idempotency is not None:
+            headers["Idempotency-Key"] = idempotency
+        try:
+            conn.request("POST", f"{BASE}/{deployment}/{action}/jobs",
+                         json.dumps({"model": model}).encode(), headers)
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def wait_job(self, job_id, state):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            status, _, raw = self.request("GET", "/admin/v1/deployment-jobs/" + job_id, key=VIEWER)
+            self.assertEqual(status, 200, raw)
+            job = json.loads(raw)["job"]
+            if job["state"] == state:
+                return job
+            time.sleep(0.05)
+        self.fail(f"deployment job {job_id} did not reach {state}")
+
+    def test_background_auth_async_idempotency_and_restart(self):
+        for key, expected in ((None, 401), (CALLER, 401), (VIEWER, 403)):
+            status, raw = self.submit_job(key=key)
+            self.assertEqual(status, expected, raw)
+        self.assertEqual(self.submit_job(idempotency=None)[0], 400)
+        self.assertEqual(self.submit_job(model="unknown-model")[0], 403)
+        self.assertEqual(self.submit_job(deployment="missing")[0], 404)
+        self.assertEqual(self.calls(), [])
+
+        self.model_server.hold_mutations.set()
+        try:
+            status, raw = self.submit_job()
+            self.assertEqual(status, 202, raw)
+            job = json.loads(raw)["job"]
+            job_id = job["id"]
+            self.assertEqual((job["target"], job["action"], job["model"]),
+                             ("local", "pull", "gemma4"))
+            self.assertIn(job["state"], ("queued", "running"))
+            self.assertTrue(self.model_server.mutation_entered.wait(timeout=4))
+            self.wait_job(job_id, "running")
+            status, raw = self.submit_job()
+            self.assertEqual(status, 202, raw)
+            self.assertEqual(json.loads(raw)["job"]["id"], job_id)
+            self.assertEqual(self.submit_job(action="load")[0], 409)
+            self.assertEqual(self.submit_job(idempotency="other-key")[0], 409)
+            self.assertEqual(self.request("GET", "/admin/v1/deployment-jobs/" + job_id, key=CALLER)[0], 401)
+            self.assertEqual(len(self.calls()), 1)
+            method, path, headers, body = self.calls()[0]
+            self.assertEqual((method, path, body),
+                             ("POST", "/api/pull", {"model": "gemma4", "stream": False}))
+            self.assertNotIn(OPERATOR, json.dumps(headers))
+        finally:
+            self.model_server.release_mutation.set()
+        completed = self.wait_job(job_id, "succeeded")
+        self.stop_process()
+        self.start_process()
+        restored = self.wait_job(job_id, "succeeded")
+        self.assertEqual(restored["id"], completed["id"])
+        self.assertEqual(len(self.calls()), 1)
+        status, raw = self.submit_job()
+        self.assertEqual(status, 202, raw)
+        self.assertEqual(json.loads(raw)["job"]["id"], job_id)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_background_unknown_requires_operator_resolution_before_reentry(self):
+        self.model_server.redirect = True
+        status, raw = self.submit_job(idempotency="uncertain-operation")
+        self.assertEqual(status, 202, raw)
+        job_id = json.loads(raw)["job"]["id"]
+        uncertain = self.wait_job(job_id, "unknown")
+        self.assertEqual(uncertain["action"], "pull")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.submit_job(action="load", idempotency="fresh-operation")[0], 409)
+        self.assertEqual(len(self.calls()), 1)
+
+        resolve = "/admin/v1/deployment-jobs/" + job_id + "/resolve"
+        self.assertEqual(self.request("POST", resolve, {"status": "failed"}, VIEWER)[0], 403)
+        self.assertEqual(self.submit_job(idempotency="still-uncertain")[0], 409)
+        status, _, raw = self.request("POST", resolve, {"status": "failed"}, OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["job"]["state"], "failed")
+        self.assertEqual(self.wait_job(job_id, "failed")["id"], job_id)
+
+        self.model_server.redirect = False
+        status, raw = self.submit_job(action="load", idempotency="confirmed-retry")
+        self.assertEqual(status, 202, raw)
+        retry_id = json.loads(raw)["job"]["id"]
+        self.assertNotEqual(retry_id, job_id)
+        self.wait_job(retry_id, "succeeded")
+        self.assertEqual([call[1] for call in self.calls()], ["/api/pull", "/api/generate"])
 
     def test_listing_models_running_and_viewer_auth(self):
         self.assertEqual(self.request("GET", BASE, key=None)[0], 401)

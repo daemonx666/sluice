@@ -20,6 +20,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import deployments as deploy_fixture
 import distributed_traffic as redis_fixture
 from gateway_e2e import BINARY, ROOT, free_port
 import response_context as responses_fixture
@@ -33,6 +34,7 @@ ACCOUNT_B = "shared-resource-account-b"
 S3_ACCESS = "SLUICELOCALACCESS"
 S3_SECRET = "sluice-local-fixture-secret"
 S3_SESSION = "sluice-local-fixture-token"
+DEPLOY_OPERATOR = "sluice-local-deployment-operator"
 
 
 class HeldResponses(responses_fixture.Upstream):
@@ -162,6 +164,14 @@ class PostgresResources(unittest.TestCase):
             self.object_store.get_entered = threading.Event()
             self.object_store.release_get = threading.Event()
             self.video.artifact_mode = "normal"
+        self.deployment = None
+        if self._testMethodName == "test_shared_deployment_queue_dispatches_once":
+            self.deployment = self.start_mock(deploy_fixture.ModelServer)
+            self.deployment.redirect = False
+            self.deployment.hold_mutations = threading.Event()
+            self.deployment.mutation_entered = threading.Event()
+            self.deployment.release_mutation = threading.Event()
+            self.addCleanup(self.deployment.release_mutation.set)
         self.procs = []
         self.logs = []
         self.configs = {}
@@ -224,6 +234,22 @@ allowed_hosts = ["127.0.0.1"]
 allow_http = true
 allow_private = true
 '''
+        deployment = ""
+        if self.deployment:
+            deployment = f'''
+[management.admins.operator]
+key_env = "RESOURCE_DEPLOY_OPERATOR"
+role = "operator"
+[deployment_jobs]
+shared_postgres = true
+[egress]
+allowed_hosts = ["127.0.0.1"]
+allow_http = true
+allow_private = true
+[deployments.ollama]
+base_url = "http://127.0.0.1:{self.deployment.server_address[1]}"
+managed_models = ["gemma4"]
+'''
         path.write_text(f'''listen = "127.0.0.1:{port}"
 [distributed_traffic]
 url_env = "RESOURCE_REDIS"
@@ -241,6 +267,7 @@ ttl_secs = 7200
 {jobs_storage}
 ttl_secs = 86400
 {artifact}
+{deployment}
 [models]
 chat = [{{ upstream = "responses", model = "real" }}]
 gemini = [{{ upstream = "gemini", model = "vendor-model" }}]
@@ -287,7 +314,7 @@ models = ["chat", "gemini", "video"]
                    RESOURCE_CALLER_A=CALLER_A, RESOURCE_CALLER_B=CALLER_B,
                    RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B,
                    RESOURCE_S3_ACCESS=S3_ACCESS, RESOURCE_S3_SECRET=S3_SECRET,
-                   RESOURCE_S3_SESSION=S3_SESSION)
+                   RESOURCE_S3_SESSION=S3_SESSION, RESOURCE_DEPLOY_OPERATOR=DEPLOY_OPERATOR)
         log = open(self.root / f"gateway-{port}.log", "w+")
         self.logs.append(log)
         proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -332,6 +359,45 @@ models = ["chat", "gemini", "video"]
                    RESOURCE_ACCOUNT_A=ACCOUNT_A, RESOURCE_ACCOUNT_B=ACCOUNT_B)
         return subprocess.run([str(BINARY), *map(str, arguments)], cwd=ROOT, env=env,
                               capture_output=True, timeout=30)
+
+    def test_shared_deployment_queue_dispatches_once(self):
+        self.deployment.hold_mutations.set()
+        endpoint = "/admin/v1/model-deployments/ollama/pull/jobs"
+        payload = {"model": "gemma4"}
+        gate = threading.Barrier(2)
+
+        def submit(port):
+            gate.wait(timeout=4)
+            return self.request(port, "POST", endpoint, payload, key=DEPLOY_OPERATOR, idem="deploy-once")
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(submit, self.ports))
+            self.assertTrue(all(status == 202 for status, _ in results), results)
+            jobs = [json.loads(raw)["job"] for _, raw in results]
+            self.assertEqual(jobs[0]["id"], jobs[1]["id"])
+            self.assertTrue(self.deployment.mutation_entered.wait(timeout=4))
+            status_path = "/admin/v1/deployment-jobs/" + jobs[0]["id"]
+            for port in self.ports:
+                status, raw = self.request(port, "GET", status_path, key=DEPLOY_OPERATOR)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(json.loads(raw)["job"]["state"], "running")
+            self.assertEqual(self.request(
+                self.ports[1], "POST", endpoint, payload, key=DEPLOY_OPERATOR, idem="another")[0], 409)
+        finally:
+            self.deployment.release_mutation.set()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            status, raw = self.request(self.ports[1], "GET", status_path, key=DEPLOY_OPERATOR)
+            self.assertEqual(status, 200, raw)
+            if json.loads(raw)["job"]["state"] == "succeeded":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("deployment job did not complete")
+        upstream = self.calls(self.deployment)
+        self.assertEqual([(method, path, body) for method, path, _, body in upstream],
+                         [("POST", "/api/pull", {"model": "gemma4", "stream": False})])
 
     def test_private_object_content_is_shared_without_upstream_or_credential_leaks(self):
         first, second = self.ports

@@ -34,6 +34,7 @@ pub struct Config {
     pub extensions: bool,
     #[serde(default)]
     pub deployments: BTreeMap<String, crate::deployment_http::DeploymentTarget>,
+    pub deployment_jobs: Option<crate::deployment_jobs::JobConfig>,
     pub stripe: Option<crate::stripe::StripeConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
@@ -120,6 +121,7 @@ impl Config {
             && self.egress == other.egress
             && self.extensions == other.extensions
             && self.deployments == other.deployments
+            && self.deployment_jobs == other.deployment_jobs
             && self.stripe == other.stripe
             && self.traffic == other.traffic
             && self.probe_templates == other.probe_templates
@@ -170,6 +172,37 @@ impl Config {
                 return Err("chat request policy requires a known alias".into());
             }
             policy.validate()?;
+        }
+        if let Some(jobs) = &self.deployment_jobs {
+            jobs.validate()?;
+            if self.management.is_none() || self.deployments.is_empty() {
+                return Err("deployment jobs require management and deployment targets".into());
+            }
+            if jobs.shared_postgres
+                && !self
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.postgres_enabled())
+            {
+                return Err("shared deployment jobs require PostgreSQL usage".into());
+            }
+            if !jobs.shared_postgres
+                && (self.usage.as_ref().is_some_and(|db| db.path == jobs.path)
+                    || self
+                        .response_store
+                        .as_ref()
+                        .is_some_and(|db| db.path == jobs.path)
+                    || self
+                        .gemini_cache
+                        .as_ref()
+                        .is_some_and(|db| db.path == jobs.path)
+                    || self
+                        .media_jobs
+                        .as_ref()
+                        .is_some_and(|db| db.path == jobs.path))
+            {
+                return Err("deployment jobs require a separate SQLite file".into());
+            }
         }
         if let Some(distributed) = &self.distributed_traffic {
             distributed.validate()?;

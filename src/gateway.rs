@@ -55,6 +55,7 @@ pub struct Gateway {
     pub(crate) budget_admin: Option<String>,
     pub(crate) management: Option<crate::admin_http::AdminAuth>,
     pub(crate) admin_state: Option<crate::admin_state::AdminState>,
+    pub(crate) deployment_jobs: Option<crate::deployment_jobs::JobStore>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
     media_jobs: Option<JobStore>,
@@ -79,6 +80,11 @@ impl Gateway {
             .usage
             .as_ref()
             .map(crate::usage_store::Store::open)
+            .transpose()?;
+        let deployment_jobs = config
+            .deployment_jobs
+            .as_ref()
+            .map(|jobs| crate::deployment_jobs::JobStore::open(jobs, config.usage.as_ref()))
             .transpose()?;
         let auth = Auth::load(&config, usage.as_ref())?;
         let pricing = config
@@ -198,6 +204,7 @@ impl Gateway {
             budget_admin,
             management,
             admin_state: None,
+            deployment_jobs,
             pricing,
             response_store,
             media_jobs,

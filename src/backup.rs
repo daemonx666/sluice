@@ -19,6 +19,7 @@ const FILES: &[&str] = &[
     "responses.sqlite",
     "gemini-cache.sqlite",
     "media-jobs.sqlite",
+    "deployment-jobs.sqlite",
 ];
 const MAX_MANIFEST: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -253,6 +254,14 @@ fn backup_sqlite(
                 .media_jobs
                 .as_ref()
                 .filter(|v| !v.shared_postgres)
+                .map(|v| v.path.as_path()),
+        ),
+        (
+            "deployment-jobs.sqlite",
+            config
+                .deployment_jobs
+                .as_ref()
+                .filter(|v| !resources_only && !v.shared_postgres)
                 .map(|v| v.path.as_path()),
         ),
     ];

@@ -45,7 +45,7 @@ pub struct AdminState {
     active_revision: Mutex<String>,
 }
 
-fn revision(source: &[u8]) -> String {
+pub(crate) fn revision(source: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut hash = String::with_capacity(64);
     for byte in Sha256::digest(source) {

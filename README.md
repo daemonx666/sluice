@@ -627,6 +627,15 @@ curl --fail-with-body --silent --show-error \
 
 通过 `GET /admin/v1/model-deployments` 查询受管实例，`GET /admin/v1/model-deployments/{id}/models` 查询已安装模型，`GET /admin/v1/model-deployments/{id}/running` 查询运行状态。对同一实例的 `load` 或 `unload` 路径提交相同模型请求体可预热或从内存卸载模型。[Ollama 生成和保温参数](https://docs.ollama.com/api/generate) · [Ollama 运行模型接口](https://docs.ollama.com/api/ps)
 
+### Ollama 后台任务
+
+可通过 `[deployment_jobs]` 启用。SQLite 单节点配置独立的 `path`，例如 `/var/lib/sluice/deployment-jobs.sqlite`，常规 `sluice backup` 会包含该数据库。共享节点配置 `shared_postgres = true`，使用同一个 PostgreSQL 账本实例，并保持部署目标与管理员配置一致。共享队列随 PostgreSQL 备份。
+
+Operator 向 `POST /admin/v1/model-deployments/{id}/{action}/jobs` 提交原模型请求体和 `Idempotency-Key`。收到 202 后，任何管理角色都可跟随 `Location` 查询状态。同管理员、部署目标和幂等键重放返回原任务。同一目标的同一模型在后台队列中仅允许一个待执行或执行中的任务。后台执行沿用动作权限和白名单，到实际出站前再次校验目标和管理员角色。
+
+任务状态为 `queued`、`running`、`succeeded`、`failed` 或 `unknown`。进程异常退出后，超过六分钟的执行中任务进入 `unknown`，继续锁住该目标模型的后台操作。Operator 核对模型库存、运行状态和旧执行节点后，通过 `POST /admin/v1/deployment-jobs/{id}/resolve` 提交 `{"status":"succeeded"}` 或 `{"status":"failed"}`，解除阻塞后才可用新幂等键提交。管理日志以任务 ID 关联状态。原同步接口继续提供相同操作。
+
+
 ## 门户公告与签到
 
 在配置中加入 `[[portal_announcements]]` 可公开展示公告。公告按声明顺序显示，登录前即可阅读，页面按纯文本渲染。可用 Unix 秒设置 `starts_at` 和 `ends_at`，省略时对应边界不限。门户和公开嵌入页会按下一次生效或到期时间刷新。设置 `callers = ["team-a"]` 可定向给已使用对应调用方 Key 进入门户的用户。

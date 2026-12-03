@@ -1,11 +1,12 @@
 use crate::{
     admin_http::{self, audit, error, response},
+    deployment_jobs::{Job, JobError, LEASE_SECONDS, NewJob},
     gateway::Gateway,
 };
 use axum::{
     body::to_bytes,
     extract::{Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use serde::Deserialize;
@@ -258,20 +259,80 @@ pub async fn get(
 
 pub async fn post(
     State(g): State<Arc<Gateway>>,
-    Path((target_id, action)): Path<(String, String)>,
+    Path(target_action): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    submit(g, target_action, req, false).await
+}
+
+pub async fn enqueue(
+    State(g): State<Arc<Gateway>>,
+    Path(target_action): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    submit(g, target_action, req, true).await
+}
+
+fn request_key(headers: &HeaderMap) -> Option<String> {
+    let all = headers.get_all("idempotency-key");
+    let mut values = all.iter();
+    let key = values.next()?.to_str().ok()?;
+    if values.next().is_some()
+        || key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|byte| matches!(byte, 0x21..=0x7e) && byte != b',')
+    {
+        return None;
+    }
+    Some(key.to_owned())
+}
+
+async fn submit(
+    g: Arc<Gateway>,
+    (target_id, action): (String, String),
+    req: Request,
+    background: bool,
+) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (actor, _) =
-        match admin_http::authenticate(&g, req.headers(), true, &id, "deployment_modify") {
-            Ok(value) => value,
-            Err(response) => return response,
+    let audit_action = if background {
+        "deployment_enqueue"
+    } else {
+        "deployment_modify"
+    };
+    let (actor, _) = match admin_http::authenticate(&g, req.headers(), true, &id, audit_action) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let pending = if background {
+        let Some(store) = g.deployment_jobs.as_ref() else {
+            return fail(
+                &id,
+                &actor,
+                audit_action,
+                StatusCode::NOT_FOUND,
+                "deployment_jobs_disabled",
+            );
         };
+        let Some(key) = request_key(req.headers()) else {
+            return fail(
+                &id,
+                &actor,
+                audit_action,
+                StatusCode::BAD_REQUEST,
+                "invalid_deployment_idempotency_key",
+            );
+        };
+        Some((store, key))
+    } else {
+        None
+    };
     if !matches!(action.as_str(), "pull" | "load" | "unload") {
         return fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::NOT_FOUND,
             "deployment_action_not_found",
         );
@@ -280,7 +341,7 @@ pub async fn post(
         return fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::NOT_FOUND,
             "deployment_not_found",
         );
@@ -289,7 +350,7 @@ pub async fn post(
         return fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::NOT_IMPLEMENTED,
             "deployment_action_unsupported",
         );
@@ -298,17 +359,12 @@ pub async fn post(
         return fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::BAD_REQUEST,
             "invalid_deployment_query",
         );
     }
-    let deadline = Instant::now()
-        + if action == "pull" {
-            PULL_TIMEOUT
-        } else {
-            NORMAL_TIMEOUT
-        };
+    let deadline = Instant::now() + action_timeout(&action);
     let bytes = match timeout_at(
         deadline.min(Instant::now() + BODY_TIMEOUT),
         to_bytes(req.into_body(), MAX_BODY),
@@ -320,7 +376,7 @@ pub async fn post(
             return fail(
                 &id,
                 &actor,
-                "deployment_modify",
+                audit_action,
                 StatusCode::BAD_REQUEST,
                 "invalid_deployment_body",
             );
@@ -329,7 +385,7 @@ pub async fn post(
             return fail(
                 &id,
                 &actor,
-                "deployment_modify",
+                audit_action,
                 StatusCode::REQUEST_TIMEOUT,
                 "deployment_body_timeout",
             );
@@ -341,7 +397,7 @@ pub async fn post(
             return fail(
                 &id,
                 &actor,
-                "deployment_modify",
+                audit_action,
                 StatusCode::BAD_REQUEST,
                 "invalid_deployment_body",
             );
@@ -351,7 +407,7 @@ pub async fn post(
         return fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::FORBIDDEN,
             "model_not_managed",
         );
@@ -360,57 +416,340 @@ pub async fn post(
         return fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::BAD_REQUEST,
             "invalid_deployment_body",
         );
     }
-    let Some(url) = endpoint(target, &action) else {
-        return fail(
-            &id,
-            &actor,
-            "deployment_modify",
-            StatusCode::BAD_GATEWAY,
-            "deployment_invalid_url",
-        );
+    let request = match prepare_action(&g, target, &action, &input.model) {
+        Ok(request) => request,
+        Err((status, code)) => return fail(&id, &actor, audit_action, status, code),
     };
-    if !g.permits_upstream(&url) {
-        return fail(
-            &id,
-            &actor,
-            "deployment_modify",
-            StatusCode::BAD_GATEWAY,
-            "deployment_egress_denied",
-        );
+    if let Some((store, idempotency_key)) = pending {
+        let submission = NewJob {
+            actor: actor.clone(),
+            target: target_id,
+            model: input.model,
+            action,
+            idempotency_key,
+            target_fingerprint: fingerprint(target),
+        };
+        return match store.enqueue(submission).await {
+            Ok(job) => {
+                audit(&actor, audit_action, "accepted", &id);
+                job_response(&id, StatusCode::ACCEPTED, job)
+            }
+            Err(JobError::Conflict) => fail(
+                &id,
+                &actor,
+                audit_action,
+                StatusCode::CONFLICT,
+                "deployment_job_conflict",
+            ),
+            Err(_) => fail(
+                &id,
+                &actor,
+                audit_action,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "deployment_jobs_unavailable",
+            ),
+        };
     }
-    let payload = match action.as_str() {
-        "pull" => json!({"model":input.model,"stream":false}),
-        "load" => json!({"model":input.model,"prompt":"","stream":false,"keep_alive":"5m"}),
-        "unload" => json!({"model":input.model,"prompt":"","stream":false,"keep_alive":0}),
-        _ => unreachable!(),
-    };
-    let Ok(request) = target.authenticated(g.client.post(url).json(&payload)) else {
-        return fail(
-            &id,
-            &actor,
-            "deployment_modify",
-            StatusCode::SERVICE_UNAVAILABLE,
-            "deployment_credential_unavailable",
-        );
-    };
-    let result = timeout_at(deadline, exchange(request)).await;
-    match result {
+    match timeout_at(deadline, exchange(request)).await {
         Ok(Ok(value)) => {
-            audit(&actor, "deployment_modify", "success", &id);
+            audit(&actor, audit_action, "success", &id);
             response(&id, StatusCode::OK, json!({"id":target_id,"result":value}))
         }
         _ => fail(
             &id,
             &actor,
-            "deployment_modify",
+            audit_action,
             StatusCode::BAD_GATEWAY,
             "deployment_upstream_unavailable",
         ),
+    }
+}
+
+fn action_timeout(action: &str) -> Duration {
+    if action == "pull" {
+        PULL_TIMEOUT
+    } else {
+        NORMAL_TIMEOUT
+    }
+}
+
+fn prepare_action(
+    g: &Gateway,
+    target: &DeploymentTarget,
+    action: &str,
+    model: &str,
+) -> Result<reqwest::RequestBuilder, (StatusCode, &'static str)> {
+    let url =
+        endpoint(target, action).ok_or((StatusCode::BAD_GATEWAY, "deployment_invalid_url"))?;
+    if !g.permits_upstream(&url) {
+        return Err((StatusCode::BAD_GATEWAY, "deployment_egress_denied"));
+    }
+    let payload = match action {
+        "pull" => json!({"model":model,"stream":false}),
+        "load" => json!({"model":model,"prompt":"","stream":false,"keep_alive":"5m"}),
+        "unload" => json!({"model":model,"prompt":"","stream":false,"keep_alive":0}),
+        _ => return Err((StatusCode::BAD_REQUEST, "deployment_action_not_found")),
+    };
+    target
+        .authenticated(g.client.post(url).json(&payload))
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "deployment_credential_unavailable",
+            )
+        })
+}
+
+fn fingerprint(target: &DeploymentTarget) -> String {
+    let identity =
+        json!({"engine": target.engine, "base_url": target.base_url, "key_env": target.key_env});
+    crate::admin_state::revision(identity.to_string().as_bytes())
+}
+
+fn job_response(request_id: &str, status: StatusCode, job: Job) -> Response {
+    let location = header::HeaderValue::from_str(&format!("/admin/v1/deployment-jobs/{}", job.id))
+        .expect("generated deployment job location");
+    let mut output = response(request_id, status, json!({"job":job}));
+    if status == StatusCode::ACCEPTED {
+        output.headers_mut().insert(header::LOCATION, location);
+    }
+    output
+}
+
+pub async fn job_status(
+    State(g): State<Arc<Gateway>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let action = "deployment_job_read";
+    let (actor, _) = match admin_http::authenticate(&g, &headers, false, &id, action) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(store) = g.deployment_jobs.as_ref() else {
+        return fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::NOT_FOUND,
+            "deployment_jobs_disabled",
+        );
+    };
+    if !valid_job_id(&job_id) {
+        return fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::NOT_FOUND,
+            "deployment_job_not_found",
+        );
+    }
+    match store.lookup(&job_id).await {
+        Ok(Some(job)) => {
+            audit(&actor, action, "success", &id);
+            job_response(&id, StatusCode::OK, job)
+        }
+        Ok(None) => fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::NOT_FOUND,
+            "deployment_job_not_found",
+        ),
+        Err(_) => fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deployment_jobs_unavailable",
+        ),
+    }
+}
+
+fn valid_job_id(id: &str) -> bool {
+    id.strip_prefix("deployment_job_").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolution {
+    status: String,
+}
+
+pub async fn resolve_job(
+    State(g): State<Arc<Gateway>>,
+    Path(job_id): Path<String>,
+    req: Request,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let action = "deployment_job_resolve";
+    let (actor, _) = match admin_http::authenticate(&g, req.headers(), true, &id, action) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(store) = g.deployment_jobs.as_ref() else {
+        return fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::NOT_FOUND,
+            "deployment_jobs_disabled",
+        );
+    };
+    if !valid_job_id(&job_id) {
+        return fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::NOT_FOUND,
+            "deployment_job_not_found",
+        );
+    }
+    let bytes = match timeout_at(
+        Instant::now() + BODY_TIMEOUT,
+        to_bytes(req.into_body(), MAX_BODY),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return fail(
+                &id,
+                &actor,
+                action,
+                StatusCode::BAD_REQUEST,
+                "invalid_deployment_resolution",
+            );
+        }
+        Err(_) => {
+            return fail(
+                &id,
+                &actor,
+                action,
+                StatusCode::REQUEST_TIMEOUT,
+                "deployment_body_timeout",
+            );
+        }
+    };
+    let outcome = match serde_json::from_slice::<Resolution>(&bytes)
+        .as_ref()
+        .map(|value| value.status.as_str())
+    {
+        Ok("succeeded") => "succeeded",
+        Ok("failed") => "failed",
+        _ => {
+            return fail(
+                &id,
+                &actor,
+                action,
+                StatusCode::BAD_REQUEST,
+                "invalid_deployment_resolution",
+            );
+        }
+    };
+    match store.resolve(&job_id, outcome).await {
+        Ok(Some(job)) => {
+            audit(&actor, action, outcome, &job.id);
+            job_response(&id, StatusCode::OK, job)
+        }
+        Ok(None) => fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::NOT_FOUND,
+            "deployment_job_not_found",
+        ),
+        Err(JobError::Conflict) => fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::CONFLICT,
+            "deployment_job_conflict",
+        ),
+        Err(_) => fail(
+            &id,
+            &actor,
+            action,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deployment_jobs_unavailable",
+        ),
+    }
+}
+
+fn job_request(g: &Gateway, job: &Job) -> Option<reqwest::RequestBuilder> {
+    let actor = g.config.management.as_ref()?.admins.get(&job.actor)?;
+    if actor.role != admin_http::Role::Operator {
+        return None;
+    }
+    let target = g.config.deployments.get(&job.target)?;
+    if target.engine != Engine::Ollama
+        || !target.managed_models.contains(&job.model)
+        || fingerprint(target) != job.target_fingerprint
+    {
+        return None;
+    }
+    prepare_action(g, target, &job.action, &job.model).ok()
+}
+
+pub async fn run_jobs(g: Arc<Gateway>) {
+    let Some(store) = g.deployment_jobs.as_ref() else {
+        return;
+    };
+    let shutdown = &g.realtime_cancel;
+    while !shutdown.is_cancelled() {
+        let claim_deadline = Instant::now() + Duration::from_secs(LEASE_SECONDS as u64);
+        let delay = match store.claim().await {
+            Ok(Some(job)) => {
+                let current = store.lookup(&job.id).await;
+                if !matches!(current, Ok(Some(active)) if active.state == "running") {
+                    tracing::warn!(event = "deployment_job_claim_unavailable", job_id = %job.id);
+                    continue;
+                }
+                let deadline = claim_deadline.min(Instant::now() + action_timeout(&job.action));
+                let outcome = if shutdown.is_cancelled() {
+                    "failed"
+                } else if Instant::now() >= deadline {
+                    "unknown"
+                } else if let Some(request) = job_request(&g, &job) {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => "unknown",
+                        result = timeout_at(deadline, exchange(request)) => match result {
+                            Ok(Ok(value)) if value.is_object() && value.get("error").is_none_or(Value::is_null) => "succeeded",
+                            _ => "unknown",
+                        },
+                    }
+                } else {
+                    "failed"
+                };
+                if store.finish(&job.id, outcome).await.is_err() {
+                    tracing::error!(event = "deployment_job_finish_unavailable", job_id = %job.id, outcome);
+                } else {
+                    audit(&job.actor, "deployment_job_finish", outcome, &job.id);
+                }
+                continue;
+            }
+            Ok(None) => Duration::from_secs(1),
+            Err(_) => {
+                tracing::warn!(event = "deployment_job_queue_unavailable");
+                Duration::from_secs(2)
+            }
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 

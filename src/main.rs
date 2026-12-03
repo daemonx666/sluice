@@ -13,6 +13,7 @@ mod cluster;
 mod config;
 mod credential;
 mod deployment_http;
+mod deployment_jobs;
 mod desktop;
 mod distributed_traffic;
 mod egress;
@@ -113,6 +114,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
     let bill_feeds = tokio::spawn(provider_bill_feeds::run(Arc::clone(&state)));
+    let deployment_jobs = state
+        .deployment_jobs
+        .as_ref()
+        .map(|_| tokio::spawn(deployment_http::run_jobs(Arc::clone(&state))));
     let usage = state.usage.clone();
     let distributed = state.distributed_traffic.clone();
     let realtime_tasks = state.realtime_tasks.clone();
@@ -156,6 +161,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route(
             "/admin/v1/model-deployments/{id}/{action}",
             get(deployment_http::get).post(deployment_http::post),
+        )
+        .route(
+            "/admin/v1/model-deployments/{id}/{action}/jobs",
+            post(deployment_http::enqueue),
+        )
+        .route(
+            "/admin/v1/deployment-jobs/{id}",
+            get(deployment_http::job_status),
+        )
+        .route(
+            "/admin/v1/deployment-jobs/{id}/resolve",
+            post(deployment_http::resolve_job),
         )
         .route("/admin/v1/extensions", get(extension_http::list))
         .route("/admin/v1/extensions/{id}", get(extension_http::view))
@@ -309,6 +326,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             reload.abort();
         })
         .await?;
+    if let Some(worker) = deployment_jobs {
+        worker.await?;
+    }
     realtime_tasks.wait().await;
     if let Some(heartbeat) = heartbeat {
         let _ = heartbeat.await;
