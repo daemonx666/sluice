@@ -22,6 +22,7 @@ mod probe;
 mod prompt_cache;
 mod protocol;
 mod realtime_transport;
+mod referral_http;
 mod response_context;
 mod response_store;
 mod responses_ws_transport;
@@ -130,6 +131,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/models", get(gateway::models))
         .route("/v1/usage", get(usage_http::list))
         .route("/v1/wallet", get(wallet_http::wallet))
+        .route("/v1/wallet/referrals", get(referral_http::status))
+        .route("/v1/wallet/referrals/code", post(referral_http::issue))
+        .route("/v1/wallet/referrals/bind", post(referral_http::bind))
         .route("/v1/wallet/redeem", post(voucher_http::redeem))
         .route(
             "/v1/subscriptions",

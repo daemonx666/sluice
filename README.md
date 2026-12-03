@@ -358,6 +358,23 @@ curl --fail-with-body --silent --show-error \
 
 Viewer 或 Operator 使用 `GET /admin/v1/wallet/vouchers/{id}` 查询，Operator 可用 `POST /admin/v1/wallet/vouchers/{id}/revoke` 终止新的兑换。调用方在 `POST /v1/wallet/redeem` 提交 JSON 字段 `code`。
 
+### 邀请返佣
+
+[完整配置](examples/referrals.toml)展示两个钱包调用方。邀请者可生成自己的邀请码，被邀请者在创建首笔 Stripe 订单前绑定。第一笔达到充值门槛的付款确认时，按当时配置向邀请者钱包发放一次奖励。若退款使该笔净充值低于原门槛，钱包撤回奖励；退款失败使净额恢复时可重新入账。
+
+```bash
+sluice_referral_code="$(curl --fail --silent --show-error -X POST \
+  -H "Authorization: Bearer ${SLUICE_CALLER_KEY}" \
+  http://127.0.0.1:8080/v1/wallet/referrals/code | jq -er '.code')"
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_INVITEE_KEY}" \
+  -H 'Content-Type: application/json' \
+  --data-binary "$(jq -nc --arg code "$sluice_referral_code" '{code:$code}')" \
+  http://127.0.0.1:8080/v1/wallet/referrals/bind
+```
+
+调用方使用 `GET /v1/wallet/referrals` 查询自己的邀请码、绑定状态和返佣汇总。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -394,6 +411,7 @@ python3 -B tests/stripe_checkout.py
 python3 -B tests/stripe_refunds.py
 python3 -B tests/subscriptions.py
 python3 -B tests/vouchers.py
+python3 -B tests/referrals.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv

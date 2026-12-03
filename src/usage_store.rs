@@ -1,11 +1,13 @@
 mod budget;
 mod orders;
+mod referrals;
 mod refunds;
 mod subscriptions;
 mod vouchers;
 mod wallet;
 pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
+pub(crate) use referrals::ReferralError;
 pub(crate) use refunds::{RefundError, RefundState, RefundUpdate};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,7 @@ pub struct UsageConfig {
     pub budget: Option<BudgetConfig>,
     pub wallet: Option<wallet::WalletConfig>,
     pub subscriptions: Option<subscriptions::SubscriptionConfig>,
+    pub referrals: Option<referrals::ReferralConfig>,
 }
 
 impl UsageConfig {
@@ -79,6 +82,12 @@ impl UsageConfig {
                 .ok_or("subscriptions require a wallet")?;
             if !subscriptions.required_callers.is_subset(&wallet.callers) {
                 return Err("each subscription caller must have a wallet policy".into());
+            }
+        }
+        if let Some(referrals) = &self.referrals {
+            referrals.validate()?;
+            if self.wallet.is_none() {
+                return Err("referrals require a wallet".into());
             }
         }
         Ok(())
@@ -176,7 +185,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=8 => {
+            1..=9 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -224,6 +233,11 @@ impl Store {
             vouchers::migrate(&tx).map_err(|_| "failed to migrate vouchers".to_owned())?;
             tx.pragma_update(None, "user_version", 8)
                 .map_err(|_| "failed to advance voucher schema".to_owned())?;
+        }
+        if version <= 8 {
+            referrals::migrate(&tx).map_err(|_| "failed to migrate referrals".to_owned())?;
+            tx.pragma_update(None, "user_version", 9)
+                .map_err(|_| "failed to advance referral schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;

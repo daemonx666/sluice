@@ -279,6 +279,7 @@ impl Store {
                 "UPDATE wallet_refunds SET provider_id=?2,state=?3,event_at=?4,updated_at=?5 WHERE id=?1",
                 params![update.refund_id, update.provider_id, new_state, event_at, observed],
             ).map_err(db_error)?;
+            super::referrals::reconcile(&tx,&existing.refund.order_id,&existing.refund.id,update.observed_at).map_err(|_| RefundError::Unavailable)?;
             let refund=tx.query_row(&format!("{SELECT} WHERE id=?1"),[&update.refund_id],row).map_err(|_| RefundError::Unavailable)?.refund;
             tx.commit().map_err(|_| RefundError::Unavailable)?;
             Ok(refund)

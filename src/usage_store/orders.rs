@@ -248,7 +248,11 @@ impl Store {
         }).await.map_err(|_| OrderError::Unavailable)?
     }
 
-    pub async fn record_checkout(&self, event: CheckoutUpdate) -> Result<(), OrderError> {
+    pub async fn record_checkout(
+        &self,
+        event: CheckoutUpdate,
+        referral: Option<&super::referrals::ReferralConfig>,
+    ) -> Result<(), OrderError> {
         if !valid_text(&event.event_id, 256)
             || !valid_text(&event.order_id, 256)
             || !valid_text(&event.session_id, 256)
@@ -268,6 +272,7 @@ impl Store {
             CheckoutState::Expired => "expired",
         };
         let connection = Arc::clone(&self.connection);
+        let referral = referral.cloned();
         tokio::task::spawn_blocking(move || {
             let mut conn=connection.lock().map_err(|_| OrderError::Unavailable)?;
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| OrderError::Unavailable)?;
@@ -293,6 +298,11 @@ impl Store {
             let state=if order.state == "paid" || event.state == CheckoutState::Paid { "paid" } else { "expired" };
             let intent=if event.state == CheckoutState::Paid { event.payment_intent.as_deref() } else { order.payment_intent.as_deref() };
             tx.execute("UPDATE wallet_orders SET provider_session=?2,payment_intent=?3,state=?4,updated_at=?5,checkout_url=NULL WHERE id=?1",params![event.order_id,event.session_id,intent,state,now]).map_err(db_error)?;
+            if event.state == CheckoutState::Paid && order.state != "paid"
+                && let Some(config) = &referral
+            {
+                super::referrals::award(&tx,&event.order_id,config,event.now).map_err(|_| OrderError::Unavailable)?;
+            }
             tx.execute("INSERT INTO wallet_checkout_events(event_id,order_id,session_id,payment_intent,amount_micros,state,received_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![event.event_id,event.order_id,event.session_id,event.payment_intent,amount,event_state,now]).map_err(db_error)?;
             tx.commit().map_err(|_| OrderError::Unavailable)
         }).await.map_err(|_| OrderError::Unavailable)?

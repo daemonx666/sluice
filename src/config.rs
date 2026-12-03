@@ -139,6 +139,9 @@ impl Config {
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;
+            if usage.referrals.is_some() && self.stripe.is_none() {
+                return Err("referrals require Stripe Checkout".into());
+            }
             if let Some(subscriptions) = &usage.subscriptions {
                 for plan in subscriptions.plans.values() {
                     if plan

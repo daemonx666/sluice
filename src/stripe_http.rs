@@ -320,9 +320,14 @@ pub async fn webhook(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(_) => return error(&id, StatusCode::BAD_REQUEST, "invalid_stripe_webhook"),
     };
+    let referral = g
+        .config
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.referrals.as_ref());
     let failure = match event {
         StripeEvent::Checkout(event) => {
-            match timeout_at(deadline, store.record_checkout(event)).await {
+            match timeout_at(deadline, store.record_checkout(event, referral)).await {
                 Ok(Ok(()) | Err(OrderError::NotFound)) => None,
                 Ok(Err(failure)) => Some(order_error(&id, failure)),
                 Err(_) => Some(order_error(&id, OrderError::Unavailable)),
