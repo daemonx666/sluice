@@ -177,6 +177,22 @@ impl Gateway {
             realtime_tasks: tokio_util::task::TaskTracker::new(),
         })
     }
+    pub(crate) async fn pricing_team(&self, caller: &str) -> Result<Option<String>, ()> {
+        let Some(pricing) = &self.pricing else {
+            return Ok(None);
+        };
+        if pricing.team_sales.is_empty() && pricing.team_upstream_sales.is_empty() {
+            return Ok(None);
+        }
+        self.usage
+            .as_ref()
+            .ok_or(())?
+            .identity_owner(caller)
+            .await
+            .map(|owner| owner.map(|owner| owner.team))
+            .map_err(|_| ())
+    }
+
     pub(crate) fn permits_upstream(&self, url: &reqwest::Url) -> bool {
         self.egress
             .as_ref()
@@ -933,7 +949,17 @@ async fn forward(
                     && !operation.is_job()
                     && !operation.is_cache()
                 {
-                    audit.enable_pricing(g.pricing.clone());
+                    let team = match timeout_at(deadline, g.pricing_team(name)).await {
+                        Ok(Ok(team)) => team,
+                        _ => {
+                            return reject(
+                                &mut audit,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "pricing_scope_unavailable",
+                            );
+                        }
+                    };
+                    audit.enable_pricing(g.pricing.clone(), team);
                 }
             }
             _ => {

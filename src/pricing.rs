@@ -10,6 +10,12 @@ pub struct Pricing {
     #[serde(default)]
     pub sales: BTreeMap<String, PricePlan>,
     #[serde(default)]
+    pub team_sales: BTreeMap<String, BTreeMap<String, PricePlan>>,
+    #[serde(default)]
+    pub upstream_sales: BTreeMap<String, BTreeMap<String, PricePlan>>,
+    #[serde(default)]
+    pub team_upstream_sales: BTreeMap<String, BTreeMap<String, BTreeMap<String, PricePlan>>>,
+    #[serde(default)]
     pub costs: BTreeMap<String, BTreeMap<String, PricePlan>>,
 }
 
@@ -40,10 +46,48 @@ pub struct Quote {
     pub cache_write_input_micros_per_million: Option<u64>,
     pub output_micros_per_million: Option<u64>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_upstream: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SaleScope<'a> {
+    pub alias: &'a str,
+    pub team: Option<&'a str>,
+    pub upstream: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct UsageTokens {
+    pub prompt: Option<u64>,
+    pub completion: Option<u64>,
+    pub cached: Option<u64>,
+    pub cache_write: Option<u64>,
+}
+
+pub struct AppliedSale<'a> {
+    pub plan: &'a PricePlan,
+    pub team: Option<&'a str>,
+    pub upstream: Option<&'a str>,
 }
 
 fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
+fn validate_aliases(aliases: &BTreeMap<String, PricePlan>) -> Result<(), String> {
+    if aliases.is_empty() {
+        return Err("empty pricing rules".into());
+    }
+    for (alias, plan) in aliases {
+        if !valid_name(alias) {
+            return Err("invalid pricing alias".into());
+        }
+        plan.validate()?;
+    }
+    Ok(())
 }
 
 impl Pricing {
@@ -68,35 +112,125 @@ impl Pricing {
                 plan.validate()?;
             }
         }
+        for (team, aliases) in &self.team_sales {
+            if !crate::usage_store::valid_identity_id(team) {
+                return Err("invalid pricing team".into());
+            }
+            validate_aliases(aliases)?;
+        }
+        for (upstream, aliases) in &self.upstream_sales {
+            if !valid_name(upstream) {
+                return Err("invalid pricing upstream".into());
+            }
+            validate_aliases(aliases)?;
+        }
+        for (team, upstreams) in &self.team_upstream_sales {
+            if !crate::usage_store::valid_identity_id(team) || upstreams.is_empty() {
+                return Err("invalid pricing team".into());
+            }
+            for (upstream, aliases) in upstreams {
+                if !valid_name(upstream) {
+                    return Err("invalid pricing upstream".into());
+                }
+                validate_aliases(aliases)?;
+            }
+        }
         Ok(())
     }
 
-    pub fn sale(
+    pub fn validate_sale_routes(
         &self,
-        alias: &str,
-        prompt: Option<u64>,
-        completion: Option<u64>,
-        cached: Option<u64>,
-        cache_write: Option<u64>,
-    ) -> Option<Quote> {
-        self.sales
-            .get(alias)
-            .map(|plan| plan.quote(prompt, completion, cached, cache_write))
+        models: &BTreeMap<String, Vec<crate::config::Target>>,
+    ) -> Result<(), String> {
+        let valid = |alias: &str, upstream: Option<&str>| {
+            models.get(alias).is_some_and(|targets| {
+                upstream
+                    .is_none_or(|upstream| targets.iter().any(|target| target.upstream == upstream))
+            })
+        };
+        for aliases in self.team_sales.values() {
+            if aliases.keys().any(|alias| !valid(alias, None)) {
+                return Err("unknown pricing alias".into());
+            }
+        }
+        for (upstream, aliases) in &self.upstream_sales {
+            if aliases.keys().any(|alias| !valid(alias, Some(upstream))) {
+                return Err("unknown pricing target".into());
+            }
+        }
+        for upstreams in self.team_upstream_sales.values() {
+            for (upstream, aliases) in upstreams {
+                if aliases.keys().any(|alias| !valid(alias, Some(upstream))) {
+                    return Err("unknown pricing target".into());
+                }
+            }
+        }
+        Ok(())
     }
 
-    pub fn cost(
-        &self,
-        upstream: &str,
-        model: &str,
-        prompt: Option<u64>,
-        completion: Option<u64>,
-        cached: Option<u64>,
-        cache_write: Option<u64>,
-    ) -> Option<Quote> {
-        self.costs
-            .get(upstream)?
-            .get(model)
-            .map(|plan| plan.quote(prompt, completion, cached, cache_write))
+    pub fn sale_plan(&self, scope: SaleScope<'_>) -> Option<AppliedSale<'_>> {
+        if let (Some(team), Some(upstream)) = (scope.team, scope.upstream)
+            && let Some((team_key, upstreams)) = self.team_upstream_sales.get_key_value(team)
+            && let Some((upstream_key, aliases)) = upstreams.get_key_value(upstream)
+            && let Some(plan) = aliases.get(scope.alias)
+        {
+            return Some(AppliedSale {
+                plan,
+                team: Some(team_key),
+                upstream: Some(upstream_key),
+            });
+        }
+        if let Some((team, aliases)) = scope
+            .team
+            .and_then(|team| self.team_sales.get_key_value(team))
+            && let Some(plan) = aliases.get(scope.alias)
+        {
+            return Some(AppliedSale {
+                plan,
+                team: Some(team),
+                upstream: None,
+            });
+        }
+        if let Some((upstream, aliases)) = scope
+            .upstream
+            .and_then(|upstream| self.upstream_sales.get_key_value(upstream))
+            && let Some(plan) = aliases.get(scope.alias)
+        {
+            return Some(AppliedSale {
+                plan,
+                team: None,
+                upstream: Some(upstream),
+            });
+        }
+        self.sales.get(scope.alias).map(|plan| AppliedSale {
+            plan,
+            team: None,
+            upstream: None,
+        })
+    }
+
+    pub fn sale(&self, scope: SaleScope<'_>, usage: UsageTokens) -> Option<Quote> {
+        let applied = self.sale_plan(scope)?;
+        let mut quote = applied.plan.quote(
+            usage.prompt,
+            usage.completion,
+            usage.cached,
+            usage.cache_write,
+        );
+        quote.pricing_team = applied.team.map(str::to_owned);
+        quote.pricing_upstream = applied.upstream.map(str::to_owned);
+        Some(quote)
+    }
+
+    pub fn cost(&self, upstream: &str, model: &str, usage: UsageTokens) -> Option<Quote> {
+        self.costs.get(upstream)?.get(model).map(|plan| {
+            plan.quote(
+                usage.prompt,
+                usage.completion,
+                usage.cached,
+                usage.cache_write,
+            )
+        })
     }
 }
 
@@ -135,6 +269,8 @@ impl PricePlan {
             cache_write_input_micros_per_million: None,
             output_micros_per_million: None,
             reason: None,
+            pricing_team: None,
+            pricing_upstream: None,
         };
         let result = (|| -> Result<u64, &'static str> {
             let prompt = prompt.ok_or("missing_prompt_tokens")?;
@@ -237,42 +373,68 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            team_sales: BTreeMap::new(),
+            upstream_sales: BTreeMap::new(),
+            team_upstream_sales: BTreeMap::new(),
             costs: BTreeMap::new(),
         }
+    }
+
+    fn sale(
+        p: &Pricing,
+        alias: &str,
+        prompt: Option<u64>,
+        completion: Option<u64>,
+        cached: Option<u64>,
+        cache_write: Option<u64>,
+    ) -> Option<Quote> {
+        p.sale(
+            SaleScope {
+                alias,
+                team: None,
+                upstream: None,
+            },
+            UsageTokens {
+                prompt,
+                completion,
+                cached,
+                cache_write,
+            },
+        )
     }
 
     #[test]
     fn whole_request_tiers_and_cache() {
         let p = pricing();
         assert!(p.validate().is_ok());
-        let q = p.sale("public", Some(9), Some(2), Some(4), None).unwrap();
+        let q = sale(&p, "public", Some(9), Some(2), Some(4), None).unwrap();
         assert_eq!(q.amount_micros, Some(11));
         assert_eq!(q.tier_min_input_tokens, Some(0));
-        let q = p.sale("public", Some(10), Some(2), None, None).unwrap();
+        let q = sale(&p, "public", Some(10), Some(2), None, None).unwrap();
         assert_eq!(q.amount_micros, Some(26));
         assert_eq!(q.tier_min_input_tokens, Some(10));
-        assert!(p.sale("missing", Some(1), Some(1), None, None).is_none());
+        assert!(sale(&p, "missing", Some(1), Some(1), None, None).is_none());
     }
 
     #[test]
     fn missing_invalid_and_overflow_are_unknown() {
         let mut p = pricing();
         assert_eq!(
-            p.sale("public", Some(3), Some(1), None, None)
+            sale(&p, "public", Some(3), Some(1), None, None)
                 .unwrap()
                 .reason
                 .as_deref(),
             Some("missing_cached_tokens")
         );
         assert_eq!(
-            p.sale("public", Some(3), Some(1), Some(4), None)
+            sale(&p, "public", Some(3), Some(1), Some(4), None)
                 .unwrap()
                 .reason
                 .as_deref(),
             Some("invalid_cached_tokens")
         );
         assert_eq!(
-            p.sale("public", None, Some(1), None, None)
+            sale(&p, "public", None, Some(1), None, None)
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -280,7 +442,7 @@ mod tests {
         );
         p.sales.get_mut("public").unwrap().tiers[1].input_micros_per_million = u64::MAX;
         assert_eq!(
-            p.sale("public", Some(u64::MAX), Some(u64::MAX), None, None)
+            sale(&p, "public", Some(u64::MAX), Some(u64::MAX), None, None)
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -296,7 +458,7 @@ mod tests {
         tier.cached_input_micros_per_million = None;
         tier.output_micros_per_million = 0;
         assert_eq!(
-            p.sale("public", Some(1), Some(0), None, None)
+            sale(&p, "public", Some(1), Some(0), None, None)
                 .unwrap()
                 .amount_micros,
             Some(1)
@@ -309,13 +471,11 @@ mod tests {
         let mut p = pricing();
         let tier = &mut p.sales.get_mut("public").unwrap().tiers[0];
         tier.cache_write_input_micros_per_million = Some(1_500_000);
-        let q = p
-            .sale("public", Some(9), Some(2), Some(4), Some(2))
-            .unwrap();
+        let q = sale(&p, "public", Some(9), Some(2), Some(4), Some(2)).unwrap();
         assert_eq!(q.amount_micros, Some(12));
         assert_eq!(q.cache_write_input_micros_per_million, Some(1_500_000));
         assert_eq!(
-            p.sale("public", Some(5), Some(0), Some(4), Some(2))
+            sale(&p, "public", Some(5), Some(0), Some(4), Some(2))
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -323,7 +483,7 @@ mod tests {
         );
         p.sales.get_mut("public").unwrap().tiers[0].cache_write_input_micros_per_million = None;
         assert_eq!(
-            p.sale("public", Some(5), Some(0), Some(1), Some(1))
+            sale(&p, "public", Some(5), Some(0), Some(1), Some(1))
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -336,5 +496,58 @@ mod tests {
                 .cache_write_input_micros_per_million,
             None
         );
+    }
+    #[test]
+    fn sale_rule_precedence_and_scope() {
+        let mut p = pricing();
+        let plan = |version: &str| {
+            let mut plan = p.sales["public"].clone();
+            plan.version = version.into();
+            plan
+        };
+        let (team, upstream, both) = (plan("team"), plan("upstream"), plan("both"));
+        p.team_sales
+            .insert("team".into(), [("public".into(), team)].into());
+        p.upstream_sales
+            .insert("provider".into(), [("public".into(), upstream)].into());
+        p.team_upstream_sales.insert(
+            "team".into(),
+            [("provider".into(), [("public".into(), both)].into())].into(),
+        );
+        let scope = |team, upstream| SaleScope {
+            alias: "public",
+            team,
+            upstream,
+        };
+        let check = |team, upstream, version, expected_team, expected_upstream| {
+            let selected = p.sale_plan(scope(team, upstream)).unwrap();
+            assert_eq!(
+                (
+                    selected.plan.version.as_str(),
+                    selected.team,
+                    selected.upstream
+                ),
+                (version, expected_team, expected_upstream)
+            );
+        };
+        check(
+            Some("team"),
+            Some("provider"),
+            "both",
+            Some("team"),
+            Some("provider"),
+        );
+        check(Some("team"), Some("other"), "team", Some("team"), None);
+        check(None, Some("provider"), "upstream", None, Some("provider"));
+        check(None, None, "v1", None, None);
+        let quote = p
+            .sale(
+                scope(Some("team"), Some("provider")),
+                UsageTokens::default(),
+            )
+            .unwrap();
+        assert_eq!(quote.pricing_team.as_deref(), Some("team"));
+        assert_eq!(quote.pricing_upstream.as_deref(), Some("provider"));
+        assert!(p.validate().is_ok());
     }
 }

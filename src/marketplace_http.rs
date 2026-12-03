@@ -3,6 +3,7 @@ use crate::{
     capabilities::{Input, Protocol},
     config::Config,
     gateway::Gateway,
+    pricing::{PricePlan, SaleScope},
 };
 use axum::{
     extract::State,
@@ -21,7 +22,24 @@ fn input_name(input: Input) -> &'static str {
     }
 }
 
-fn model(config: &Config, alias: &str) -> Option<Value> {
+fn display_price(currency: &str, plan: &PricePlan) -> Value {
+    let tiers: Vec<_> = plan
+        .tiers
+        .iter()
+        .map(|tier| {
+            json!({
+                "min_input_tokens":tier.min_input_tokens,
+                "input_micros_per_million":tier.input_micros_per_million,
+                "cached_input_micros_per_million":tier.cached_input_micros_per_million,
+                "cache_write_input_micros_per_million":tier.cache_write_input_micros_per_million,
+                "output_micros_per_million":tier.output_micros_per_million,
+            })
+        })
+        .collect();
+    json!({"currency":currency,"version":plan.version,"tiers":tiers})
+}
+
+fn model(config: &Config, alias: &str, team: Option<&str>) -> Option<Value> {
     let targets = config.models.get(alias)?;
     let mut protocols = BTreeSet::new();
     let mut inputs = BTreeSet::new();
@@ -58,24 +76,41 @@ fn model(config: &Config, alias: &str) -> Option<Value> {
             chat_stream = true;
         }
     }
-    let pricing = config
+    let configured = config
         .usage
         .as_ref()
-        .and_then(|usage| usage.pricing.as_ref())
-        .and_then(|pricing| {
-            pricing.sales.get(alias).map(|plan| {
-                let tiers: Vec<_> = plan.tiers.iter().map(|tier| json!({
-                "min_input_tokens":tier.min_input_tokens,
-                "input_micros_per_million":tier.input_micros_per_million,
-                "cached_input_micros_per_million":tier.cached_input_micros_per_million,
-                "cache_write_input_micros_per_million":tier.cache_write_input_micros_per_million,
-                "output_micros_per_million":tier.output_micros_per_million,
-            })).collect();
-                json!({"currency":pricing.currency,"version":plan.version,"tiers":tiers})
+        .and_then(|usage| usage.pricing.as_ref());
+    let pricing = configured.and_then(|pricing| {
+        pricing
+            .sale_plan(SaleScope {
+                alias,
+                team,
+                upstream: None,
             })
-        });
+            .map(|applied| display_price(&pricing.currency, applied.plan))
+    });
+    let mut upstream_pricing = Vec::new();
+    if let Some(pricing_config) = configured {
+        let upstreams: BTreeSet<_> = targets
+            .iter()
+            .map(|target| target.upstream.as_str())
+            .collect();
+        for upstream in upstreams {
+            if let Some(applied) = pricing_config.sale_plan(SaleScope {
+                alias,
+                team,
+                upstream: Some(upstream),
+            }) && applied.upstream.is_some()
+            {
+                let mut entry = display_price(&pricing_config.currency, applied.plan);
+                entry["upstream"] = json!(upstream);
+                upstream_pricing.push(entry);
+            }
+        }
+    }
     Some(json!({"id":alias,"protocols":protocols,"inputs":inputs,
-        "chat":chat,"chat_stream":chat_stream,"tools":tools,"pricing":pricing}))
+        "chat":chat,"chat_stream":chat_stream,"tools":tools,"pricing":pricing,
+        "upstream_pricing":upstream_pricing}))
 }
 
 pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
@@ -90,10 +125,20 @@ pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response
             "marketplace_unavailable",
         );
     };
+    let team = match g.pricing_team(caller).await {
+        Ok(team) => team,
+        Err(()) => {
+            return error(
+                &id,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "marketplace_unavailable",
+            );
+        }
+    };
     let aliases: BTreeSet<_> = caller_config.models.iter().collect();
     let models: Vec<_> = aliases
         .into_iter()
-        .filter_map(|alias| model(&g.config, alias))
+        .filter_map(|alias| model(&g.config, alias, team.as_deref()))
         .collect();
     response(
         &id,
@@ -127,10 +172,10 @@ streaming = true
 "#,
         )
         .unwrap();
-        let legacy = model(&config, "legacy").unwrap();
+        let legacy = model(&config, "legacy", None).unwrap();
         assert_eq!(legacy["chat"], true);
         assert_eq!(legacy["chat_stream"], true);
-        let converted = model(&config, "converted").unwrap();
+        let converted = model(&config, "converted", None).unwrap();
         assert_eq!(converted["chat"], true);
         assert_eq!(converted["chat_stream"], true);
         assert_eq!(

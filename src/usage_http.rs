@@ -183,6 +183,8 @@ const COLUMNS: &[&str] = &[
     "charge_micros",
     "upstream_cost_micros",
     "cache_write_input_tokens",
+    "pricing_team",
+    "pricing_upstream",
 ];
 
 fn csv_cell(value: &Value) -> String {
@@ -218,6 +220,8 @@ fn csv_rows(rows: &[Value]) -> String {
                     match *key {
                         "price_version" => row.pointer("/charge/version"),
                         "charge_micros" => row.pointer("/charge/amount_micros"),
+                        "pricing_team" => row.pointer("/charge/pricing_team"),
+                        "pricing_upstream" => row.pointer("/charge/pricing_upstream"),
                         _ => row.get(*key),
                     }
                     .unwrap_or(&Value::Null),

@@ -196,6 +196,9 @@ impl Config {
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;
+            if let Some(pricing) = &usage.pricing {
+                pricing.validate_sale_routes(&self.models)?;
+            }
             if usage.referrals.is_some() && self.stripe.is_none() {
                 return Err("referrals require Stripe Checkout".into());
             }

@@ -106,6 +106,7 @@ function renderMarket() {
         + " · 输出 " + money(tier.output_micros_per_million, currency);
       card.append(element("p", summary + (tiers.length > 1 ? " 起" : ""), "muted"));
     }
+    if (model.upstream_pricing?.length) card.append(element("p", "实际费用可能因上游而异", "muted"));
     if (model.chat) {
       const button = element("button", "在 Playground 使用");
       button.type = "button";

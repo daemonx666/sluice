@@ -24,7 +24,41 @@ class Identity(unittest.TestCase):
 
     def start_process(self):
         if not hasattr(self, "identity_configured"):
-            config = self.path.read_text() + '''
+            config = self.path.read_text()
+            if self._testMethodName.startswith("test_team_pricing_"):
+                start = config.index("[usage.pricing.sales.chat]")
+                end = config.index("[usage.pricing.costs.provider.real-model]")
+                config = config[:start] + '''[usage.pricing.sales.chat]
+version = "default-price"
+tiers = [{ min_input_tokens = 0, input_micros_per_million = 1000000, output_micros_per_million = 1000000 }]
+''' + config[end:]
+                config = config.replace('chat = [{ upstream = "provider", model = "real-model" }]',
+                                        'chat = [{ upstream = "provider", model = "real-model", priority = 0 }, { upstream = "backup", model = "real-model", priority = 1 }]')
+                upstream_port = self.server.server_address[1]
+                config += f'''
+[upstreams.backup]
+base_url = "http://127.0.0.1:{upstream_port}/v1"
+[upstreams.backup.accounts]
+fallback = "USAGE_ACCOUNT_B"
+[upstreams.backup.models.real-model]
+protocols = ["chat_completions"]
+inputs = ["text"]
+tools = true
+streaming = true
+[usage.pricing.team_sales.alpha.chat]
+version = "alpha-team"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 2000000, output_micros_per_million = 2000000 }}]
+[usage.pricing.team_sales.beta.chat]
+version = "beta-private"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 5000000, output_micros_per_million = 5000000 }}]
+[usage.pricing.upstream_sales.provider.chat]
+version = "provider-price"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 3000000, output_micros_per_million = 3000000 }}]
+[usage.pricing.team_upstream_sales.alpha.provider.chat]
+version = "alpha-provider"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 4000000, output_micros_per_million = 4000000 }}]
+'''
+            config += '''
 [management]
 identity = true
 [callers.legacy]
@@ -81,6 +115,57 @@ models = ["chat"]
             return response.status
         finally:
             conn.close()
+
+    def test_team_pricing_precedence_marketplace_and_cross_team_isolation(self):
+        self.create_binding("alpha", "alice", "a")
+        self.create_binding("beta", "bob", "b")
+        expected = [(CALLER_A, "alpha-provider", 20, "alpha", "provider"),
+                    (CALLER_B, "beta-private", 25, "beta", None),
+                    (LEGACY, "provider-price", 15, None, "provider")]
+        for key, version, amount, team, upstream in expected:
+            with self.subTest(version=version):
+                status, headers, raw = self.chat(key)
+                self.assertEqual(status, 200, raw)
+                row = self.wait_row(headers["x-request-id"], key)
+                quote = row["charge"]
+                self.assertEqual((quote["version"], quote["amount_micros"], quote.get("pricing_team"), quote.get("pricing_upstream")),
+                                 (version, amount, team, upstream))
+                self.assertEqual(row["upstream"], "provider")
+        expected_market = [(CALLER_A, "alpha-team", "alpha-provider", "beta-private"),
+                           (CALLER_B, "beta-private", None, "alpha-provider"),
+                           (LEGACY, "default-price", "provider-price", "alpha-team")]
+        for key, base_version, provider_version, forbidden in expected_market:
+            with self.subTest(base=base_version):
+                status, _, raw = self.request("GET", "/v1/marketplace", key=key)
+                self.assertEqual(status, 200, raw)
+                model = next(model for model in json.loads(raw)["models"] if model["id"] == "chat")
+                self.assertEqual(model["pricing"]["version"], base_version)
+                entries = model["upstream_pricing"]
+                if provider_version is not None:
+                    self.assertTrue(any(item["upstream"] == "provider" and item["version"] == provider_version for item in entries))
+                else:
+                    self.assertFalse(any(item["upstream"] == "provider" for item in entries))
+                self.assertNotIn(forbidden, raw.decode())
+
+    def test_team_pricing_uses_actual_fallback_upstream_not_failed_preference(self):
+        self.create_binding("alpha", "alice", "a")
+        self.server.fail_first = True
+        status, headers, raw = self.chat(CALLER_A)
+        self.assertEqual(status, 200, raw)
+        row = self.wait_row(headers["x-request-id"], CALLER_A)
+        self.assertEqual(row["upstream"], "backup")
+        self.assertEqual([(attempt["upstream"], attempt["status"]) for attempt in row["attempts"]],
+                         [("provider", 429), ("backup", 200)])
+        self.assertEqual((row["charge"]["version"], row["charge"]["amount_micros"],
+                          row["charge"].get("pricing_team"), row["charge"].get("pricing_upstream")),
+                         ("alpha-team", 10, "alpha", None))
+        status, headers, raw = self.chat(LEGACY)
+        self.assertEqual(status, 200, raw)
+        row = self.wait_row(headers["x-request-id"], LEGACY)
+        self.assertEqual(row["upstream"], "backup")
+        self.assertEqual((row["charge"]["version"], row["charge"]["amount_micros"],
+                          row["charge"].get("pricing_team"), row["charge"].get("pricing_upstream")),
+                         ("default-price", 5, None, None))
 
     def test_management_rbac_idempotent_immutable_bindings_and_owner_view(self):
         self.assertEqual(self.request("GET", BASE, key=None)[0], 401)

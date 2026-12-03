@@ -1,5 +1,6 @@
 use crate::distributed_traffic::SharedAdmission;
 use crate::{
+    pricing::{Pricing, SaleScope, UsageTokens},
     traffic::Admission,
     usage_store::{AttemptRecord, UsagePermit, UsageRecord},
 };
@@ -31,7 +32,8 @@ pub struct Audit {
     completion: Option<u64>,
     cached: Option<u64>,
     cache_write: Option<u64>,
-    pricing: Option<Arc<crate::pricing::Pricing>>,
+    pricing: Option<Arc<Pricing>>,
+    price_team: Option<String>,
     total: Option<u64>,
     finished: bool,
     pub protocol: crate::capabilities::Protocol,
@@ -64,6 +66,7 @@ impl Audit {
             cached: None,
             cache_write: None,
             pricing: None,
+            price_team: None,
             total: None,
             finished: false,
             protocol: crate::capabilities::Protocol::ChatCompletions,
@@ -104,8 +107,9 @@ impl Audit {
         }
     }
 
-    pub fn enable_pricing(&mut self, pricing: Option<Arc<crate::pricing::Pricing>>) {
+    pub fn enable_pricing(&mut self, pricing: Option<Arc<Pricing>>, team: Option<String>) {
         self.pricing = pricing;
+        self.price_team = team;
     }
 
     pub fn reserve_usage(&mut self, permit: UsagePermit) {
@@ -171,13 +175,20 @@ impl Audit {
             .or_else(|| self.prompt?.checked_add(self.completion?))
             .filter(|tokens| *tokens <= i64::MAX as u64);
         let (currency, charge, upstream_cost_micros) = if let Some(pricing) = &self.pricing {
+            let metered = UsageTokens {
+                prompt: self.prompt,
+                completion: self.completion,
+                cached: self.cached,
+                cache_write: self.cache_write,
+            };
             let charge = if status == 200 {
                 pricing.sale(
-                    &self.alias,
-                    self.prompt,
-                    self.completion,
-                    self.cached,
-                    self.cache_write,
+                    SaleScope {
+                        alias: &self.alias,
+                        team: self.price_team.as_deref(),
+                        upstream: (!self.upstream.is_empty()).then_some(self.upstream.as_str()),
+                    },
+                    metered,
                 )
             } else {
                 None
@@ -185,20 +196,12 @@ impl Audit {
             let last = self.attempt_rows.len();
             for (index, attempt) in self.attempt_rows.iter_mut().enumerate() {
                 if attempt.dispatched {
-                    let (prompt, output, cached, cache_write) =
-                        if index + 1 == last && status == 200 {
-                            (self.prompt, self.completion, self.cached, self.cache_write)
-                        } else {
-                            (None, None, None, None)
-                        };
-                    attempt.cost = pricing.cost(
-                        &attempt.upstream,
-                        &attempt.model,
-                        prompt,
-                        output,
-                        cached,
-                        cache_write,
-                    );
+                    let tokens = if index + 1 == last && status == 200 {
+                        metered
+                    } else {
+                        UsageTokens::default()
+                    };
+                    attempt.cost = pricing.cost(&attempt.upstream, &attempt.model, tokens);
                 }
             }
             let cost = self
