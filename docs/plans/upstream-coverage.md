@@ -5,7 +5,7 @@
 | 统一能力 | New API 的入口或实现 | Sub2API 的入口或实现 | Sluice 首版覆盖及后续边界 |
 | --- | --- | --- | --- |
 | 发现模型、选择模型 | 模型列表、映射、模型供应商管理 | 模型列表、模型广场、复合分组白名单 | 部分。共用一个别名目录和调用方权限；价格展示、在线编辑后续。 |
-| 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat、Responses、Messages、Gemini 原生 JSON 与 SSE 共用转发管线。跨协议转换与服务端上下文管理分批交付。路径别名沿用相同处理器。 |
+| 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat、Responses、Messages、Gemini 原生 JSON 与 SSE 共用转发管线。Chat ↔ Responses 支持文本和自定义函数的 JSON 与 SSE 转换；可管理显式保存的 Responses 标识。其他跨供应商转换和资源类型留待各自适配。路径别名沿用相同处理器。 |
 | 实时长连接和上下文 | Realtime、Responses WebSocket | Realtime、Responses WebSocket、Gemini cachedContents、count_tokens 等 | 后续。按传输和协议扩展。 |
 | 多模态、向量及任务 | 图像、音频、向量、重排、视频和第三方异步任务插件 | 图片、视频、向量、异步生成与制品、厂商专用接口 | 后续。统一任务标识、轮询、取消、产物生命周期；同步与异步各走对应契约。 |
 | 供应商和认证适配 | 渠道适配器、多密钥、凭证刷新 | OAuth/API Key、各类订阅账号、账号导入和令牌生命周期 | 部分。OpenAI 兼容 HTTP 和管理员配置的 API Key；OAuth、云供应商签名、订阅刷新后续。 |

@@ -27,6 +27,23 @@ class Upstream(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.calls.append((self.path, self.headers.get("Authorization"), body))
             result = self.server.reply
+            stream_parts = self.server.stream_parts
+        if stream_parts is not None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(stream_parts[0])
+                self.wfile.flush()
+                self.server.first_sent.set()
+                self.server.release.wait(8)
+                self.wfile.write(stream_parts[1])
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.close_connection = True
+            return
         payload = json.dumps(result).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -44,6 +61,9 @@ class ProtocolConversion(unittest.TestCase):
         self.server.lock = threading.Lock()
         self.server.calls = []
         self.server.reply = {}
+        self.server.stream_parts = None
+        self.server.first_sent = threading.Event()
+        self.server.release = threading.Event()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.stop_server)
         self.port = free_port()
@@ -93,6 +113,7 @@ models = ["chat-via-responses", "responses-via-chat", "chat-native-first", "resp
         self.fail("gateway startup timed out")
 
     def stop_server(self):
+        self.server.release.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -121,6 +142,7 @@ models = ["chat-via-responses", "responses-via-chat", "chat-native-first", "resp
     def reply(self, value):
         with self.server.lock:
             self.server.reply = value
+            self.server.stream_parts = None
 
     def calls(self):
         with self.server.lock:
@@ -190,9 +212,9 @@ models = ["chat-via-responses", "responses-via-chat", "chat-native-first", "resp
 
     def test_unsupported_conversion_requests_never_go_outbound(self):
         cases = [
-            ("/v1/chat/completions", {"model": "chat-via-responses", "messages": [], "stream": True}),
+            ("/v1/chat/completions", {"model": "chat-via-responses", "messages": [], "stream": True, "response_format": {"type": "json_object"}}),
             ("/v1/chat/completions", {"model": "chat-via-responses", "messages": [], "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}}),
-            ("/v1/responses", {"model": "responses-via-chat", "input": "hi", "stream": True}),
+            ("/v1/responses", {"model": "responses-via-chat", "input": "hi", "stream": True, "store": True}),
             ("/v1/responses", {"model": "responses-via-chat", "input": "hi", "store": True}),
             ("/v1/responses", {"model": "responses-via-chat", "input": "hi", "previous_response_id": "resp_existing"}),
             ("/v1/responses", {"model": "responses-via-chat", "input": "hi", "text": {"format": {"type": "json_schema", "name": "x", "schema": {"type": "object"}}}}),
@@ -216,6 +238,126 @@ models = ["chat-via-responses", "responses-via-chat", "chat-native-first", "resp
             self.assertEqual(status, 200, raw)
             self.assertEqual(json.loads(raw)["model"], "responses-native-first")
         self.assertTrue(all(path == "/v1/responses" and body["model"] == "responses-real" for path, _, body in self.calls()[4:]))
+
+    @staticmethod
+    def frame(value, event=None):
+        prefix = ("event: " + event + "\n") if event else ""
+        return (prefix + "data: " + json.dumps(value, separators=(",", ":")) + "\n\n").encode()
+
+    @staticmethod
+    def parsed_sse(raw):
+        events = []
+        for block in raw.decode().replace("\r\n", "\n").split("\n\n"):
+            data = [line[5:].strip() for line in block.splitlines() if line.startswith("data:")]
+            if data and data != ["[DONE]"]:
+                events.append(json.loads("\n".join(data)))
+        return events
+
+    def stream_request(self, path, body, first, rest):
+        with self.server.lock:
+            self.server.stream_parts = (first, rest)
+        self.server.first_sent.clear()
+        self.server.release.clear()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", path, json.dumps(body), {"Authorization": "Bearer " + CALLER, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(self.server.first_sent.wait(2))
+        first_event = bytearray()
+        while True:
+            line = response.readline()
+            self.assertTrue(line, "stream closed before an event was delivered")
+            first_event.extend(line)
+            if line in (b"\n", b"\r\n") and b"data:" in first_event:
+                break
+        self.assertFalse(self.server.release.is_set(), "first event must arrive before upstream completion")
+        self.server.release.set()
+        try:
+            remainder = response.read()
+        except http.client.IncompleteRead as exc:
+            remainder = exc.partial
+        return bytes(first_event) + remainder
+
+    def test_chat_upstream_converts_to_early_responses_events(self):
+        def chunk(delta, finish=None):
+            return {"id": "chat_stream", "object": "chat.completion.chunk", "created": 1, "model": "chat-real",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        first = self.frame(chunk({"role": "assistant", "content": "hello"}))
+        rest = (self.frame(chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                                 "function": {"name": "lookup", "arguments": "{\"q\":"}}]})) +
+                self.frame(chunk({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]})) +
+                self.frame(chunk({}, "tool_calls")) + b"data: [DONE]\n\n")
+        raw = self.stream_request("/v1/responses", {"model": "responses-via-chat", "input": "hi", "store": False, "stream": True}, first, rest)
+        events = self.parsed_sse(raw)
+        kinds = [event["type"] for event in events]
+        self.assertIn("response.created", kinds)
+        self.assertIn("response.output_text.delta", kinds)
+        self.assertIn("response.function_call_arguments.delta", kinds)
+        self.assertEqual(kinds[-1], "response.completed")
+        self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), "hello")
+        self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.function_call_arguments.delta"), '{"q":1}')
+        self.assertEqual((self.calls()[0][0], self.calls()[0][1]), ("/v1/chat/completions", "Bearer " + ACCOUNT))
+        self.assertEqual(self.calls()[0][2]["model"], "chat-real")
+
+    def test_responses_upstream_converts_to_early_chat_deltas_and_done(self):
+        message = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": "hello", "annotations": []}]}
+        function = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup",
+                    "arguments": '{"q":1}', "status": "completed"}
+        first = (self.frame({"type": "response.created", "sequence_number": 0, "response": {"id": "resp_1", "object": "response",
+                             "created_at": 1, "model": "responses-real", "status": "in_progress", "output": []}}, "response.created") +
+                 self.frame({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0,
+                             "item": {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}, "response.output_item.added") +
+                 self.frame({"type": "response.content_part.added", "sequence_number": 2, "item_id": "msg_1", "output_index": 0,
+                             "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}, "response.content_part.added") +
+                 self.frame({"type": "response.output_text.delta", "sequence_number": 3, "item_id": "msg_1", "output_index": 0,
+                             "content_index": 0, "delta": "hello"}, "response.output_text.delta"))
+        rest = (self.frame({"type": "response.output_text.done", "sequence_number": 4, "item_id": "msg_1", "output_index": 0,
+                            "content_index": 0, "text": "hello"}, "response.output_text.done") +
+                self.frame({"type": "response.content_part.done", "sequence_number": 5, "item_id": "msg_1", "output_index": 0,
+                            "content_index": 0, "part": message["content"][0]}, "response.content_part.done") +
+                self.frame({"type": "response.output_item.done", "sequence_number": 6, "output_index": 0, "item": message}, "response.output_item.done") +
+                self.frame({"type": "response.output_item.added", "sequence_number": 7, "output_index": 1,
+                            "item": {**function, "arguments": "", "status": "in_progress"}}, "response.output_item.added") +
+                self.frame({"type": "response.function_call_arguments.delta", "sequence_number": 8, "item_id": "fc_1", "output_index": 1,
+                            "delta": '{"q":'}, "response.function_call_arguments.delta") +
+                self.frame({"type": "response.function_call_arguments.delta", "sequence_number": 9, "item_id": "fc_1", "output_index": 1,
+                            "delta": "1}"}, "response.function_call_arguments.delta") +
+                self.frame({"type": "response.function_call_arguments.done", "sequence_number": 10, "item_id": "fc_1", "output_index": 1,
+                            "name": "lookup", "arguments": '{"q":1}'}, "response.function_call_arguments.done") +
+                self.frame({"type": "response.output_item.done", "sequence_number": 11, "output_index": 1, "item": function}, "response.output_item.done") +
+                self.frame({"type": "response.completed", "sequence_number": 12, "response": {"id": "resp_1", "object": "response",
+                            "created_at": 1, "model": "responses-real", "status": "completed", "output": [message, function]}}, "response.completed"))
+        raw = self.stream_request("/v1/chat/completions", {"model": "chat-via-responses", "messages": [{"role": "user", "content": "hi"}], "stream": True}, first, rest)
+        events = self.parsed_sse(raw)
+        choices = [choice for event in events for choice in event.get("choices", [])]
+        self.assertEqual("".join(c.get("delta", {}).get("content") or "" for c in choices), "hello")
+        calls = [call for c in choices for call in c.get("delta", {}).get("tool_calls", [])]
+        self.assertTrue(any(call.get("id") == "call_1" for call in calls))
+        self.assertEqual("".join(call.get("function", {}).get("arguments", "") for call in calls), '{"q":1}')
+        self.assertTrue(any(c.get("finish_reason") == "tool_calls" for c in choices))
+        self.assertIn(b"data: [DONE]", raw)
+        self.assertEqual((self.calls()[0][0], self.calls()[0][1]), ("/v1/responses", "Bearer " + ACCOUNT))
+        self.assertEqual(self.calls()[0][2]["model"], "responses-real")
+
+    def test_truncated_or_malformed_upstream_never_fakes_success_terminal(self):
+        cases = [
+            ("/v1/responses", {"model": "responses-via-chat", "input": "hi", "store": False, "stream": True},
+             self.frame({"id": "chat_stream", "object": "chat.completion.chunk", "created": 1, "model": "chat-real", "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}]}), b"response.completed"),
+            ("/v1/chat/completions", {"model": "chat-via-responses", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+             self.frame({"type": "response.created", "sequence_number": 0, "response": {"id": "resp_bad", "object": "response", "created_at": 1, "model": "responses-real", "status": "in_progress", "output": []}}, "response.created") +
+             self.frame({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}, "response.output_item.added") +
+             self.frame({"type": "response.content_part.added", "sequence_number": 2, "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}, "response.content_part.added") +
+             self.frame({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "hi", "sequence_number": 3}, "response.output_text.delta"), b"[DONE]"),
+        ]
+        for path, body, first, terminal in cases:
+            for tail in (b"", b"data: {not-json}\n\n"):
+                with self.subTest(path=path, tail=tail):
+                    before = len(self.calls())
+                    raw = self.stream_request(path, body, first, tail)
+                    self.assertNotIn(terminal, raw)
+                    self.assertEqual(len(self.calls()), before + 1)
 
     def test_invalid_convert_from_profile_configuration_rejected_at_startup(self):
         bad_config = self.config.replace('model = "responses-real", convert_from = "chat_completions"', 'model = "chat-real", convert_from = "chat_completions"', 1)

@@ -1,4 +1,4 @@
-use crate::{protocol::Operation, response_context::ResponseContext};
+use crate::{bridge::BridgeStream, protocol::Operation, response_context::ResponseContext};
 use std::{io, time::Duration};
 
 use axum::body::Body;
@@ -272,6 +272,112 @@ pub async fn relay(
         }
     };
     Ok(Body::from_stream(stream))
+}
+
+struct ConvertedReader {
+    reader: EventReader,
+    alias: String,
+    upstream: Operation,
+    adapter: BridgeStream,
+}
+
+impl ConvertedReader {
+    async fn next(
+        &mut self,
+        deadline: Instant,
+        audit: &mut crate::audit::Audit,
+    ) -> io::Result<(Bytes, bool)> {
+        loop {
+            let raw = self.reader.next(deadline).await?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upstream conversion ended without a terminal event",
+                )
+            })?;
+            let (value, terminal) = match parse_event(&raw, &self.alias, self.upstream)? {
+                ParsedEvent::Keepalive(_) => continue,
+                ParsedEvent::Done(_) => (None, true),
+                ParsedEvent::Data(_, value, status, _) => {
+                    if status == Some(502) {
+                        return Err(io::Error::other("upstream conversion failed"));
+                    }
+                    (Some(value), status.is_some())
+                }
+            };
+            let events = self.adapter.feed(value.as_ref()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported upstream conversion event",
+                )
+            })?;
+            if let Some(usage) = value.as_ref().and_then(|value| self.upstream.usage(value)) {
+                audit.usage(&usage);
+            }
+            let mut bytes = Vec::new();
+            for event in events {
+                let prefix = if self.upstream == Operation::Chat {
+                    let kind = event
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| io::Error::other("missing Responses event type"))?;
+                    format!("event: {kind}\n")
+                } else {
+                    String::new()
+                };
+                bytes.extend_from_slice(&encode_event(prefix, &event)?);
+            }
+            if terminal && self.upstream == Operation::Responses {
+                bytes.extend_from_slice(b"data: [DONE]\n\n");
+            }
+            if !bytes.is_empty() || terminal {
+                return Ok((Bytes::from(bytes), terminal));
+            }
+        }
+    }
+}
+
+pub async fn relay_bridged(
+    response: reqwest::Response,
+    mut audit: crate::audit::Audit,
+    alias: String,
+    deadline: Instant,
+    first_deadline: Instant,
+    upstream: Operation,
+    adapter: BridgeStream,
+) -> Result<Body, (Box<crate::audit::Audit>, u16)> {
+    let mut reader = ConvertedReader {
+        reader: EventReader::new(response),
+        alias,
+        upstream,
+        adapter,
+    };
+    let first = match reader.next(first_deadline.min(deadline), &mut audit).await {
+        Ok(first) => first,
+        Err(error) => return Err((Box::new(audit), stream_error_status(&error))),
+    };
+    audit.first_byte();
+    let stream = async_stream::stream! {
+        let mut next=first;
+        loop {
+            let (bytes, done)=next;
+            if done { audit.finish(200,"success"); }
+            yield Ok::<Bytes,io::Error>(bytes);
+            if done { break; }
+            match reader.next(deadline,&mut audit).await {
+                Ok(event) => next=event,
+                Err(error) => { audit.finish(stream_error_status(&error),"stream_error"); yield Err(error); break; }
+            }
+        }
+    };
+    Ok(Body::from_stream(stream))
+}
+
+fn stream_error_status(error: &io::Error) -> u16 {
+    if error.kind() == io::ErrorKind::TimedOut {
+        504
+    } else {
+        502
+    }
 }
 
 #[cfg(test)]

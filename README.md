@@ -36,7 +36,7 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 为候选目标配置 `convert_from = "chat_completions"`，可用声明了 `responses` 的上游响应 Chat Completions 请求。配置 `convert_from = "responses"`，可用声明了 `chat_completions` 的上游响应 Responses 请求，客户端需显式传 `store: false`。有可用原生候选时优先使用原生转发。
 
-本批支持非流式文本、自定义函数定义、参数及工具结果。未实现等价转换的参数在转发前返回 400。转换得到的 Responses ID 用于标识本次响应。流式转换、托管上下文、多模态、结构化输出与内置工具仍按各自原生入口支持范围使用。
+支持普通和流式文本、自定义函数定义、参数及工具结果。流式转换按原生增量事件输出，要求单候选与可等价的结束事件。未实现等价转换的参数在转发前返回 400。转换得到的 Responses ID 用于标识本次响应。托管上下文、多模态、结构化输出与内置工具仍按各自原生入口支持范围使用。
 
 ### Responses 服务端上下文
 

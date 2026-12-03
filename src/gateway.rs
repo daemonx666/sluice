@@ -1,7 +1,7 @@
 use crate::{
     audit::Audit,
     auth::Auth,
-    bridge::Bridge,
+    bridge::{Bridge, BridgeStream},
     capabilities::{Protocol, Requirements},
     config::Config,
     protocol::Operation,
@@ -407,8 +407,7 @@ async fn forward(
     } else {
         &input
     };
-    let mut bridge = if !streaming
-        && context.previous.is_none()
+    let mut bridge = if context.previous.is_none()
         && g.config.models[&alias]
             .iter()
             .any(|target| target.convert_from == Some(operation.protocol()))
@@ -419,7 +418,7 @@ async fn forward(
     };
     let converted_requirements = bridge
         .as_ref()
-        .map(|bridge| Requirements::native(bridge.operation.protocol(), &bridge.body, false));
+        .map(|bridge| Requirements::native(bridge.operation.protocol(), &bridge.body, streaming));
     let route = RouteRequest {
         config: &g.config,
         alias: &alias,
@@ -622,6 +621,7 @@ async fn forward(
                         deadline,
                         first_deadline,
                         upstream_operation,
+                        include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
                     },
                     g.response_store.as_ref(),
                 )
@@ -690,6 +690,7 @@ struct ReplyTiming {
     deadline: Instant,
     first_deadline: Instant,
     upstream_operation: Operation,
+    include_usage: bool,
 }
 
 async fn complete(
@@ -706,6 +707,7 @@ async fn complete(
         deadline,
         first_deadline,
         upstream_operation,
+        include_usage,
     } = timing;
     if streaming {
         let valid = response
@@ -718,17 +720,31 @@ async fn complete(
             return reject(&mut audit, StatusCode::BAD_GATEWAY, "expected_event_stream");
         }
         let id = audit.id.clone();
-        return match stream::relay(
-            response,
-            audit,
-            alias,
-            deadline,
-            first_deadline,
-            operation,
-            context,
-        )
-        .await
-        {
+        let result = if upstream_operation == operation {
+            stream::relay(
+                response,
+                audit,
+                alias,
+                deadline,
+                first_deadline,
+                operation,
+                context,
+            )
+            .await
+        } else {
+            let adapter = BridgeStream::new(operation, alias.clone(), include_usage);
+            stream::relay_bridged(
+                response,
+                audit,
+                alias,
+                deadline,
+                first_deadline,
+                upstream_operation,
+                adapter,
+            )
+            .await
+        };
+        return match result {
             Ok(body) => tagged(
                 (
                     [
