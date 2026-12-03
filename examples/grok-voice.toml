@@ -1,0 +1,19 @@
+listen = "127.0.0.1:8080"
+
+[callers.voice-app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["grok-voice"]
+
+[models]
+grok-voice = [{ upstream = "xai", model = "grok-voice-latest" }]
+
+[upstreams.xai]
+base_url = "https://api.x.ai/v1"
+accounts = { primary = "XAI_API_KEY" }
+
+[upstreams.xai.models.grok-voice-latest]
+protocols = ["realtime"]
+inputs = ["text", "audio"]
+tools = true
+streaming = true
+binary_audio = true

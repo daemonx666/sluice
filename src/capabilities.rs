@@ -67,6 +67,8 @@ pub struct Profile {
     pub tools: bool,
     #[serde(default)]
     pub streaming: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary_audio: bool,
     #[serde(default = "default_inputs")]
     pub inputs: BTreeSet<Input>,
 }
@@ -85,6 +87,7 @@ impl Default for Profile {
             protocols: default_protocols(),
             tools: false,
             streaming: false,
+            binary_audio: false,
             inputs: default_inputs(),
         }
     }
@@ -94,6 +97,13 @@ impl Profile {
     pub fn validate(&self) -> Result<(), String> {
         if self.protocols.is_empty() || self.inputs.is_empty() {
             return Err("protocols and inputs must not be empty".into());
+        }
+        if self.binary_audio
+            && !(self.streaming
+                && self.protocols.contains(&Protocol::Realtime)
+                && self.inputs.contains(&Input::Audio))
+        {
+            return Err("binary_audio requires a streaming realtime audio profile".into());
         }
         Ok(())
     }
@@ -683,10 +693,26 @@ mod tests {
             protocols: [protocol].into_iter().collect(),
             tools: true,
             streaming: true,
+            binary_audio: false,
             inputs: [Input::Text, Input::Image, Input::Audio, Input::File]
                 .into_iter()
                 .collect(),
         }
+    }
+
+    #[test]
+    fn binary_audio_requires_realtime_audio_and_streaming_capabilities() {
+        let mut profile = full_profile(Protocol::Realtime);
+        profile.binary_audio = true;
+        assert!(profile.validate().is_ok());
+        profile.streaming = false;
+        assert!(profile.validate().is_err());
+        profile.streaming = true;
+        profile.inputs.remove(&Input::Audio);
+        assert!(profile.validate().is_err());
+        profile.inputs.insert(Input::Audio);
+        profile.protocols = [Protocol::Responses].into_iter().collect();
+        assert!(profile.validate().is_err());
     }
 
     #[test]

@@ -32,6 +32,8 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。Responses 可通过可选的持久化服务端上下文续聊。当前网关只接受经授权的 Sluice 资源引用，Responses 和 Gemini 显式缓存分别绑定调用方与上游账号。其余协议批次见[协议实施计划](docs/plans/2026-12-03-client-protocols.md)。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
 
+Grok Voice 复用 `/v1/realtime?model=grok-voice`。设置 `binary_audio = true` 后，带音频能力的模型可传递双向 WebSocket 二进制帧。函数完成事件按当前连接登记调用 ID，客户端可提交该调用的结果。网关记录连接耗时及上游返回的可识别用量。按音频时长收费的供应商仍使用账单对账。[完整配置](examples/grok-voice.toml) · [Grok Speech to Speech](https://docs.grok.com/developers/model-capabilities/audio/speech-to-speech)
+
 ### Amazon Bedrock Converse
 
 通过 `POST /v1/bedrock/converse`、`POST /v1/bedrock/converse-stream` 或 `POST /v1/bedrock/count-tokens` 调用。客户端使用 Sluice Bearer Key，在 AWS JSON 请求体中加上 `model` 别名。计数使用 `input.converse`。网关使用映射后的模型 ID 或推理配置 ARN 构造路径，并用上游账号执行 SigV4 签名。能力声明为 `bedrock_converse`，按模型选择工具、流式和内联媒体类型。上游 IAM 角色应仅授予所需的模型调用权限。[配置示例](examples/bedrock.toml) · [AWS Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) · [AWS CountTokens](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html)

@@ -263,6 +263,15 @@ fn settings(
             return false;
         }
     }
+    for path in ["/audio/input/transport", "/audio/output/transport"] {
+        if let Some(transport) = value.pointer(path) {
+            match transport.as_str() {
+                Some("json") => {}
+                Some("binary") if profile.binary_audio => {}
+                _ => return false,
+            }
+        }
+    }
     if value
         .get("tools")
         .is_some_and(|v| !v.is_null() && !tools(v, profile.tools))
@@ -502,6 +511,10 @@ pub async fn relay(
                     ClientMessage::Close(_) => break,
                     ClientMessage::Ping(v) => Message::Ping(v),
                     ClientMessage::Pong(v) => Message::Pong(v),
+                    ClientMessage::Binary(data) if profile.binary_audio && data.len() <= MAX_FRAME_BYTES => {
+                        if !dispatch.allows(&audit.caller).await { outcome=(401,"invalid_api_key"); break; }
+                        Message::Binary(data)
+                    }
                     ClientMessage::Binary(_) => { outcome=(400,"realtime_invalid_event"); break; }
                 };
                 if !matches!(timeout(WRITE_TIMEOUT, upstream.send(send)).await, Ok(Ok(()))) { outcome=(502,"realtime_upstream_error"); break; }
@@ -514,11 +527,20 @@ pub async fn relay(
                         let Ok(mut value) = serde_json::from_str::<Value>(&text) else { outcome=(502,"realtime_upstream_error"); break; };
                         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
                         if !profile.inputs.contains(&Input::Audio) && (kind.contains("audio") || contains_kind(&value,"output_audio")) { outcome=(502,"realtime_unexpected_audio"); break; }
-                        if !profile.tools && contains_kind(&value,"function_call") { outcome=(502,"realtime_unexpected_tool"); break; }
+                        let arguments_done = kind == "response.function_call_arguments.done";
+                        if !profile.tools && (kind.starts_with("response.function_call_") || contains_kind(&value,"function_call")) {
+                            outcome=(502,"realtime_unexpected_tool"); break;
+                        }
                         if usage.event(&value).is_err() { outcome=(502,"realtime_invalid_usage"); break; }
-                        if let Some(id) = value.get("item")
-                            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
-                            .and_then(|item| item.get("call_id")).and_then(Value::as_str)
+                        let dispatched_call = if arguments_done {
+                            value.get("call_id").and_then(Value::as_str)
+                        } else {
+                            value.get("item")
+                                .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+                                .and_then(|item| item.get("call_id")).and_then(Value::as_str)
+                        };
+                        if let Some(id) = dispatched_call
+                            && !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
                         {
                             if calls.len() >= MAX_IDS && !calls.contains(id) { outcome=(502,"realtime_limit"); break; }
                             calls.insert(id.to_owned());
@@ -546,6 +568,10 @@ pub async fn relay(
                         }
                         audit.first_byte();
                         ClientMessage::Text(value.to_string().into())
+                    }
+                    Message::Binary(data) if profile.binary_audio && data.len() <= MAX_FRAME_BYTES => {
+                        audit.first_byte();
+                        ClientMessage::Binary(data)
                     }
                     Message::Close(_) => break,
                     Message::Ping(v) => ClientMessage::Ping(v),

@@ -38,6 +38,7 @@ class RealtimeWS(unittest.IsolatedAsyncioTestCase):
         path.write_text(f'''listen = "127.0.0.1:{self.port}"
 [models]
 voice = [{{ upstream = "provider", model = "voice-real" }}]
+grok = [{{ upstream = "provider", model = "grok-voice-latest" }}]
 text-only = [{{ upstream = "provider", model = "text-real" }}]
 no-realtime = [{{ upstream = "provider", model = "chat-real" }}]
 [upstreams.provider]
@@ -49,6 +50,12 @@ protocols = ["realtime"]
 inputs = ["text", "audio"]
 tools = true
 streaming = true
+[upstreams.provider.models.grok-voice-latest]
+protocols = ["realtime"]
+inputs = ["text", "audio"]
+tools = true
+streaming = true
+binary_audio = true
 [upstreams.provider.models.text-real]
 protocols = ["realtime"]
 inputs = ["text"]
@@ -61,7 +68,7 @@ tools = false
 streaming = false
 [callers.team]
 key_env = "REALTIME_CALLER"
-models = ["voice", "text-only", "no-realtime"]
+models = ["voice", "grok", "text-only", "no-realtime"]
 [callers.other]
 key_env = "REALTIME_OTHER"
 models = ["text-only"]
@@ -130,6 +137,11 @@ reservation_micros = 5
         try:
             await ws.send(json.dumps({"type": "session.created", "event_id": "evt_1", "session": session}))
             async for raw in ws:
+                if isinstance(raw, bytes):
+                    self.frames.append(raw)
+                    await self.received.put(raw)
+                    await ws.send(raw)
+                    continue
                 event = json.loads(raw)
                 self.frames.append(event)
                 await self.received.put(event)
@@ -142,6 +154,9 @@ reservation_micros = 5
                     turn += 1
                     await ws.send(json.dumps({"type": "response.created", "event_id": "evt_3", "response":
                                               {"id": f"resp_local_{turn}", "object": "realtime.response", "status": "in_progress", "model": model, "output": []}}))
+                    if model == "grok-voice-latest":
+                        await ws.send(json.dumps({"type": "response.function_call_arguments.done",
+                                                  "call_id": "grok-call-local", "name": "lookup", "arguments": "{}"}))
                     await ws.send(json.dumps({"type": "response.done", "event_id": "evt_4", "response":
                                               {"id": f"resp_local_{turn}", "object": "realtime.response", "status": "completed", "model": model, "output": [],
                                                "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}}}))
@@ -180,6 +195,45 @@ reservation_micros = 5
         self.assertEqual(responses[1]["response"]["model"], "voice")
         self.assertEqual(responses[2]["response"]["model"], "voice")
         self.assertNotIn("voice-real", json.dumps(responses))
+
+    async def test_grok_voice_binary_and_standalone_function_call_reuse_realtime_session(self):
+        ws = await self.connect("model=grok")
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws, "grok")
+        path, auth = await asyncio.wait_for(self.accepted.get(), 3)
+        self.assertEqual(parse_qs(urlsplit(path).query), {"model": ["grok-voice-latest"]})
+        self.assertEqual(auth, "Bearer " + ACCOUNT)
+
+        update = {"type": "session.update", "session": {
+            "voice": "eve",
+            "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}, "transport": "binary"},
+                      "output": {"format": {"type": "audio/pcm", "rate": 24000}, "transport": "binary"}},
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}}
+        await ws.send(json.dumps(update))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "session.updated")
+        self.assertEqual(await asyncio.wait_for(self.received.get(), 3), update)
+        sample = bytes([0, 1, 4, 255])
+        await ws.send(sample)
+        self.assertEqual(await asyncio.wait_for(ws.recv(), 3), sample)
+        self.assertEqual(await asyncio.wait_for(self.received.get(), 3), sample)
+        await ws.send(json.dumps({"type": "response.create"}))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        arguments = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(arguments["type"], "response.function_call_arguments.done")
+        self.assertEqual(arguments["call_id"], "grok-call-local")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.done")
+        self.assertEqual((await asyncio.wait_for(self.received.get(), 3))["type"], "response.create")
+
+        output = {"type": "conversation.item.create", "item": {
+            "type": "function_call_output", "call_id": "grok-call-local", "output": "{}"}}
+        await ws.send(json.dumps(output))
+        self.assertEqual(await asyncio.wait_for(self.received.get(), 3), output)
+        before = len(self.frames)
+        output["item"]["call_id"] = "not-issued-to-this-session"
+        await ws.send(json.dumps(output))
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+        self.assertEqual(len(self.frames), before)
 
     async def test_bad_handshakes_never_reach_upstream(self):
         for query, key in (("model=voice", "wrong"), ("model=voice&call_id=private", CALLER),
