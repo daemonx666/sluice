@@ -219,14 +219,14 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
         Err(e) => return e,
     };
     let worker = Arc::clone(&g);
-    let revision = match tokio::time::timeout(
+    let revisions = match tokio::time::timeout(
         TIMEOUT,
         tokio::task::spawn_blocking(move || {
             worker
                 .admin_state
                 .as_ref()
                 .ok_or(AdminError::Unavailable)?
-                .revision()
+                .status()
         }),
     )
     .await
@@ -251,7 +251,7 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revision,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"cluster_enabled":g.cluster.is_some()}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"admin":{"id":actor,"role":role},"models":models,"callers":callers,"accounts":accounts,"cluster_enabled":g.cluster.is_some()}),
     )
 }
 
@@ -443,6 +443,8 @@ struct ConfigInput {
 #[serde(deny_unknown_fields)]
 struct RollbackInput {
     revision: String,
+    #[serde(default)]
+    allow_stage: bool,
 }
 
 fn valid_revision(revision: &str) -> bool {
@@ -467,9 +469,9 @@ async fn change(g: Arc<Gateway>, req: Request, action: &'static str) -> Response
             return error(&id, StatusCode::BAD_REQUEST, "invalid_management_body");
         }
     };
-    let (revision, source) = if action == "rollback" {
+    let (revision, source, allow_stage) = if action == "rollback" {
         match serde_json::from_slice::<RollbackInput>(&bytes) {
-            Ok(v) => (v.revision, None),
+            Ok(v) => (v.revision, None, v.allow_stage),
             Err(_) => {
                 audit(&actor, action, "invalid_body", &id);
                 return error(&id, StatusCode::BAD_REQUEST, "invalid_management_body");
@@ -477,7 +479,7 @@ async fn change(g: Arc<Gateway>, req: Request, action: &'static str) -> Response
         }
     } else {
         match serde_json::from_slice::<ConfigInput>(&bytes) {
-            Ok(v) => (v.revision, Some(v.toml)),
+            Ok(v) => (v.revision, Some(v.toml), action == "stage"),
             Err(_) => {
                 audit(&actor, action, "invalid_body", &id);
                 return error(&id, StatusCode::BAD_REQUEST, "invalid_management_body");
@@ -497,12 +499,13 @@ async fn change(g: Arc<Gateway>, req: Request, action: &'static str) -> Response
                 &revision,
                 source.as_deref().ok_or(AdminError::Invalid)?,
             ),
-            "apply" => state.apply(
+            "apply" | "stage" => state.apply(
                 &worker,
                 &revision,
                 source.as_deref().ok_or(AdminError::Invalid)?,
+                allow_stage,
             ),
-            "rollback" => state.rollback(&worker, &revision),
+            "rollback" => state.rollback(&worker, &revision, allow_stage),
             _ => Err(AdminError::Invalid),
         }
     });
@@ -521,6 +524,9 @@ pub async fn preview(State(g): State<Arc<Gateway>>, req: Request) -> Response {
 }
 pub async fn apply(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     change(g, req, "apply").await
+}
+pub async fn stage(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    change(g, req, "stage").await
 }
 pub async fn rollback(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     change(g, req, "rollback").await

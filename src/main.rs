@@ -92,7 +92,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut gateway = gateway::Gateway::new(config)?;
     gateway.cluster = node;
     if gateway.management.is_some() {
-        gateway.admin_state = Some(admin_state::AdminState::new(path.clone()));
+        gateway.admin_state = Some(admin_state::AdminState::new(path.clone(), &source));
     }
     let state = Arc::new(gateway);
     state.claim_usage_authority().await?;
@@ -182,6 +182,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/admin/v1/config/preview", post(admin_http::preview))
         .route("/admin/v1/config/apply", post(admin_http::apply))
+        .route("/admin/v1/config/stage", post(admin_http::stage))
         .route("/admin/v1/config/rollback", post(admin_http::rollback))
         .route("/v1/models", get(gateway::models))
         .route("/v1/marketplace", get(marketplace_http::list))

@@ -85,6 +85,15 @@ fn valid_env_name(value: &str) -> bool {
 
 impl Config {
     pub fn same_non_account_config(&self, other: &Self) -> bool {
+        self.same_outside_accounts_and_models(other)
+            && self.models == other.models
+            && self
+                .upstreams
+                .iter()
+                .all(|(name, upstream)| upstream.models == other.upstreams[name].models)
+    }
+
+    pub fn same_outside_accounts_and_models(&self, other: &Self) -> bool {
         self.listen == other.listen
             && self.management == other.management
             && self.oidc == other.oidc
@@ -99,13 +108,13 @@ impl Config {
             && self.deployments == other.deployments
             && self.stripe == other.stripe
             && self.traffic == other.traffic
-            && self.models == other.models
             && self.callers == other.callers
             && self.upstreams.len() == other.upstreams.len()
             && self.upstreams.iter().all(|(name, a)| {
-                other.upstreams.get(name).is_some_and(|b| {
-                    a.base_url == b.base_url && a.models == b.models && a.probe == b.probe
-                })
+                other
+                    .upstreams
+                    .get(name)
+                    .is_some_and(|b| a.base_url == b.base_url && a.probe == b.probe)
             })
     }
 

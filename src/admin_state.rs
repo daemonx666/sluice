@@ -22,11 +22,26 @@ pub enum AdminError {
 pub struct Preview {
     pub revision: String,
     pub restart_required: bool,
+    pub can_stage: bool,
+}
+
+#[derive(Serialize)]
+pub struct RevisionStatus {
+    pub revision: String,
+    pub active_revision: String,
+    pub pending: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum InstallMode {
+    Apply,
+    Stage,
+    RollbackWithStage,
 }
 
 pub struct AdminState {
     path: PathBuf,
-    lock: Mutex<()>,
+    active_revision: Mutex<String>,
 }
 
 fn revision(source: &[u8]) -> String {
@@ -86,10 +101,10 @@ fn atomic_write(path: &Path, content: &[u8], renamed: &mut bool) -> Result<(), A
 }
 
 impl AdminState {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, source: &str) -> Self {
         Self {
             path,
-            lock: Mutex::new(()),
+            active_revision: Mutex::new(revision(source.as_bytes())),
         }
     }
 
@@ -99,9 +114,17 @@ impl AdminState {
         self.path.with_file_name(name)
     }
 
-    pub fn revision(&self) -> Result<String, AdminError> {
-        let _guard = self.lock.lock().map_err(|_| AdminError::Unavailable)?;
-        Ok(revision(&read(&self.path)?))
+    pub fn status(&self) -> Result<RevisionStatus, AdminError> {
+        let active_revision = self
+            .active_revision
+            .lock()
+            .map_err(|_| AdminError::Unavailable)?;
+        let desired = revision(&read(&self.path)?);
+        Ok(RevisionStatus {
+            pending: desired != *active_revision,
+            revision: desired,
+            active_revision: active_revision.clone(),
+        })
     }
 
     fn checked(&self, expected: &str) -> Result<Vec<u8>, AdminError> {
@@ -122,11 +145,13 @@ impl AdminState {
         }
         let config = crate::parse_config(source).map_err(|_| AdminError::Invalid)?;
         let restart_required = !g.config.same_non_account_config(&config);
+        let can_stage = restart_required && g.config.same_outside_accounts_and_models(&config);
         Ok((
             config,
             Preview {
                 revision: revision(source.as_bytes()),
                 restart_required,
+                can_stage,
             },
         ))
     }
@@ -137,10 +162,13 @@ impl AdminState {
         expected: &str,
         source: &str,
     ) -> Result<Preview, AdminError> {
-        let _guard = self.lock.lock().map_err(|_| AdminError::Unavailable)?;
+        let _guard = self
+            .active_revision
+            .lock()
+            .map_err(|_| AdminError::Unavailable)?;
         self.checked(expected)?;
         let (config, preview) = self.parse(g, source)?;
-        if !preview.restart_required {
+        if !preview.restart_required || preview.can_stage {
             g.routing
                 .prepare_accounts(&config)
                 .map_err(|_| AdminError::Invalid)?;
@@ -148,10 +176,20 @@ impl AdminState {
         Ok(preview)
     }
 
-    fn commit(&self, g: &Gateway, expected: &str, source: &str) -> Result<Preview, AdminError> {
+    fn commit(
+        &self,
+        g: &Gateway,
+        expected: &str,
+        source: &str,
+        mode: InstallMode,
+        active_revision: &mut String,
+    ) -> Result<Preview, AdminError> {
         let previous = self.checked(expected)?;
         let (config, preview) = self.parse(g, source)?;
-        if preview.restart_required {
+        if mode == InstallMode::Stage && !preview.restart_required {
+            return Err(AdminError::Invalid);
+        }
+        if preview.restart_required && (!preview.can_stage || mode == InstallMode::Apply) {
             return Err(AdminError::RestartRequired);
         }
         let prepared = g
@@ -160,19 +198,17 @@ impl AdminState {
             .map_err(|_| AdminError::Invalid)?;
         // Recheck after loading secrets to catch external changes during validation.
         self.checked(expected)?;
-        if previous == source.as_bytes() {
+        let mut installed = previous == source.as_bytes();
+        let result = if installed {
+            Ok(())
+        } else {
+            atomic_write(&self.backup_path(), &previous, &mut false)?;
+            self.checked(expected)?;
+            atomic_write(&self.path, source.as_bytes(), &mut installed)
+        };
+        if installed && !preview.restart_required {
             g.routing.apply_accounts(prepared);
-            if let Some(cluster) = &g.cluster {
-                cluster.applied(source);
-            }
-            return Ok(preview);
-        }
-        atomic_write(&self.backup_path(), &previous, &mut false)?;
-        self.checked(expected)?;
-        let mut renamed = false;
-        let result = atomic_write(&self.path, source.as_bytes(), &mut renamed);
-        if renamed {
-            g.routing.apply_accounts(prepared);
+            active_revision.clone_from(&preview.revision);
             if let Some(cluster) = &g.cluster {
                 cluster.applied(source);
             }
@@ -181,21 +217,48 @@ impl AdminState {
         Ok(preview)
     }
 
-    pub fn apply(&self, g: &Gateway, expected: &str, source: &str) -> Result<Preview, AdminError> {
-        let _guard = self.lock.lock().map_err(|_| AdminError::Unavailable)?;
-        self.commit(g, expected, source)
+    pub fn apply(
+        &self,
+        g: &Gateway,
+        expected: &str,
+        source: &str,
+        stage: bool,
+    ) -> Result<Preview, AdminError> {
+        let mut active = self
+            .active_revision
+            .lock()
+            .map_err(|_| AdminError::Unavailable)?;
+        let mode = if stage {
+            InstallMode::Stage
+        } else {
+            InstallMode::Apply
+        };
+        self.commit(g, expected, source, mode, &mut active)
     }
 
-    pub fn rollback(&self, g: &Gateway, expected: &str) -> Result<Preview, AdminError> {
-        let _guard = self.lock.lock().map_err(|_| AdminError::Unavailable)?;
+    pub fn rollback(
+        &self,
+        g: &Gateway,
+        expected: &str,
+        allow_stage: bool,
+    ) -> Result<Preview, AdminError> {
+        let mut active = self
+            .active_revision
+            .lock()
+            .map_err(|_| AdminError::Unavailable)?;
         let previous = read(&self.backup_path())?;
         let source = std::str::from_utf8(&previous).map_err(|_| AdminError::Invalid)?;
-        self.commit(g, expected, source)
+        let mode = if allow_stage {
+            InstallMode::RollbackWithStage
+        } else {
+            InstallMode::Apply
+        };
+        self.commit(g, expected, source, mode, &mut active)
     }
 
     pub fn reload(&self, g: &Gateway) -> Result<(), String> {
-        let _guard = self
-            .lock
+        let mut active = self
+            .active_revision
             .lock()
             .map_err(|_| "admin lock unavailable".to_string())?;
         let source = read(&self.path).map_err(|_| "could not read config".to_string())?;
@@ -206,6 +269,7 @@ impl AdminState {
             return Err("non-account configuration changed; restart required".into());
         }
         g.routing.reload_accounts(&config)?;
+        *active = revision(source.as_bytes());
         if let Some(cluster) = &g.cluster {
             cluster.applied(source);
         }

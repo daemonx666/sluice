@@ -30,7 +30,7 @@ class AdminConsole(unittest.TestCase):
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("console", lambda message: errors.append(message.text)
                 if message.type == "error" and "Failed to load resource" not in message.text else None)
-        page.goto(f"http://127.0.0.1:{self.port}/admin", wait_until="networkidle")
+        page.goto(f"http://127.0.0.1:{self.port}/admin", wait_until="domcontentloaded")
         expect(page).to_have_title("Sluice 运维台")
         return page, errors
 
@@ -69,7 +69,7 @@ class AdminConsole(unittest.TestCase):
         page.locator("#signout").click()
         expect(page.locator("#admin-key")).to_be_visible()
         self.assert_no_saved_secret(page, VIEWER)
-        page.reload(wait_until="networkidle")
+        page.reload(wait_until="domcontentloaded")
         expect(page.locator("#admin-key")).to_have_value("")
         self.assertEqual(errors, [])
 
@@ -110,6 +110,32 @@ class AdminConsole(unittest.TestCase):
         expect(page.locator("#config-result")).to_have_text("配置已回滚。")
         self.assertEqual(self.path.read_text(), original)
         self.assert_no_saved_secret(page, OPERATOR)
+        self.assertEqual(errors, [])
+
+    def test_operator_stages_route_with_separate_active_revision(self):
+        page, errors = self.browser()
+        self.login(page, OPERATOR)
+        original = self.path.read_text()
+        staged = original.replace('model = "real-model"', 'model = "changed-model"').replace(
+            "[upstreams.provider.models.real-model]", "[upstreams.provider.models.changed-model]"
+        )
+        active = page.locator("#revision").inner_text()
+        page.locator("#config-toml").fill(staged)
+        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/preview")):
+            page.locator("#config-preview").click()
+        stage = page.get_by_role("button", name="保存待生效配置", exact=True)
+        expect(stage).to_be_enabled()
+        stage.click()
+        dialog = page.locator("#confirm")
+        expect(dialog).to_be_visible()
+        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/stage")) as pending:
+            dialog.get_by_role("button", name="确认").click()
+        self.assertEqual(pending.value.status, 200)
+        expect(page.locator("#config-result")).to_have_text("已保存，等待重启生效。")
+        expect(page.locator("#revision")).to_have_text(active)
+        expect(page.locator("#staged-revision")).to_have_text(pending.value.json()["revision"])
+        expect(page.locator("#models")).to_contain_text("real-model")
+        self.assertEqual(self.path.read_text(), staged)
         self.assertEqual(errors, [])
 
     def test_cluster_nodes_and_config_drift_with_viewer_credentials(self):

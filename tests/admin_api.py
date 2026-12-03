@@ -138,6 +138,59 @@ key_env = "MANAGEMENT_OPERATOR_KEY"
         self.start_process()
         self.assert_live_account(ACCOUNT_A)
 
+    def test_stage_model_routes_and_rollback_across_restarts(self):
+        original = self.path.read_text()
+        missing_profile = original.replace('model = "real-model"', 'model = "changed-model"')
+        staged = missing_profile.replace("[upstreams.provider.models.real-model]", "[upstreams.provider.models.changed-model]")
+        self.assertNotEqual(original, staged)
+        initial = self.status()
+        self.assertEqual(initial["active_revision"], initial["revision"])
+        self.assertFalse(initial["config_pending"])
+        original_revision = initial["revision"]
+        stage_path = "/admin/v1/config/stage"
+        rollback_path = "/admin/v1/config/rollback"
+        body = {"revision": original_revision, "toml": staged}
+        self.assertEqual(self.admin("POST", stage_path, body, VIEWER)[0], 403)
+        self.assertEqual(self.admin("POST", stage_path, {"revision": original_revision, "toml": missing_profile}, OPERATOR)[0], 400)
+        self.assertEqual(self.admin("POST", stage_path, {"revision": original_revision, "toml": original}, OPERATOR)[0], 400)
+        outside_scope = {"revision": original_revision, "toml": staged.replace('currency = "USD"', 'currency = "EUR"')}
+        self.assertEqual(self.admin("POST", stage_path, outside_scope, OPERATOR)[0], 409)
+        status, _, raw = self.admin("POST", "/admin/v1/config/preview", body, OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)["can_stage"])
+        self.assertEqual(self.admin("POST", "/admin/v1/config/apply", body, OPERATOR)[0], 409)
+        self.assertEqual(self.path.read_text(), original)
+        status, _, raw = self.admin("POST", stage_path, body, OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)["restart_required"])
+        stored_revision = json.loads(raw)["revision"]
+        pending = self.status()
+        self.assertEqual(pending["revision"], stored_revision)
+        self.assertEqual(pending["active_revision"], original_revision)
+        self.assertTrue(pending["config_pending"])
+        self.assertEqual(self.path.read_text(), staged)
+        self.assertEqual(self.admin("POST", stage_path, body, OPERATOR)[0], 409)
+        self.assert_live_account(ACCOUNT_A)
+        self.assertEqual(self.server.calls[-1][2]["model"], "real-model")
+        self.stop_process()
+        self.start_process()
+        self.assertFalse(self.status()["config_pending"])
+        self.assertEqual(self.status()["active_revision"], stored_revision)
+        self.assert_live_account(ACCOUNT_A)
+        self.assertEqual(self.server.calls[-1][2]["model"], "changed-model")
+        self.assertEqual(self.admin("POST", rollback_path, {"revision": stored_revision}, OPERATOR)[0], 409)
+        rollback = {"revision": stored_revision, "allow_stage": True}
+        self.assertEqual(self.admin("POST", rollback_path, rollback, OPERATOR)[0], 200)
+        self.assertTrue(self.status()["config_pending"])
+        self.assertEqual(self.path.read_text(), original)
+        self.assert_live_account(ACCOUNT_A)
+        self.assertEqual(self.server.calls[-1][2]["model"], "changed-model")
+        self.stop_process()
+        self.start_process()
+        self.assertFalse(self.status()["config_pending"])
+        self.assert_live_account(ACCOUNT_A)
+        self.assertEqual(self.server.calls[-1][2]["model"], "real-model")
+
     def test_metrics_without_distributed_traffic_omit_cluster_and_expose_fixed_zero_reasons(self):
         self.assertEqual(self.admin("GET", "/admin/v1/metrics", key=None)[0], 401)
         status, _, raw = self.admin("GET", "/admin/v1/metrics")

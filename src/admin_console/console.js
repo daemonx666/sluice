@@ -70,6 +70,7 @@ function rows(selector, data, values, columns) {
 function setPreview(value) {
   preview = value;
   byId("config-apply").disabled = running || !preview;
+  text("config-apply", preview?.staging ? "保存待生效配置" : "应用");
 }
 
 async function updateCluster(current) {
@@ -97,7 +98,9 @@ function render(data) {
   if (snapshot?.revision !== data.revision) setPreview(null);
   snapshot = data;
   text("identity", `${data.admin.id} · ${data.admin.role}`);
-  text("revision", data.revision);
+  text("revision", data.active_revision);
+  text("staged-revision", data.config_pending ? data.revision : "");
+  show("config-pending", data.config_pending);
   const unavailable = data.accounts.filter((account) => account.state !== "available").length;
   text("summary", `${data.accounts.length} 个账号 · ${unavailable} 个不可用`);
   rows("#accounts", data.accounts, (a) => [a.account, a.upstream, a.state, a.probe, a.models.join("、")], 5);
@@ -157,7 +160,8 @@ byId("signout").addEventListener("click", () => {
   for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody", "#cluster tbody"]) {
     document.querySelector(selector).replaceChildren();
   }
-  for (const id of ["identity", "revision", "summary", "config-result", "login-result", "notice", "cluster-result"]) text(id, "");
+  show("config-pending", false);
+  for (const id of ["identity", "revision", "staged-revision", "summary", "config-result", "login-result", "notice", "cluster-result"]) text(id, "");
   clearUsage();
   show("session", false);
   show("console", false);
@@ -228,19 +232,23 @@ async function change(action, body) {
     const result = await api(`config/${action}`, { body, current });
     if (current !== session) return;
     if (action === "preview") {
-      if (result.restart_required) {
-        text("config-result", "校验通过。此配置需要重启才能生效。");
-      } else if (snapshot.revision === body.revision && byId("config-toml").value === body.toml) {
-        setPreview(body);
-        text("config-result", `校验通过。目标版本 ${result.revision}`);
-      } else {
+      if (snapshot.revision !== body.revision || byId("config-toml").value !== body.toml) {
         text("config-result", "内容或版本已变更，请重新预览。");
+      } else if (result.restart_required && !result.can_stage) {
+        text("config-result", "校验通过。这些字段需要通过配置文件变更。");
+      } else {
+        setPreview({ ...body, staging: result.can_stage });
+        text("config-result", result.can_stage ? "校验通过。保存后，重启时生效。" : `校验通过。目标版本 ${result.revision}`);
       }
     } else {
       const data = await api("status", { current });
       if (current !== session) return;
       render(data);
-      text("config-result", action === "apply" ? "配置已应用。" : "配置已回滚。");
+      if (result.restart_required) {
+        text("config-result", "已保存，等待重启生效。");
+      } else {
+        text("config-result", action === "rollback" ? "配置已回滚。" : "配置已应用。");
+      }
     }
   } catch (error) {
     if (current === session) text("config-result", error.message);
@@ -266,10 +274,16 @@ function confirm(action, body, title, detail) {
   dialog.showModal();
 }
 byId("config-apply").addEventListener("click", () => {
-  if (preview && !running) confirm("apply", preview, "应用账号配置？", "保存后立即更新运行中的账号池。");
+  if (!preview || running) return;
+  const { staging, ...body } = preview;
+  if (staging) {
+    confirm("stage", body, "保存待生效配置？", "网关继续使用当前配置，重启后加载这个版本。");
+  } else {
+    confirm("apply", body, "应用账号配置？", "保存后立即更新运行中的账号池。");
+  }
 });
 byId("config-rollback").addEventListener("click", () => {
-  if (!running) confirm("rollback", { revision: snapshot.revision }, "回滚账号配置？", "运行中的账号池将恢复到上一版配置。");
+  if (!running) confirm("rollback", { revision: snapshot.revision, allow_stage: true }, "回滚配置？", "上一版将写回配置文件。涉及模型和路由的回滚在重启时生效。");
 });
 dialog.addEventListener("close", () => {
   const candidate = pending;
