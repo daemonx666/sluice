@@ -1,0 +1,297 @@
+"""Local Realtime WebSocket acceptance. Requires websockets and optional OpenAI SDK."""
+import asyncio
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from urllib.parse import parse_qs, urlsplit
+
+import websockets
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+from gateway_e2e import BINARY, ROOT, free_port
+
+CALLER = "realtime-private-caller"
+OTHER = "realtime-private-other"
+BUDGET = "realtime-private-budget"
+ACCOUNT = "realtime-private-account"
+
+
+class RealtimeWS(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.handshakes = []
+        self.frames = []
+        self.accepted = asyncio.Queue()
+        self.received = asyncio.Queue()
+        self.disconnected = asyncio.Queue()
+        self.abort_on_response = False
+        self.server = await websockets.serve(self.upstream, "127.0.0.1", 0, compression=None)
+        self.addAsyncCleanup(self.stop_server)
+        upstream = self.server.sockets[0].getsockname()[1]
+        self.port = free_port()
+        path = Path(self.temp.name) / "config.toml"
+        database = json.dumps(str(Path(self.temp.name) / "usage.sqlite"))
+        path.write_text(f'''listen = "127.0.0.1:{self.port}"
+[models]
+voice = [{{ upstream = "provider", model = "voice-real" }}]
+text-only = [{{ upstream = "provider", model = "text-real" }}]
+no-realtime = [{{ upstream = "provider", model = "chat-real" }}]
+[upstreams.provider]
+base_url = "http://127.0.0.1:{upstream}/v1"
+[upstreams.provider.accounts]
+a = "REALTIME_ACCOUNT"
+[upstreams.provider.models.voice-real]
+protocols = ["realtime"]
+inputs = ["text", "audio"]
+tools = true
+streaming = true
+[upstreams.provider.models.text-real]
+protocols = ["realtime"]
+inputs = ["text"]
+tools = false
+streaming = true
+[upstreams.provider.models.chat-real]
+protocols = ["chat_completions"]
+inputs = ["text"]
+tools = false
+streaming = false
+[callers.team]
+key_env = "REALTIME_CALLER"
+models = ["voice", "text-only", "no-realtime"]
+[callers.other]
+key_env = "REALTIME_OTHER"
+models = ["text-only"]
+[callers.budget]
+key_env = "REALTIME_BUDGET"
+models = ["voice"]
+[traffic.models.voice]
+max_concurrent = 1
+[usage]
+path = {database}
+[usage.pricing]
+currency = "USD"
+[usage.pricing.sales.voice]
+version = "sale-1"
+tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1, output_micros_per_million = 1 }}]
+[usage.budget.callers.budget]
+daily_limit_micros = 5
+reservation_micros = 5
+''')
+        self.log = open(Path(self.temp.name) / "gateway.log", "w+")
+        self.addCleanup(self.log.close)
+        env = dict(os.environ, SLUICE_CONFIG=str(path), REALTIME_ACCOUNT=ACCOUNT, REALTIME_CALLER=CALLER, REALTIME_OTHER=OTHER, REALTIME_BUDGET=BUDGET)
+        self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
+        self.addCleanup(self.stop_process)
+        async def wait_ready():
+            while True:
+                if self.proc.poll() is not None:
+                    self.log.flush()
+                    self.log.seek(0)
+                    self.fail("gateway exited: " + self.log.read())
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+                    writer.write(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    result = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    if b" 200 " in result.split(b"\r\n", 1)[0]:
+                        break
+                except OSError:
+                    pass
+                await asyncio.sleep(0.05)
+        await asyncio.wait_for(wait_ready(), 10)
+
+    async def stop_server(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+    def stop_process(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+
+    async def upstream(self, ws):
+        path = ws.request.path
+        auth = ws.request.headers.get("Authorization")
+        self.handshakes.append((path, auth))
+        await self.accepted.put((path, auth))
+        model = parse_qs(urlsplit(path).query).get("model", [""])[0]
+        session = {"id": "sess_local", "object": "realtime.session", "model": model}
+        turn = 0
+        try:
+            await ws.send(json.dumps({"type": "session.created", "event_id": "evt_1", "session": session}))
+            async for raw in ws:
+                event = json.loads(raw)
+                self.frames.append(event)
+                await self.received.put(event)
+                if event["type"] == "session.update":
+                    await ws.send(json.dumps({"type": "session.updated", "event_id": "evt_2", "session": session}))
+                elif event["type"] == "response.create":
+                    if self.abort_on_response:
+                        ws.transport.abort()
+                        break
+                    turn += 1
+                    await ws.send(json.dumps({"type": "response.created", "event_id": "evt_3", "response":
+                                              {"id": f"resp_local_{turn}", "object": "realtime.response", "status": "in_progress", "model": model, "output": []}}))
+                    await ws.send(json.dumps({"type": "response.done", "event_id": "evt_4", "response":
+                                              {"id": f"resp_local_{turn}", "object": "realtime.response", "status": "completed", "model": model, "output": [],
+                                               "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}}}))
+        except ConnectionClosed:
+            pass
+        finally:
+            await self.disconnected.put(True)
+
+    def uri(self, query="model=voice"):
+        return f"ws://127.0.0.1:{self.port}/v1/realtime?{query}"
+
+    async def connect(self, query="model=voice", key=CALLER):
+        return await websockets.connect(self.uri(query), additional_headers={"Authorization": "Bearer " + key},
+                                        proxy=None, open_timeout=5, close_timeout=2)
+
+    async def initial(self, ws, alias="voice"):
+        event = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(event["type"], "session.created")
+        self.assertEqual(event["session"]["model"], alias)
+
+    async def test_duplex_events_auth_upstream_model_and_public_alias(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        path, auth = await asyncio.wait_for(self.accepted.get(), 3)
+        self.assertEqual((urlsplit(path).path, parse_qs(urlsplit(path).query), auth),
+                         ("/v1/realtime", {"model": ["voice-real"]}, "Bearer " + ACCOUNT))
+        update = {"type": "session.update", "session": {"type": "realtime", "instructions": "hello"}}
+        audio = {"type": "input_audio_buffer.append", "audio": "AQID"}
+        for event in (update, audio, {"type": "response.create"}):
+            await ws.send(json.dumps(event))
+            self.assertEqual(await asyncio.wait_for(self.received.get(), 3), event)
+        responses = [json.loads(await asyncio.wait_for(ws.recv(), 3)) for _ in range(3)]
+        self.assertEqual([event["type"] for event in responses], ["session.updated", "response.created", "response.done"])
+        self.assertEqual(responses[0]["session"]["model"], "voice")
+        self.assertEqual(responses[1]["response"]["model"], "voice")
+        self.assertEqual(responses[2]["response"]["model"], "voice")
+        self.assertNotIn("voice-real", json.dumps(responses))
+
+    async def test_bad_handshakes_never_reach_upstream(self):
+        for query, key in (("model=voice", "wrong"), ("model=voice&call_id=private", CALLER),
+                           ("model=voice&unknown=1", CALLER), ("model=voice", OTHER),
+                           ("model=missing", CALLER), ("model=no-realtime", CALLER)):
+            with self.subTest(query=query, key=key):
+                before = len(self.handshakes)
+                with self.assertRaises(InvalidStatus) as error:
+                    await self.connect(query, key)
+                self.assertTrue(400 <= error.exception.response.status_code < 500)
+                self.assertEqual(len(self.handshakes), before)
+
+    async def check_blocked_frame(self, query, event, alias):
+        ws = await self.connect(query)
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws, alias)
+        await asyncio.wait_for(self.accepted.get(), 3)
+        before = len(self.frames)
+        await ws.send(json.dumps(event))
+        try:
+            await asyncio.wait_for(ws.recv(), 3)
+        except ConnectionClosed:
+            pass
+        self.assertEqual(len(self.frames), before)
+        await ws.close()
+        await asyncio.wait_for(self.disconnected.get(), 3)
+
+    async def test_forbidden_session_model_override_and_reference(self):
+        await self.check_blocked_frame("model=voice", {"type": "session.update", "session": {"type": "realtime", "model": "private-model"}}, "voice")
+        await self.check_blocked_frame("model=voice", {"type": "conversation.item.create", "item": {"type": "item_reference", "id": "item_other_session"}}, "voice")
+
+    async def test_audio_frame_rejected_for_text_only_profile(self):
+        await self.check_blocked_frame("model=text-only", {"type": "input_audio_buffer.append", "audio": "AQID"}, "text-only")
+
+    async def test_connection_limit_and_release_after_close_and_upstream_abort(self):
+        ws = await self.connect()
+        await self.initial(ws)
+        await asyncio.wait_for(self.accepted.get(), 3)
+        before = len(self.handshakes)
+        with self.assertRaises(InvalidStatus) as error:
+            await self.connect()
+        self.assertEqual(error.exception.response.status_code, 429)
+        self.assertEqual(len(self.handshakes), before)
+        await ws.close()
+        await asyncio.wait_for(self.disconnected.get(), 3)
+        self.abort_on_response = True
+        ws = await self.connect()
+        await self.initial(ws)
+        await asyncio.wait_for(self.accepted.get(), 3)
+        await ws.send(json.dumps({"type": "response.create"}))
+        self.assertEqual((await asyncio.wait_for(self.received.get(), 3))["type"], "response.create")
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+        await asyncio.wait_for(self.disconnected.get(), 3)
+        self.abort_on_response = False
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+
+    def usage(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        try:
+            conn.request("GET", "/v1/usage", headers={"Authorization": "Bearer " + BUDGET})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            return json.loads(response.read())["data"]
+        finally:
+            conn.close()
+
+    async def test_usage_accumulates_and_budget_rejects_before_handshake(self):
+        ws = await self.connect(key=BUDGET)
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        for _ in range(2):
+            await ws.send(json.dumps({"type": "response.create"}))
+            for kind in ("response.created", "response.done"):
+                event = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                self.assertEqual(event["type"], kind)
+        await ws.close()
+        deadline = asyncio.get_running_loop().time() + 3
+        while True:
+            rows = await asyncio.to_thread(self.usage)
+            if rows:
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                self.fail("realtime usage was not persisted")
+            await asyncio.sleep(0.03)
+        row = rows[0]
+        self.assertEqual((row["protocol"], row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]),
+                         ("realtime", 4, 6, 10))
+        with self.assertRaises(InvalidStatus) as caught:
+            await self.connect(key=BUDGET)
+        self.assertEqual(caught.exception.response.status_code, 402)
+        self.assertEqual(len(self.handshakes), 1)
+
+    async def test_optional_openai_async_sdk_realtime(self):
+        try:
+            from openai import AsyncOpenAI
+        except ImportError:
+            self.skipTest("install openai to exercise official SDK")
+        client = AsyncOpenAI(api_key=CALLER, base_url=f"http://127.0.0.1:{self.port}/v1", max_retries=0)
+        self.addAsyncCleanup(client.close)
+        async with client.realtime.connect(model="voice", max_retries=0) as ws:
+            event = await asyncio.wait_for(ws.recv(), 3)
+            self.assertEqual(event.type, "session.created")
+            self.assertEqual(event.session.model, "voice")
+            await ws.send({"type": "response.create"})
+            self.assertEqual((await asyncio.wait_for(self.received.get(), 3))["type"], "response.create")
+            created = await asyncio.wait_for(ws.recv(), 3)
+            done = await asyncio.wait_for(ws.recv(), 3)
+            self.assertEqual((created.type, done.type), ("response.created", "response.done"))
+
+
+if __name__ == "__main__":
+    unittest.main()

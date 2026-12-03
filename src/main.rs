@@ -14,6 +14,7 @@ mod media_upload;
 mod pricing;
 mod probe;
 mod protocol;
+mod realtime_transport;
 mod response_context;
 mod response_store;
 mod routing;
@@ -55,6 +56,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing::info!(event="listening", address=%listener.local_addr()?);
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
     let usage = state.usage.clone();
+    let realtime_tasks = state.realtime_tasks.clone();
+    let realtime_shutdown = state.realtime_cancel.clone();
+    let shutdown_tasks = realtime_tasks.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/admin", get(admin_http::console))
@@ -72,6 +76,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/usage/budget", get(budget_http::snapshot))
         .route("/admin/usage/reconciliations", post(budget_http::reconcile))
         .route("/v1/chat/completions", post(gateway::chat))
+        .route("/v1/realtime", get(gateway::realtime::upgrade))
         .route("/v1/embeddings", post(gateway::embeddings))
         .route("/v1/rerank", post(gateway::rerank))
         .route("/v2/rerank", post(gateway::rerank))
@@ -102,11 +107,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
+            realtime_shutdown.cancel();
+            shutdown_tasks.close();
             probes.abort();
             #[cfg(unix)]
             reload.abort();
         })
         .await?;
+    realtime_tasks.wait().await;
     if let Some(store) = usage {
         store
             .flush()

@@ -15,6 +15,7 @@ pub enum Operation {
     JobGet,
     JobDelete,
     JobArtifact,
+    Realtime,
     Responses,
     ResponsesCount,
     ResponsesGet,
@@ -39,6 +40,7 @@ impl Operation {
                 | Self::Transcribe
                 | Self::TranslateAudio
                 | Self::JobCreate
+                | Self::Realtime
                 | Self::Responses
                 | Self::Messages
                 | Self::GeminiGenerate
@@ -82,6 +84,7 @@ impl Operation {
     pub fn protocol(self) -> Protocol {
         match self {
             Self::Chat => Protocol::ChatCompletions,
+            Self::Realtime => Protocol::Realtime,
             Self::Embeddings => Protocol::Embeddings,
             Self::Rerank => Protocol::Rerank,
             Self::ImageGenerate => Protocol::Images,
@@ -108,6 +111,15 @@ impl Operation {
             match self {
                 Self::Chat => {
                     segments.extend(["chat", "completions"]);
+                }
+                Self::Realtime => {
+                    if model.is_empty()
+                        || model.trim() != model
+                        || model.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    segments.push("realtime");
                 }
                 Self::Embeddings => {
                     segments.push("embeddings");
@@ -175,6 +187,9 @@ impl Operation {
                 }
             }
         }
+        if self == Self::Realtime {
+            url.query_pairs_mut().append_pair("model", model);
+        }
         if self == Self::GeminiStream {
             url.query_pairs_mut().append_pair("alt", "sse");
         }
@@ -211,7 +226,7 @@ impl Operation {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
                 _ => None,
             },
-            Self::GeminiStream => Some(true),
+            Self::GeminiStream | Self::Realtime => Some(true),
             Self::GeminiGenerate
             | Self::GeminiCount
             | Self::ResponsesCount
@@ -405,6 +420,7 @@ impl Operation {
             return false;
         }
         match self {
+            Self::Realtime => false,
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
             Self::JobCreate => object
                 .get("id")
@@ -522,7 +538,11 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
-            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact => None,
+            Self::JobCreate
+            | Self::JobGet
+            | Self::JobDelete
+            | Self::JobArtifact
+            | Self::Realtime => None,
             Self::Chat
             | Self::Embeddings
             | Self::ImageGenerate
@@ -545,7 +565,11 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
-            Self::JobCreate | Self::JobGet | Self::JobDelete | Self::JobArtifact => return None,
+            Self::JobCreate
+            | Self::JobGet
+            | Self::JobDelete
+            | Self::JobArtifact
+            | Self::Realtime => return None,
             Self::Speech => return None,
             Self::ImageGenerate | Self::ImageEdit | Self::Transcribe | Self::TranslateAudio => (
                 number("input_tokens"),
@@ -616,7 +640,8 @@ impl Operation {
             | Protocol::AudioSpeech
             | Protocol::AudioTranscriptions
             | Protocol::AudioTranslations
-            | Protocol::VideoJobs => None,
+            | Protocol::VideoJobs
+            | Protocol::Realtime => None,
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
@@ -711,7 +736,8 @@ impl Operation {
             | Self::JobCreate
             | Self::JobGet
             | Self::JobDelete
-            | Self::JobArtifact => false,
+            | Self::JobArtifact
+            | Self::Realtime => false,
         }
     }
 }
@@ -922,5 +948,18 @@ mod tests {
                 .valid_reply(&json!({"id":"task-123","status":"running","error":null}))
         );
         assert!(Operation::JobDelete.valid_reply(&json!({})));
+    }
+    #[test]
+    fn realtime_path_encodes_model_query() {
+        let url = Operation::Realtime
+            .path("https://example.test/v1/", "private/model name")
+            .unwrap();
+        assert_eq!(url.path(), "/v1/realtime");
+        assert_eq!(
+            url.query_pairs().find(|(key, _)| key == "model").unwrap().1,
+            "private/model name"
+        );
+        assert!(Operation::Realtime.is_billable());
+        assert_eq!(Operation::Realtime.streaming(&json!({})), Some(true));
     }
 }

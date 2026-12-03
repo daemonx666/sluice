@@ -72,6 +72,10 @@ ttl_secs = 86400
 
 客户端可用 `Idempotency-Key` 关联创建重试。与原请求体一致的重试返回同一作业 ID，同键不同请求返回 409。遇到出站后超时或供应商未确认时保留 `submission_unknown`，通过 `submission_request_id` 核查用量与账单。幂等键在配置保留期内有效。媒体预算预留由对账结算。
 
+### 实时 WebSocket
+
+`GET /v1/realtime?model=<别名>` 使用调用方 Bearer Key 握手。上游模型声明 `realtime` 与 `streaming = true`。音频、图片和函数工具受该模型的能力限制。每条连接固定到同一个上游账号并占用并发名额，单帧或消息最大 1 MiB，会话最长 30 分钟，关闭后释放。完整的 `response.done` 累计为一条会话用量；媒体费率通过预算对账。[完整配置](examples/realtime-routing.toml) · [Realtime 事件协议](https://developers.openai.com/api/reference/python/resources/realtime/methods/connect)
+
 ## 模型路由与账号恢复
 
 [双上游配置示例](examples/model-routing.toml)将一个公开别名映射到两个目标。两者健康时，普通文本请求按 3∶1 分流；工具调用、流式或图片请求只发往声明了对应能力的目标。所有别名继续共用上游账号池。
@@ -224,12 +228,13 @@ python3 -B tests/usage_budget.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
-/tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0
+/tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0 websockets==15.0.1 anthropic==0.125.0 google-genai==1.47.0
 /tmp/sluice-openai-sdk-venv/bin/python tests/openai_client.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/vector_api.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/media_api.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/media_upload.py
 python3 -B tests/video_jobs.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/realtime_ws.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

@@ -14,6 +14,7 @@ pub enum Protocol {
     AudioTranscriptions,
     AudioTranslations,
     VideoJobs,
+    Realtime,
     Responses,
     Messages,
     Gemini,
@@ -31,6 +32,7 @@ impl Protocol {
             Self::AudioTranscriptions => "audio_transcriptions",
             Self::AudioTranslations => "audio_translations",
             Self::VideoJobs => "video_jobs",
+            Self::Realtime => "realtime",
             Self::Responses => "responses",
             Self::Messages => "messages",
             Self::Gemini => "gemini",
@@ -146,7 +148,8 @@ impl Requirements {
                             | Protocol::AudioSpeech
                             | Protocol::AudioTranscriptions
                             | Protocol::AudioTranslations
-                            | Protocol::VideoJobs => false,
+                            | Protocol::VideoJobs
+                            | Protocol::Realtime => false,
                         };
                         if !supported {
                             result.unknown_input = true;
@@ -174,6 +177,7 @@ impl Requirements {
                     result.inputs.insert(Input::Text);
                 }
             }
+            Protocol::Realtime => {}
             Protocol::VideoJobs => {
                 if let Some(content) = body.get("content") {
                     match content.as_array() {
@@ -616,5 +620,14 @@ mod tests {
             unknown.mismatch(&full_profile(Protocol::Gemini)),
             Some("unsupported_input")
         );
+    }
+    #[test]
+    fn realtime_requires_protocol_and_streaming_only() {
+        let req = Requirements::native(Protocol::Realtime, &json!({}), true);
+        let mut profile = full_profile(Protocol::Realtime);
+        assert_eq!(req.mismatch(&profile), None);
+        profile.streaming = false;
+        assert_eq!(req.mismatch(&profile), Some("unsupported_streaming"));
+        assert_eq!(req.mismatch_optional(None), Some("unsupported_protocol"));
     }
 }

@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | 发现模型、选择模型 | 模型列表、映射、模型供应商管理 | 模型列表、模型广场、复合分组白名单 | 部分。共用一个别名目录和调用方权限；价格展示、在线编辑后续。 |
 | 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat、Responses、Messages、Gemini 原生 JSON 与 SSE 共用转发管线。Chat ↔ Responses 支持文本和自定义函数的 JSON 与 SSE 转换；可管理显式保存的 Responses 标识。其他跨供应商转换和资源类型留待各自适配。路径别名沿用相同处理器。 |
-| 实时长连接和上下文 | Realtime、Responses WebSocket | Realtime、Responses WebSocket、Gemini cachedContents、count_tokens 等 | 后续。按传输和协议扩展。 |
+| 实时长连接和上下文 | Realtime、Responses WebSocket | Realtime、Responses WebSocket、Gemini cachedContents、count_tokens 等 | 部分。已支持 OpenAI 兼容 Realtime WebSocket、会话内媒体和函数工具；Responses WebSocket、公开缓存资源与其他实时协议另行适配。 |
 | 多模态、向量及任务 | 图像、音频、向量、重排、视频和第三方异步任务插件 | 图片、视频、向量、异步生成与制品、厂商专用接口 | 部分。支持 OpenAI 向量、Cohere V2 重排、同步图片生成和二进制语音合成，复用准入、账号池和预算。图片编辑、音频转写与翻译共用 multipart 上传。Seedance 作业支持提交、查询、取消或删除与产物访问。其他视频供应商和临时产物转存后续。 |
 | 供应商和认证适配 | 渠道适配器、多密钥、凭证刷新 | OAuth/API Key、各类订阅账号、账号导入和令牌生命周期 | 部分。支持 Bearer、授权 OAuth 刷新和 AWS SigV4。供应商专属导入及订阅账号适配后续。 |
 | 路由、调度与容错 | 渠道组、优先级、权重、亲和与重试 | 复合组、粘性会话、账号调度、平台准入 | 部分。支持优先级、权重与会话亲和，沿用单实例账号轮询、冷却与故障切换。多副本状态协调后续。 |

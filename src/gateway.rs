@@ -1,3 +1,5 @@
+pub(crate) mod realtime;
+
 use crate::{
     audit::Audit,
     auth::Auth,
@@ -10,7 +12,7 @@ use crate::{
     protocol::Operation,
     response_context::{ResponseContext, ResponseLocks, valid_public_id},
     response_store::{ResponseStore, StoredResponse},
-    routing::{NoRoute, RouteRequest, Routing, Scope},
+    routing::{Candidate, NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
     stream,
     traffic::Limited,
@@ -53,6 +55,8 @@ pub struct Gateway {
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
     pub(crate) client: reqwest::Client,
+    pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
+    pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
 }
 
 impl Gateway {
@@ -119,6 +123,8 @@ impl Gateway {
             response_locks: ResponseLocks::default(),
             routing,
             client,
+            realtime_cancel: tokio_util::sync::CancellationToken::new(),
+            realtime_tasks: tokio_util::task::TaskTracker::new(),
         })
     }
 }
@@ -712,81 +718,22 @@ async fn forward(
         }
     }
     let mut reserved_budget = false;
-    let policy = g
-        .config
-        .usage
-        .as_ref()
-        .and_then(|usage| usage.budget.as_ref())
-        .and_then(|budget| budget.callers.get(name))
-        .filter(|_| operation.is_billable());
     let mut tried = HashSet::new();
     while tried.len() < MAX_ATTEMPTS {
         if Instant::now() >= deadline {
             return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
         }
-        let decision = g.routing.next(&route, &tried, &mut audit.admission);
-        for (index, reason) in decision.excluded {
-            let target = &g.config.models[&alias][index];
-            tracing::info!(event="route_excluded", request_id=%audit.id, caller=name, alias=%alias,
-                upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
-        }
-        let candidate = match decision.candidate {
+        let candidate = match next_candidate(g, &route, &tried, &mut audit) {
             Ok(candidate) => candidate,
-            Err(error) => {
-                let (status, code) = match error {
-                    NoRoute::Traffic(limit) => return traffic_rejection(&mut audit, limit),
-                    NoRoute::Unsupported => {
-                        (StatusCode::BAD_REQUEST, "unsupported_model_capabilities")
-                    }
-                    NoRoute::ContextConflict => {
-                        (StatusCode::CONFLICT, "incompatible_session_context")
-                    }
-                    NoRoute::Unavailable => {
-                        (StatusCode::SERVICE_UNAVAILABLE, "no_available_upstream")
-                    }
-                    NoRoute::SessionCapacity => {
-                        (StatusCode::SERVICE_UNAVAILABLE, "session_capacity_reached")
-                    }
-                };
-                return reject(&mut audit, status, code);
-            }
+            Err(response) => return *response,
         };
-        if !reserved_budget && let Some(policy) = policy {
-            let store = g.usage.as_ref().expect("validated budget has store");
-            let currency = &g
-                .pricing
-                .as_ref()
-                .expect("validated budget has pricing")
-                .currency;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs());
-            let result = timeout_at(
-                deadline,
-                store.reserve_budget(name, &audit.id, policy, currency, now),
-            )
-            .await;
-            match result {
-                Ok(Ok(())) => reserved_budget = true,
-                Ok(Err(crate::usage_store::BudgetError::Exhausted)) => {
-                    tracing::info!(event="budget_rejected",request_id=%audit.id,caller=name,alias=%alias);
-                    return reject(&mut audit, StatusCode::PAYMENT_REQUIRED, "budget_exhausted");
-                }
-                _ => {
-                    return reject(
-                        &mut audit,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "budget_unavailable",
-                    );
-                }
+        if !reserved_budget && operation.is_billable() {
+            if let Err(response) = reserve_caller_budget(g, &mut audit, deadline).await {
+                return *response;
             }
+            reserved_budget = true;
         }
-        tried.insert((candidate.upstream.clone(), candidate.account.clone()));
-        audit.attempts = tried.len();
-        audit.upstream.clone_from(&candidate.upstream);
-        audit.model.clone_from(&candidate.model);
-        audit.account.clone_from(&candidate.account);
-        audit.begin_attempt();
+        start_attempt(&mut audit, &mut tried, &candidate);
         let upstream_operation = if candidate.converted {
             bridge.as_ref().expect("conversion selected").operation
         } else {
@@ -1114,6 +1061,87 @@ async fn forward(
         StatusCode::SERVICE_UNAVAILABLE,
         "no_available_upstream",
     )
+}
+
+fn next_candidate(
+    g: &Gateway,
+    route: &RouteRequest<'_>,
+    tried: &HashSet<(String, String)>,
+    audit: &mut Audit,
+) -> Result<Candidate, Box<Response>> {
+    let decision = g.routing.next(route, tried, &mut audit.admission);
+    for (index, reason) in decision.excluded {
+        let target = &g.config.models[route.alias][index];
+        tracing::info!(event="route_excluded", request_id=%audit.id, caller=route.caller, alias=route.alias,
+            upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
+    }
+    decision.candidate.map_err(|error| {
+        let (status, code) = match error {
+            NoRoute::Traffic(limit) => return Box::new(traffic_rejection(audit, limit)),
+            NoRoute::Unsupported => (StatusCode::BAD_REQUEST, "unsupported_model_capabilities"),
+            NoRoute::ContextConflict => (StatusCode::CONFLICT, "incompatible_session_context"),
+            NoRoute::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "no_available_upstream"),
+            NoRoute::SessionCapacity => {
+                (StatusCode::SERVICE_UNAVAILABLE, "session_capacity_reached")
+            }
+        };
+        Box::new(reject(audit, status, code))
+    })
+}
+
+async fn reserve_caller_budget(
+    g: &Gateway,
+    audit: &mut Audit,
+    deadline: Instant,
+) -> Result<(), Box<Response>> {
+    let Some(policy) = g
+        .config
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.budget.as_ref())
+        .and_then(|budget| budget.callers.get(&audit.caller))
+    else {
+        return Ok(());
+    };
+    let store = g.usage.as_ref().expect("validated budget has store");
+    let currency = &g
+        .pricing
+        .as_ref()
+        .expect("validated budget has pricing")
+        .currency;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    match timeout_at(
+        deadline,
+        store.reserve_budget(&audit.caller, &audit.id, policy, currency, now),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(crate::usage_store::BudgetError::Exhausted)) => {
+            tracing::info!(event="budget_rejected", request_id=%audit.id, caller=%audit.caller, alias=%audit.alias);
+            Err(Box::new(reject(
+                audit,
+                StatusCode::PAYMENT_REQUIRED,
+                "budget_exhausted",
+            )))
+        }
+        _ => Err(Box::new(reject(
+            audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "budget_unavailable",
+        ))),
+    }
+}
+
+fn start_attempt(audit: &mut Audit, tried: &mut HashSet<(String, String)>, candidate: &Candidate) {
+    tried.insert((candidate.upstream.clone(), candidate.account.clone()));
+    audit.attempts = tried.len();
+    audit.upstream.clone_from(&candidate.upstream);
+    audit.model.clone_from(&candidate.model);
+    audit.account.clone_from(&candidate.account);
+    audit.begin_attempt();
 }
 
 fn session_id(headers: &HeaderMap) -> Result<Option<&str>, ()> {

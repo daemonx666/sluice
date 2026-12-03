@@ -1,0 +1,199 @@
+use super::{
+    FIRST, Gateway, MAX_ATTEMPTS, next_candidate, reject, reserve_caller_budget, start_attempt,
+    tagged,
+};
+use crate::{
+    audit::Audit,
+    capabilities::Requirements,
+    protocol::Operation,
+    realtime_transport::{self, ConnectError, MAX_FRAME_BYTES},
+    routing::{RouteRequest, Scope},
+};
+use axum::{
+    extract::{OriginalUri, State, ws::WebSocketUpgrade},
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+};
+use serde_json::Value;
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use tokio::time::{Instant, timeout_at};
+
+fn requested_alias(query: Option<&str>) -> Option<String> {
+    let mut pairs = url::form_urlencoded::parse(query?.as_bytes());
+    let (name, model) = pairs.next()?;
+    if name != "model" || model.is_empty() || pairs.next().is_some() {
+        return None;
+    }
+    Some(model.into_owned())
+}
+
+pub async fn upgrade(
+    State(g): State<Arc<Gateway>>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let mut audit = Audit::new();
+    audit.protocol = Operation::Realtime.protocol();
+    let Some(caller) = g.auth.identify(&headers) else {
+        return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+    };
+    audit.caller = caller.to_owned();
+    let Some(alias) = requested_alias(uri.query()) else {
+        return reject(
+            &mut audit,
+            StatusCode::BAD_REQUEST,
+            "invalid_realtime_query",
+        );
+    };
+    if !g.config.callers[caller].models.contains(&alias) {
+        return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
+    }
+    audit.alias.clone_from(&alias);
+    let deadline = Instant::now() + FIRST * 2;
+    let route = RouteRequest {
+        config: &g.config,
+        alias: &alias,
+        caller,
+        requirements: Requirements::native(audit.protocol, &Value::Null, true),
+        converted_requirements: None,
+        session: None,
+        pinned: None,
+    };
+    if let Some(store) = &g.usage {
+        match timeout_at(deadline, store.reserve()).await {
+            Ok(Ok(permit)) => audit.reserve_usage(permit),
+            _ => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "usage_store_unavailable",
+                );
+            }
+        }
+    }
+    let mut tried = HashSet::new();
+    let mut reserved_budget = false;
+    while tried.len() < MAX_ATTEMPTS && Instant::now() < deadline {
+        let candidate = match next_candidate(&g, &route, &tried, &mut audit) {
+            Ok(candidate) => candidate,
+            Err(response) => return *response,
+        };
+        if !reserved_budget {
+            if let Err(response) = reserve_caller_budget(&g, &mut audit, deadline).await {
+                return *response;
+            }
+            reserved_budget = true;
+        }
+        start_attempt(&mut audit, &mut tried, &candidate);
+        let upstream = &g.config.upstreams[&candidate.upstream];
+        let Some(endpoint) = Operation::Realtime.path(&upstream.base_url, &candidate.model) else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_request",
+            );
+        };
+        let Ok(mut request) = g.client.get(endpoint).build() else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_request",
+            );
+        };
+        let first_deadline = deadline.min(Instant::now() + FIRST);
+        match timeout_at(
+            first_deadline,
+            candidate.credential.authorize_for(&mut request, None),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(crate::credential::AuthFailure::Rejected)) => {
+                g.routing.backoff(&candidate, Scope::Account, None);
+                audit.attempt("credential_rejected", 401, None);
+                continue;
+            }
+            _ => {
+                g.routing
+                    .backoff(&candidate, Scope::Account, Some(Duration::from_secs(5)));
+                audit.attempt("credential_temporarily_unavailable", 503, Some(5));
+                continue;
+            }
+        }
+        if !g.routing.dispatchable(&candidate) {
+            audit.attempt("account_changed_before_dispatch", 503, None);
+            continue;
+        }
+        let authorization = request.headers().get(header::AUTHORIZATION).cloned();
+        audit.dispatch_attempt();
+        let socket = match realtime_transport::connect(request, first_deadline).await {
+            Ok(socket) => socket,
+            Err(ConnectError::Status(StatusCode::UNAUTHORIZED)) => {
+                if candidate
+                    .credential
+                    .authentication_rejected(authorization.as_ref())
+                    .await
+                {
+                    g.routing.backoff(&candidate, Scope::Account, None);
+                }
+                audit.attempt("realtime_upstream_unauthorized", 401, None);
+                continue;
+            }
+            Err(ConnectError::Status(StatusCode::TOO_MANY_REQUESTS)) => {
+                g.routing
+                    .backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(30)));
+                audit.attempt("realtime_upstream_rate_limited", 429, Some(30));
+                continue;
+            }
+            Err(ConnectError::Timeout) => {
+                audit.attempt("realtime_connect_timeout", 504, None);
+                return reject(
+                    &mut audit,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "realtime_connect_timeout",
+                );
+            }
+            Err(ConnectError::Transport) => {
+                g.routing
+                    .backoff(&candidate, Scope::Upstream, Some(Duration::from_secs(5)));
+                audit.attempt("realtime_connect_failed", 502, Some(5));
+                continue;
+            }
+            Err(ConnectError::Status(status)) => {
+                audit.attempt("realtime_upstream_rejected", status.as_u16(), None);
+                return reject(
+                    &mut audit,
+                    StatusCode::BAD_GATEWAY,
+                    "realtime_upstream_rejected",
+                );
+            }
+        };
+        candidate
+            .credential
+            .authentication_accepted(authorization.as_ref())
+            .await;
+        audit.attempt("realtime_connected", 101, None);
+        let profile = upstream.models[&candidate.model].clone();
+        let id = audit.id.clone();
+        let cancellation = g.realtime_cancel.clone();
+        let token = g.realtime_tasks.token();
+        let response = ws
+            .max_frame_size(MAX_FRAME_BYTES)
+            .max_message_size(MAX_FRAME_BYTES)
+            .max_write_buffer_size(MAX_FRAME_BYTES * 2)
+            .on_upgrade(move |client| async move {
+                let _token = token;
+                tokio::select! {
+                    _ = cancellation.cancelled() => {}
+                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model) => {}
+                }
+            });
+        return tagged(response, &id);
+    }
+    reject(
+        &mut audit,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no_available_upstream",
+    )
+}

@@ -1,0 +1,25 @@
+listen = "127.0.0.1:8787"
+
+[upstreams.openai]
+base_url = "https://api.openai.com/v1"
+
+[upstreams.openai.accounts]
+primary = "SLUICE_OPENAI_KEY"
+
+[upstreams.openai.models."gpt-realtime-2.1"]
+protocols = ["realtime"]
+inputs = ["text", "audio", "image"]
+tools = true
+streaming = true
+
+[[models.team-realtime]]
+upstream = "openai"
+model = "gpt-realtime-2.1"
+
+[callers.app]
+key_env = "SLUICE_APP_KEY"
+models = ["team-realtime"]
+
+[traffic.models.team-realtime]
+max_concurrent = 4
+requests_per_minute = 12
