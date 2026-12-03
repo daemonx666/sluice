@@ -1,3 +1,5 @@
+mod anthropic;
+
 use crate::{egress, gateway::Gateway, usage_store::ProviderBillInput};
 use reqwest::{
     Url,
@@ -45,6 +47,7 @@ pub struct FeedSpec {
     pub upstream: String,
     #[serde(default)]
     pub token_env: Option<String>,
+    anthropic_cost: Option<anthropic::Spec>,
     #[serde(default = "default_interval")]
     pub interval_seconds: u64,
 }
@@ -69,6 +72,15 @@ impl FeedSpec {
             return Err("invalid provider bill feed credential".into());
         }
         let url = Url::parse(&self.url).map_err(|_| "invalid provider bill feed URL".to_owned())?;
+        if let Some(analytics) = &self.anthropic_cost {
+            if self.token_env.is_none() {
+                return Err("Claude cost feed requires a scoped organization key".into());
+            }
+            analytics.validate(&url)?;
+            if url.scheme() == "http" && egress.proxy_env.is_some() {
+                return Err("loopback Claude cost feeds cannot use an HTTP proxy".into());
+            }
+        }
         egress
             .check_url(&url)
             .map_err(|_| "provider bill feed URL denied".to_owned())
@@ -83,12 +95,15 @@ pub struct FeedStatus {
     pub last_error: Option<String>,
     pub created: u64,
     pub replayed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_snapshot: Option<anthropic::CostSnapshot>,
 }
 struct Feed {
     id: String,
     upstream: String,
     url: Url,
     authorization: Option<HeaderValue>,
+    anthropic_cost: Option<anthropic::Spec>,
     interval: Duration,
 }
 pub struct ProviderBillFeeds {
@@ -108,6 +123,12 @@ impl ProviderBillFeeds {
             }
             let url =
                 Url::parse(&spec.url).map_err(|_| "invalid provider bill feed URL".to_owned())?;
+            if let Some(analytics) = &spec.anthropic_cost {
+                if spec.token_env.is_none() {
+                    return Err("Claude cost feed requires a scoped organization key".into());
+                }
+                analytics.validate(&url)?;
+            }
             let authorization = spec
                 .token_env
                 .as_ref()
@@ -120,7 +141,12 @@ impl ProviderBillFeeds {
                     if value.is_empty() || value.trim() != value || value.len() > 8192 {
                         return Err("invalid provider bill feed credential".to_owned());
                     }
-                    let mut header = HeaderValue::from_str(&format!("Bearer {value}"))
+                    let value = if spec.anthropic_cost.is_some() {
+                        value
+                    } else {
+                        format!("Bearer {value}")
+                    };
+                    let mut header = HeaderValue::from_str(&value)
                         .map_err(|_| "invalid provider bill feed credential".to_owned())?;
                     header.set_sensitive(true);
                     Ok(header)
@@ -131,6 +157,7 @@ impl ProviderBillFeeds {
                 upstream: spec.upstream.clone(),
                 url,
                 authorization,
+                anthropic_cost: spec.anthropic_cost.clone(),
                 interval: Duration::from_secs(spec.interval_seconds),
             });
             status.insert(
@@ -143,6 +170,7 @@ impl ProviderBillFeeds {
                     last_error: None,
                     created: 0,
                     replayed: 0,
+                    cost_snapshot: None,
                 },
             );
         }
@@ -179,24 +207,20 @@ fn now() -> Option<u64> {
         .ok()
         .map(|v| v.as_secs())
 }
-async fn fetch(g: &Gateway, feeds: &ProviderBillFeeds, feed: &Feed) -> Result<(), &'static str> {
-    if !g.shared_usage_ready().await {
-        return Err("shared_usage_unavailable");
-    }
-    let store = g.usage.as_ref().ok_or("store_unavailable")?;
-    if !g.permits_upstream(&feed.url) {
+async fn download(
+    g: &Gateway,
+    url: &Url,
+    request: reqwest::RequestBuilder,
+    deadline: Instant,
+) -> Result<Vec<u8>, &'static str> {
+    if !g.permits_upstream(url) {
         return Err("egress_denied");
-    }
-    let deadline = Instant::now() + TIMEOUT;
-    let mut request = g.client.get(feed.url.clone());
-    if let Some(value) = &feed.authorization {
-        request = request.header(AUTHORIZATION, value.clone());
     }
     let mut response = timeout_at(deadline, request.send())
         .await
         .map_err(|_| "timeout")?
         .map_err(|_| "request_failed")?;
-    if !response.status().is_success() || response.url() != &feed.url {
+    if !response.status().is_success() || response.url() != url {
         return Err("request_failed");
     }
     if response
@@ -216,6 +240,33 @@ async fn fetch(g: &Gateway, feeds: &ProviderBillFeeds, feed: &Feed) -> Result<()
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+async fn fetch(
+    g: &Gateway,
+    feeds: &ProviderBillFeeds,
+    feed: &Feed,
+) -> Result<Option<anthropic::CostSnapshot>, &'static str> {
+    if !g.shared_usage_ready().await {
+        return Err("shared_usage_unavailable");
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    if let Some(analytics) = &feed.anthropic_cost {
+        let key = feed
+            .authorization
+            .as_ref()
+            .ok_or("missing_analytics_credential")?;
+        return anthropic::fetch(analytics, g, &feed.url, key, deadline)
+            .await
+            .map(Some);
+    }
+    let store = g.usage.as_ref().ok_or("store_unavailable")?;
+    let mut request = g.client.get(feed.url.clone());
+    if let Some(value) = &feed.authorization {
+        request = request.header(AUTHORIZATION, value.clone());
+    }
+    let bytes = download(g, &feed.url, request, deadline).await?;
     let payload: FeedPayload = serde_json::from_slice(&bytes).map_err(|_| "invalid_payload")?;
     if payload.bills.len() > MAX_BILLS
         || payload
@@ -238,7 +289,7 @@ async fn fetch(g: &Gateway, feeds: &ProviderBillFeeds, feed: &Feed) -> Result<()
             }
         });
     }
-    Ok(())
+    Ok(None)
 }
 pub async fn run(g: Arc<Gateway>) {
     let mut tasks = JoinSet::new();
@@ -252,13 +303,15 @@ pub async fn run(g: Arc<Gateway>) {
             loop {
                 interval.tick().await;
                 feeds.update(&feed.id, |status| status.last_attempt = now());
-                let error = fetch(&g, feeds, feed).await.err();
+                let result = fetch(&g, feeds, feed).await;
+                let error = result.as_ref().err().copied();
                 let mut changed = false;
                 feeds.update(&feed.id, |status| {
                     changed = status.last_error.as_deref() != error;
                     status.last_error = error.map(str::to_owned);
-                    if error.is_none() {
+                    if let Ok(snapshot) = result {
                         status.last_success = now();
+                        status.cost_snapshot = snapshot;
                     }
                 });
                 if changed {
@@ -291,6 +344,7 @@ mod tests {
         let mut feed = FeedSpec {
             url: "http://127.0.0.1/feed".into(),
             upstream: "provider".into(),
+            anthropic_cost: None,
             token_env: Some("FEED_TOKEN".into()),
             interval_seconds: 300,
         };

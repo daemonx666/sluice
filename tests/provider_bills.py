@@ -6,6 +6,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 import uuid
+from urllib.parse import parse_qs, urlsplit
 
 import admin_api as fixture
 
@@ -43,10 +44,57 @@ class BillFeed(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class AnthropicCostFeed(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query)
+        with self.server.lock:
+            self.server.calls.append((parsed.path, query, {
+                "authorization": self.headers.get("Authorization"),
+                "api_key": self.headers.get("x-api-key"),
+                "version": self.headers.get("anthropic-version"),
+                "beta": self.headers.get("anthropic-beta"),
+            }))
+            mode = self.server.mode
+        page = query.get("page", [None])[0]
+        refreshed = "2026-09-04T00:00:00Z"
+        if mode == "partial":
+            refreshed = "2026-09-01T12:00:00Z"
+        elif mode == "unavailable":
+            refreshed = None
+        row = {
+            "starting_at": "2026-09-01T00:00:00Z" if page is None else "2026-09-02T00:00:00Z",
+            "ending_at": "2026-09-02T00:00:00Z" if page is None else "2026-09-03T00:00:00Z",
+            "group": {"organization_id": "org_other" if mode == "wrong_org" else "org_test"},
+            "cost": {
+                "amount": "1.234567" if page is None else "2.345678",
+                "currency": "USD",
+            },
+        }
+        payload = {
+            "data": [] if mode == "unavailable" else [row],
+            "has_more": mode != "unavailable" and page is None,
+            "next_page": "cursor-two" if mode != "unavailable" and page is None else None,
+            "data_refreshed_at": refreshed,
+        }
+        body = b"{invalid-json" if mode == "invalid" else json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class ProviderBills(unittest.TestCase):
     def setUp(self):
-        if self._testMethodName.startswith("test_feed_"):
-            self.feed = ThreadingHTTPServer(("127.0.0.1", 0), BillFeed)
+        if self._testMethodName.startswith(("test_feed_", "test_anthropic_cost_")):
+            handler = AnthropicCostFeed if self._testMethodName.startswith("test_anthropic_cost_") else BillFeed
+            self.feed = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             self.feed.daemon_threads = True
             self.feed.lock = threading.Lock()
             self.feed.calls = []
@@ -80,16 +128,25 @@ tools = true
 streaming = true
 '''
             if hasattr(self, "feed"):
+                is_anthropic = self._testMethodName.startswith("test_anthropic_cost_")
+                endpoint = "/v1/organizations/analytics/cost" if is_anthropic else "/feed"
                 config += f'''
 [egress]
 allowed_hosts = ["127.0.0.1"]
 allow_http = true
 allow_private = true
 [provider_bill_feeds.local]
-url = "http://127.0.0.1:{self.feed.server_address[1]}/feed"
+url = "http://127.0.0.1:{self.feed.server_address[1]}{endpoint}"
 upstream = "provider"
 token_env = "TEST_PROVIDER_FEED_TOKEN"
 interval_seconds = 1
+'''
+                if is_anthropic:
+                    config += '''
+[provider_bill_feeds.local.anthropic_cost]
+organization_id = "org_test"
+starting_at = "2026-09-01T00:00:00Z"
+ending_at = "2026-09-03T00:00:00Z"
 '''
             self.path.write_text(config)
             self.bill_configured = True
@@ -179,6 +236,63 @@ interval_seconds = 1
                                    row["created"] == 2 and row["replayed"] >= 1)
         self.assertIsNotNone(recovered["last_attempt"])
         self.assertEqual({bill["reference"] for bill in self.feed_bills()}, {"feed-one", "feed-two"})
+
+    def test_anthropic_cost_pagination_freshness_and_recovery(self):
+        self.assertEqual(self.request("GET", BASE + "/feeds", key=None)[0], 401)
+        self.assertEqual(self.request("GET", BASE + "/feeds", key=CALLER)[0], 401)
+        row = self.wait_feed(lambda item: item.get("cost_snapshot") is not None and
+                             item["last_error"] is None)
+        snapshot = row["cost_snapshot"]
+        self.assertEqual(snapshot, {
+            "starting_at": "2026-09-01T00:00:00Z",
+            "ending_at": "2026-09-03T00:00:00Z",
+            "data_refreshed_at": "2026-09-04T00:00:00Z",
+            "currency": "USD",
+            "amount_micros": 35802,
+            "row_count": 2,
+            "coverage": "watermark_reached",
+        })
+        self.assertEqual((row["created"], row["replayed"]), (0, 0))
+        self.assertEqual(self.feed_bills(), [])
+        with self.feed.lock:
+            calls = list(self.feed.calls)
+        self.assertGreaterEqual(len(calls), 2)
+        first, second = calls[:2]
+        self.assertEqual(first[0], "/v1/organizations/analytics/cost")
+        self.assertEqual(second[0], first[0])
+        self.assertEqual(first[1]["starting_at"], ["2026-09-01T00:00:00Z"])
+        self.assertEqual(first[1]["ending_at"], ["2026-09-03T00:00:00Z"])
+        self.assertEqual(second[1]["page"], ["cursor-two"])
+        self.assertEqual(first[1]["group_by[]"], ["organization_id"])
+        self.assertEqual(first[1]["time_bucket_width"], ["1d"])
+        for _, _, headers in (first, second):
+            self.assertEqual(headers, {
+                "authorization": None,
+                "api_key": FEED_TOKEN,
+                "version": "2026-10-21",
+                "beta": "analytics-usage-cost-2026-08-24",
+            })
+
+        with self.feed.lock:
+            self.feed.mode = "wrong_org"
+        failed = self.wait_feed(lambda item: item["last_error"] is not None)
+        self.assertEqual(failed["cost_snapshot"], snapshot)
+        self.assertEqual(self.feed_bills(), [])
+
+        with self.feed.lock:
+            self.feed.mode = "partial"
+        partial = self.wait_feed(lambda item: item["last_error"] is None and
+                                 (item.get("cost_snapshot") or {}).get("coverage") == "watermark_before_end")
+        self.assertEqual(partial["cost_snapshot"]["amount_micros"], 35802)
+        self.assertEqual(partial["cost_snapshot"]["data_refreshed_at"], "2026-09-01T12:00:00Z")
+
+        with self.feed.lock:
+            self.feed.mode = "unavailable"
+        missing = self.wait_feed(lambda item: item["last_error"] is None and
+                                 (item.get("cost_snapshot") or {}).get("coverage") == "unavailable")
+        self.assertIsNone(missing["cost_snapshot"]["amount_micros"])
+        self.assertEqual(missing["cost_snapshot"]["row_count"], 0)
+        self.assertEqual(self.feed_bills(), [])
 
     def test_import_reconciliation_idempotency_and_no_double_count(self):
         equal, changed, unknown = self.usage_record(), self.usage_record(), self.usage_record(cached=False)

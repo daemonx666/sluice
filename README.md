@@ -275,6 +275,25 @@ Operator 可自动化调用 `POST /admin/v1/provider-bills` 导入标准化的�
 
 配置 `[provider_bill_feeds.<源 ID>]` 后，网关按 `interval_seconds` 拉取返回 `{"bills":[]}` 的 HTTPS 账单源。每个元素采用上述标准化格式，且上游标识须与源配置一致。账单源共用出网白名单与幂等导入，Viewer 可通过 `GET /admin/v1/provider-bills/feeds` 查询最近尝试、成功、失败以及本次运行中的导入和重放累计次数。[完整配置](examples/provider-bill-feeds.toml)
 
+#### Claude 组织成本快照
+
+在现有账单源中配置 Claude Usage and Cost Analytics，授权密钥使用单独的环境变量。下面的 `upstream` 对应已配置的 Claude 上游，出网白名单需允许 `api.anthropic.com`。组织 ID 使用报告维度返回的值，起止时间使用 UTC 午夜，最长 31 天。
+
+```toml
+[provider_bill_feeds.claude]
+url = "https://api.anthropic.com/v1/organizations/analytics/cost"
+upstream = "claude"
+token_env = "SLUICE_CLAUDE_ANALYTICS_KEY"
+interval_seconds = 3600
+
+[provider_bill_feeds.claude.anthropic_cost]
+organization_id = "12345678-1234-5678-1234-567812345678"
+starting_at = "2026-11-01T00:00:00Z"
+ending_at = "2026-12-01T00:00:00Z"
+```
+
+Viewer 在账单源状态的 `cost_snapshot` 中查看美元微单位金额、数据水位与时间范围覆盖。水位只表示上游处理到的时间，已覆盖日期仍可能回补。快照随后续采集更新，账本继续导入经核对的正式账单。采集需 Claude Console Admin API Key 或 Claude Enterprise 的 `read:analytics` API Key。[Claude 成本 API 说明](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api)
+
 ### 日预算与对账
 
 日预算按调用方、币种和 UTC 日期维护。启用预算的调用方可访问 `GET /v1/usage/budget`，查看当日已结金额、跨日未结占用以及当前上限。
