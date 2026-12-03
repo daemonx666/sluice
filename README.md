@@ -375,6 +375,12 @@ curl --fail-with-body --silent --show-error \
 
 调用方使用 `GET /v1/wallet/referrals` 查询自己的邀请码、绑定状态和返佣汇总。
 
+## 用户门户
+
+打开 `/portal`，使用调用方 API Key 进入模型广场、Playground、钱包和个人设置。目录只显示当前调用方有权使用的模型，列出声明的能力和销售费率。Playground 使用现有 Chat Completions 接口，可切换流式输出和停止请求。钱包显示余额、预留和最近流水，并支持兑换码。浏览器仅在当前页面会话内持有 Key。
+
+配置用量 SQLite 后，显示名称、默认对话模型、流式偏好和主题可按调用方持久保存。自动化客户端可以通过 `GET /v1/marketplace` 获取目录，通过 `GET` 或 `PUT /v1/settings` 读取和保存设置。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -437,4 +443,5 @@ python3 -m venv /tmp/sluice-browser-venv
 /tmp/sluice-browser-venv/bin/python -m pip install playwright==1.60.0
 /tmp/sluice-browser-venv/bin/python -m playwright install chromium
 /tmp/sluice-browser-venv/bin/python -B tests/admin_console.py
+/tmp/sluice-browser-venv/bin/python -B tests/user_portal.py
 ```

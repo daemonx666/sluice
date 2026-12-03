@@ -136,6 +136,10 @@ pub async fn console(State(g): State<Arc<Gateway>>, OriginalUri(uri): OriginalUr
         ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    page_asset(content, kind)
+}
+
+pub(crate) fn page_asset(content: &'static str, kind: &'static str) -> Response {
     (
         [
             ("content-type", kind),

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>调用方门户 · Sluice</title>
+  <link rel="stylesheet" href="/portal/portal.css">
+  <script src="/portal/portal.js" type="module"></script>
+</head>
+<body>
+  <header class="masthead">
+    <span class="wordmark" lang="en">Sluice</span>
+    <div class="identity" id="identity" hidden>
+      <span id="account-name"></span>
+      <button id="signout" type="button" class="quiet">退出</button>
+    </div>
+  </header>
+  <main id="content">
+    <form id="signin" class="signin">
+      <h1>调用方门户</h1>
+      <label for="api-key">调用方 API Key</label>
+      <input id="api-key" type="password" autocomplete="off" required>
+      <button type="submit" class="primary">进入门户</button>
+      <p id="signin-result" class="notice" role="status"></p>
+    </form>
+
+    <div id="workspace" class="workspace" hidden>
+      <nav aria-label="门户" class="navigation">
+        <button data-view="market" type="button">模型广场</button>
+        <button data-view="playground" type="button" lang="en">Playground</button>
+        <button data-view="wallet" type="button">钱包</button>
+        <button data-view="settings" type="button">个人设置</button>
+      </nav>
+      <div class="views">
+        <h1 id="view-title" tabindex="-1">模型广场</h1>
+        <section id="market" data-panel>
+          <div class="search">
+            <label for="model-search">搜索模型</label>
+            <input id="model-search" type="search" autocomplete="off">
+          </div>
+          <p id="market-result" class="notice"></p>
+          <ul id="model-list" class="model-list"></ul>
+        </section>
+
+        <section id="playground" data-panel hidden>
+          <div class="playground">
+            <form id="play-form" class="paper">
+              <label for="play-model">模型</label>
+              <select id="play-model" required></select>
+              <label for="prompt">输入消息</label>
+              <textarea id="prompt" rows="10" maxlength="50000" required></textarea>
+              <label class="switch" for="play-stream"><input type="checkbox" id="play-stream">流式输出</label>
+              <div class="actions">
+                <button id="send" type="submit" class="primary">发送</button>
+                <button id="stop-request" type="button" hidden>停止</button>
+              </div>
+            </form>
+            <div class="output paper">
+              <h2>模型回复</h2>
+              <pre id="answer"></pre>
+              <p id="play-result" role="status" class="notice"></p>
+            </div>
+          </div>
+        </section>
+
+        <section id="wallet" data-panel hidden>
+          <p id="wallet-result" role="status" class="notice"></p>
+          <div id="wallet-content" hidden>
+            <dl class="wallet-balances">
+              <div><dt>可用余额</dt><dd id="wallet-available"></dd></div>
+              <div><dt>账面余额</dt><dd id="wallet-balance"></dd></div>
+              <div><dt>预留金额</dt><dd id="wallet-held"></dd></div>
+            </dl>
+            <form id="redeem-form" class="paper compact">
+              <label for="voucher-code">兑换码</label>
+              <div class="actions">
+                <input id="voucher-code" autocomplete="off" required maxlength="128">
+                <button type="submit">兑换</button>
+              </div>
+              <p id="redeem-result" role="status" class="notice"></p>
+            </form>
+            <h2>近期流水</h2>
+            <ul class="ledger" id="ledger"></ul>
+            <p id="ledger-empty" class="muted">暂无流水</p>
+          </div>
+        </section>
+
+        <section id="settings" data-panel hidden>
+          <form id="settings-form" class="paper compact">
+            <label for="display-name">显示名称</label>
+            <input id="display-name" maxlength="60" autocomplete="nickname">
+            <label for="default-model">默认模型</label>
+            <select id="default-model"></select>
+            <label class="switch" for="settings-stream"><input type="checkbox" id="settings-stream">默认使用流式输出</label>
+            <label for="theme">主题</label>
+            <select id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+            <button id="save-settings" type="submit" class="primary">保存设置</button>
+            <p id="settings-result" role="status" class="notice"></p>
+          </form>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

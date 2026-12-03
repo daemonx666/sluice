@@ -13,10 +13,12 @@ mod distributed_traffic;
 mod egress;
 mod gateway;
 mod gemini_cache;
+mod marketplace_http;
 mod media_jobs;
 mod media_jobs_store;
 mod media_upload;
 mod metrics;
+mod portal_http;
 mod pricing;
 mod probe;
 mod prompt_cache;
@@ -28,6 +30,7 @@ mod response_store;
 mod responses_ws_transport;
 mod routing;
 mod routing_policy;
+mod settings_http;
 mod stream;
 mod stripe;
 mod stripe_http;
@@ -93,6 +96,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let shutdown_tasks = realtime_tasks.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/portal", get(portal_http::serve))
+        .route("/portal/", get(portal_http::serve))
+        .route("/portal/portal.css", get(portal_http::serve))
+        .route("/portal/portal.js", get(portal_http::serve))
         .route("/readyz", get(gateway::ready))
         .route("/admin", get(admin_http::console))
         .route("/admin/", get(admin_http::console))
@@ -129,6 +136,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/admin/v1/config/apply", post(admin_http::apply))
         .route("/admin/v1/config/rollback", post(admin_http::rollback))
         .route("/v1/models", get(gateway::models))
+        .route("/v1/marketplace", get(marketplace_http::list))
+        .route(
+            "/v1/settings",
+            get(settings_http::get).put(settings_http::put),
+        )
         .route("/v1/usage", get(usage_http::list))
         .route("/v1/wallet", get(wallet_http::wallet))
         .route("/v1/wallet/referrals", get(referral_http::status))

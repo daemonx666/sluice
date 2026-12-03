@@ -1,5 +1,6 @@
 mod budget;
 mod orders;
+mod preferences;
 mod referrals;
 mod refunds;
 mod subscriptions;
@@ -7,6 +8,7 @@ mod vouchers;
 mod wallet;
 pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
+pub(crate) use preferences::Preferences;
 pub(crate) use referrals::ReferralError;
 pub(crate) use refunds::{RefundError, RefundState, RefundUpdate};
 use rusqlite::{Connection, OpenFlags, params};
@@ -185,7 +187,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=9 => {
+            1..=10 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -238,6 +240,11 @@ impl Store {
             referrals::migrate(&tx).map_err(|_| "failed to migrate referrals".to_owned())?;
             tx.pragma_update(None, "user_version", 9)
                 .map_err(|_| "failed to advance referral schema".to_owned())?;
+        }
+        if version <= 9 {
+            preferences::migrate(&tx).map_err(|_| "failed to migrate preferences".to_owned())?;
+            tx.pragma_update(None, "user_version", 10)
+                .map_err(|_| "failed to advance preferences schema".to_owned())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit usage store migration".to_string())?;
