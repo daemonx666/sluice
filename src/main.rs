@@ -8,6 +8,7 @@ mod capabilities;
 mod config;
 mod credential;
 mod gateway;
+mod gemini_cache;
 mod media_jobs;
 mod media_jobs_store;
 mod media_upload;
@@ -103,6 +104,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/v1/messages", post(gateway::messages))
         .route("/v1/messages/count_tokens", post(gateway::messages_count))
         .route("/v1beta/models/{model_action}", post(gateway::gemini))
+        .route(
+            "/v1beta/cachedContents",
+            get(gateway::cache::list).post(gateway::cache::create),
+        )
+        .route(
+            "/v1beta/cachedContents/{id}",
+            get(gateway::cache::get_cache)
+                .patch(gateway::cache::update)
+                .delete(gateway::cache::delete),
+        )
         .with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

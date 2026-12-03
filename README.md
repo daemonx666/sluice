@@ -30,7 +30,7 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 
 为对应上游模型显式声明 `responses`、`messages` 或 `gemini` 能力，并把上游 `base_url` 配到相应版本根路径。客户端传调用方 Bearer Key；Anthropic 和 Gemini SDK 也可使用各自的原生 Key 请求头。请求头携带一个鉴权方式即可。Anthropic Messages 默认 API 版本为 `2023-06-01`，也可通过 `anthropic-version` 指定。Gemini 的流式响应通过 SSE 返回。
 
-原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。Responses 可通过可选的持久化服务端上下文续聊。对于供应商原生 conversation、后台作业、容器、文件标识和 Gemini 缓存标识，当前网关会在需要资源授权的入口拒绝这些引用。其余协议批次见[协议实施计划](docs/plans/2026-12-03-client-protocols.md)。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
+原生转发支持常见文本、多模态输入以及自定义函数工具，保留原生响应、函数增量和结束事件。在请求中直接提交消息或内容可以接续会话。Responses 可通过可选的持久化服务端上下文续聊。当前网关只接受经授权的 Sluice 资源引用，Responses 和 Gemini 显式缓存分别绑定调用方与上游账号。其余协议批次见[协议实施计划](docs/plans/2026-12-03-client-protocols.md)。调用方和模型权限、限流、请求 ID 与 Chat 共用。Token 计数请求也受流控，返回供应商报出的估算值。
 
 ### OpenAI 协议转换
 
@@ -75,6 +75,10 @@ ttl_secs = 86400
 ### 实时 WebSocket
 
 `GET /v1/realtime?model=<别名>` 使用调用方 Bearer Key 握手。上游模型声明 `realtime` 与 `streaming = true`。音频、图片和函数工具受该模型的能力限制。每条连接固定到同一个上游账号并占用并发名额，单帧或消息最大 1 MiB，会话最长 30 分钟，关闭后释放。完整的 `response.done` 累计为一条会话用量；媒体费率通过预算对账。[完整配置](examples/realtime-routing.toml) · [Realtime 事件协议](https://developers.openai.com/api/reference/python/resources/realtime/methods/connect)
+
+### Gemini 显式缓存
+
+配置 `[gemini_cache]` 后可使用 `/v1beta/cachedContents` 创建和分页列出缓存，再通过 `/v1beta/cachedContents/{id}` 查询、续期或删除。创建时以 `models/<别名>` 指定模型，在 Gemini 生成或计数请求中传入返回的 `cachedContent`。网关复用原创建账号校验权限。SQLite 保留公开标识和必要元数据，缓存正文保存在上游。访问受供应商到期时间和本地保留期控制。[完整配置](examples/gemini-cache.toml) · [Gemini 缓存 API](https://ai.google.dev/api/caching)
 
 ## 模型路由与账号恢复
 
@@ -235,6 +239,7 @@ python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/media_upload.py
 python3 -B tests/video_jobs.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/realtime_ws.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/gemini_cache.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。

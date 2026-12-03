@@ -4,3 +4,6 @@
 /media-jobs.sqlite
 /media-jobs.sqlite-wal
 /media-jobs.sqlite-shm
+/gemini-cache.sqlite
+/gemini-cache.sqlite-wal
+/gemini-cache.sqlite-shm

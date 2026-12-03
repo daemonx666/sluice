@@ -106,8 +106,14 @@ impl ResponseStore {
                 PRAGMA user_version = 1;",
                 )
                 .map_err(|_| "failed to migrate response store".to_string())?,
-            1 => {}
+            1 | 2 => {}
             _ => return Err("unsupported response store version".into()),
+        }
+        if version <= 1 {
+            tx.execute_batch(
+                "ALTER TABLE responses ADD COLUMN metadata_json TEXT; PRAGMA user_version=2;",
+            )
+            .map_err(|_| "failed to migrate response store".to_string())?;
         }
         tx.commit()
             .map_err(|_| "failed to commit response store migration".to_string())?;
@@ -200,5 +206,266 @@ impl ResponseStore {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub async fn insert_resource(
+        &self,
+        record: StoredResponse,
+        metadata: serde_json::Value,
+        provider_expires_at: i64,
+    ) -> Result<(), StoreError> {
+        if [
+            &record.public_id,
+            &record.upstream_id,
+            &record.caller,
+            &record.alias,
+            &record.upstream,
+            &record.account,
+            &record.model,
+            &record.base_url,
+        ]
+        .iter()
+        .any(|v| v.is_empty())
+        {
+            return Err(StoreError::Unavailable);
+        }
+        let metadata = encode_metadata(&metadata)?;
+        let connection = Arc::clone(&self.connection);
+        let ttl = self.ttl_secs;
+        tokio::task::spawn_blocking(move || {
+            let now = now()?;
+            let expiry = now.checked_add(ttl as i64).ok_or(StoreError::Unavailable)?.min(provider_expires_at);
+            if expiry <= now { return Err(StoreError::Conflict); }
+            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
+            connection.execute("INSERT INTO responses (public_id, upstream_id, caller, alias, upstream, account, model, base_url, expires_at, metadata_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![record.public_id,record.upstream_id,record.caller,record.alias,record.upstream,record.account,record.model,record.base_url,expiry,metadata])
+                .map_err(|error| match error { rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::ConstraintViolation => StoreError::Conflict, _ => StoreError::Unavailable })?;
+            Ok(())
+        }).await.map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub async fn update_resource(
+        &self,
+        caller: &str,
+        id: &str,
+        metadata: serde_json::Value,
+        provider_expires_at: i64,
+    ) -> Result<(), StoreError> {
+        let metadata = encode_metadata(&metadata)?;
+        let connection = Arc::clone(&self.connection);
+        let caller = caller.to_owned();
+        let id = id.to_owned();
+        let ttl = self.ttl_secs;
+        tokio::task::spawn_blocking(move || {
+            let now = now()?;
+            let expiry = now.checked_add(ttl as i64).ok_or(StoreError::Unavailable)?.min(provider_expires_at);
+            if expiry <= now { return Err(StoreError::Conflict); }
+            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
+            let changed = connection.execute("UPDATE responses SET metadata_json=?3, expires_at=?4 WHERE caller=?1 AND public_id=?2 AND metadata_json IS NOT NULL AND expires_at>?5", params![caller,id,metadata,expiry,now]).map_err(|_| StoreError::Unavailable)?;
+            if changed != 1 { return Err(StoreError::Conflict); }
+            Ok(())
+        }).await.map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub async fn list_resources(
+        &self,
+        caller: &str,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<(StoredResponse, serde_json::Value)>, StoreError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(StoreError::Unavailable);
+        }
+        let connection = Arc::clone(&self.connection);
+        let caller = caller.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let now = now()?;
+            let connection = connection.lock().map_err(|_| StoreError::Unavailable)?;
+            let mut stmt = connection.prepare("SELECT public_id, upstream_id, caller, alias, upstream, account, model, base_url, metadata_json FROM responses WHERE caller=?1 AND metadata_json IS NOT NULL AND expires_at>?2 AND (?3 IS NULL OR public_id>?3) ORDER BY public_id ASC LIMIT ?4").map_err(|_| StoreError::Unavailable)?;
+            let rows = stmt.query_map(params![caller,now,after,limit as i64], |row| {
+                let binding = StoredResponse { public_id:row.get(0)?, upstream_id:row.get(1)?, caller:row.get(2)?, alias:row.get(3)?, upstream:row.get(4)?, account:row.get(5)?, model:row.get(6)?, base_url:row.get(7)? };
+                let raw: String = row.get(8)?;
+                if raw.len() > 65_536 { return Err(rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata too large")))); }
+                let metadata = serde_json::from_str(&raw).map_err(|e| rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e)))?;
+                Ok((binding,metadata))
+            }).map_err(|_| StoreError::Unavailable)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| StoreError::Unavailable)
+        }).await.map_err(|_| StoreError::Unavailable)?
+    }
+}
+
+fn encode_metadata(metadata: &serde_json::Value) -> Result<String, StoreError> {
+    if !metadata.is_object() {
+        return Err(StoreError::Unavailable);
+    }
+    let raw = serde_json::to_string(metadata).map_err(|_| StoreError::Unavailable)?;
+    if raw.len() > 65_536 {
+        return Err(StoreError::Unavailable);
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn binding(id: &str, caller: &str) -> StoredResponse {
+        StoredResponse {
+            public_id: id.into(),
+            upstream_id: format!("upstream-{id}"),
+            caller: caller.into(),
+            alias: "public-model".into(),
+            upstream: "provider".into(),
+            account: "account".into(),
+            model: "provider-model".into(),
+            base_url: "https://example.test/v1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_and_enforces_resource_expiry_and_caller() {
+        let path = std::env::temp_dir().join(format!(
+            "sluice-response-v1-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let before = now().unwrap();
+        let legacy = binding("legacy", "team-a");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE responses (
+                public_id TEXT PRIMARY KEY NOT NULL, upstream_id TEXT NOT NULL, caller TEXT NOT NULL,
+                alias TEXT NOT NULL, upstream TEXT NOT NULL, account TEXT NOT NULL, model TEXT NOT NULL,
+                base_url TEXT NOT NULL, expires_at INTEGER NOT NULL
+            ); CREATE INDEX responses_expires_at ON responses(expires_at); PRAGMA user_version=1;").unwrap();
+            conn.execute(
+                "INSERT INTO responses VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    legacy.public_id,
+                    legacy.upstream_id,
+                    legacy.caller,
+                    legacy.alias,
+                    legacy.upstream,
+                    legacy.account,
+                    legacy.model,
+                    legacy.base_url,
+                    before + 3600
+                ],
+            )
+            .unwrap();
+        }
+        let store = ResponseStore::open(&ResponseStoreConfig {
+            path,
+            ttl_secs: 3600,
+        })
+        .unwrap();
+        assert_eq!(
+            store.lookup("team-a", "legacy").await.unwrap(),
+            Some(legacy)
+        );
+        assert!(
+            store
+                .list_resources("team-a", None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let metadata = json!({"name":"cache-a","model":"public-model"});
+        let expiry = now().unwrap() + 300;
+        store
+            .insert_resource(binding("cache-a", "team-a"), metadata.clone(), expiry)
+            .await
+            .unwrap();
+        store
+            .insert_resource(
+                binding("cache-b", "team-b"),
+                json!({"name":"cache-b"}),
+                expiry,
+            )
+            .await
+            .unwrap();
+        let local_before = now().unwrap();
+        store
+            .insert_resource(
+                binding("cache-c", "team-b"),
+                json!({"name":"cache-c"}),
+                local_before + 7200,
+            )
+            .await
+            .unwrap();
+        let local_after = now().unwrap();
+        let listed = store.list_resources("team-a", None, 100).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.public_id, "cache-a");
+        assert_eq!(listed[0].1, metadata);
+        assert_eq!(
+            store.list_resources("team-b", None, 100).await.unwrap()[0]
+                .0
+                .public_id,
+            "cache-b"
+        );
+        assert!(
+            store
+                .list_resources("team-c", None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let local_expiry = {
+            let conn = store.connection.lock().unwrap();
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 2);
+            let capped: i64 = conn
+                .query_row(
+                    "SELECT expires_at FROM responses WHERE public_id='cache-c'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!((local_before + 3600..=local_after + 3600).contains(&capped));
+            conn.query_row(
+                "SELECT expires_at FROM responses WHERE public_id='cache-a'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(local_expiry, expiry);
+        let sooner = now().unwrap() + 100;
+        store
+            .update_resource("team-a", "cache-a", json!({"name":"cache-a"}), sooner)
+            .await
+            .unwrap();
+        {
+            let conn = store.connection.lock().unwrap();
+            let actual: i64 = conn
+                .query_row(
+                    "SELECT expires_at FROM responses WHERE public_id='cache-a'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, sooner);
+            conn.execute(
+                "UPDATE responses SET expires_at=?1 WHERE public_id='cache-a'",
+                [now().unwrap() - 1],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .list_resources("team-a", None, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .update_resource("team-a", "cache-a", json!({}), expiry)
+                .await,
+            Err(StoreError::Conflict)
+        );
     }
 }

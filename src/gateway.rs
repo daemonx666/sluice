@@ -1,3 +1,4 @@
+pub(crate) mod cache;
 pub(crate) mod realtime;
 
 use crate::{
@@ -6,7 +7,7 @@ use crate::{
     bridge::{Bridge, BridgeStream},
     capabilities::{Protocol, Requirements},
     config::Config,
-    media_jobs,
+    gemini_cache, media_jobs,
     media_jobs_store::{JobClaim, JobError, JobState, JobStore},
     media_upload::{self, Upload, UploadError},
     protocol::Operation,
@@ -52,6 +53,7 @@ pub struct Gateway {
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
     media_jobs: Option<JobStore>,
+    gemini_cache: Option<ResponseStore>,
     response_locks: ResponseLocks,
     pub(crate) routing: Routing,
     pub(crate) client: reqwest::Client,
@@ -104,6 +106,11 @@ impl Gateway {
             .map(ResponseStore::open)
             .transpose()?;
         let media_jobs = config.media_jobs.as_ref().map(JobStore::open).transpose()?;
+        let gemini_cache = config
+            .gemini_cache
+            .as_ref()
+            .map(ResponseStore::open)
+            .transpose()?;
         let routing = Routing::new(&config)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -120,6 +127,7 @@ impl Gateway {
             pricing,
             response_store,
             media_jobs,
+            gemini_cache,
             response_locks: ResponseLocks::default(),
             routing,
             client,
@@ -147,7 +155,7 @@ fn reject(audit: &mut Audit, status: StatusCode, code: &'static str) -> Response
     tagged((status, body).into_response(), &audit.id)
 }
 
-fn job_result(mut audit: Audit, status: StatusCode, body: Value, outcome: &str) -> Response {
+fn resource_result(mut audit: Audit, status: StatusCode, body: Value, outcome: &str) -> Response {
     audit.finish(status.as_u16(), outcome);
     let mut response = tagged((status, Json(body)).into_response(), &audit.id);
     response.headers_mut().insert(
@@ -432,12 +440,14 @@ async fn forward(
     } else {
         None
     };
-    let resource = operation.is_job_resource()
+    let resource = operation.is_cache_resource()
+        || operation.is_job_resource()
         || matches!(
             operation,
             Operation::ResponsesGet | Operation::ResponsesDelete
         );
-    if resource && req.uri().query().is_some() {
+    let query = req.uri().query().map(str::to_owned);
+    if resource && query.is_some() && operation != Operation::GeminiCacheUpdate {
         return reject(
             &mut audit,
             StatusCode::BAD_REQUEST,
@@ -445,7 +455,7 @@ async fn forward(
         );
     }
     let mut upload = None;
-    let mut input = if resource {
+    let mut input = if resource && operation != Operation::GeminiCacheUpdate {
         json!({})
     } else if operation.is_upload() {
         match timeout_at(deadline, Upload::parse(req, operation)).await {
@@ -482,6 +492,16 @@ async fn forward(
             _ => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_json"),
         }
     };
+    let cache_ref = match gemini_cache::reference(operation, &mut input) {
+        Ok(reference) => reference,
+        Err(()) => {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_REQUEST,
+                "invalid_cached_content",
+            );
+        }
+    };
     let previous_id = if resource {
         path_model
     } else if operation.protocol() == Protocol::Responses {
@@ -500,7 +520,61 @@ async fn forward(
         None
     };
     let mut lease = None;
-    let previous = if operation.is_job_resource() {
+    let cache_store = g.gemini_cache.as_ref();
+    if operation == Operation::GeminiCacheCreate && cache_store.is_none() {
+        return reject(
+            &mut audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cache_store_unavailable",
+        );
+    }
+    let cache_name = if operation.is_cache_resource() {
+        path_model
+    } else {
+        cache_ref.as_ref().map(|reference| reference.name.as_str())
+    };
+    let cached = if let Some(id) = cache_name {
+        let Some(store) = cache_store else {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_REQUEST,
+                "unsupported_managed_context",
+            );
+        };
+        if !gemini_cache::valid_public_name(id) {
+            return reject(
+                &mut audit,
+                StatusCode::NOT_FOUND,
+                "cached_content_not_found",
+            );
+        }
+        lease = match timeout_at(deadline, g.response_locks.acquire(id)).await {
+            Ok(lease) => Some(lease),
+            Err(_) => return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "cache_busy"),
+        };
+        match timeout_at(deadline, store.lookup(name, id)).await {
+            Ok(Ok(Some(record))) => Some(record),
+            Ok(Ok(None)) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::NOT_FOUND,
+                    "cached_content_not_found",
+                );
+            }
+            _ => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "cache_store_unavailable",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let previous = if operation.is_cache_resource() {
+        cached.clone()
+    } else if operation.is_job_resource() {
         let Some(id) = path_model.filter(|id| media_jobs::valid_public_id(id)) else {
             return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
         };
@@ -529,7 +603,7 @@ async fn forward(
         audit.alias.clone_from(&record.binding.alias);
         if record.state != JobState::Assigned {
             return if operation == Operation::JobGet {
-                job_result(
+                resource_result(
                     audit,
                     StatusCode::OK,
                     media_jobs::local_status(&record),
@@ -575,6 +649,10 @@ async fn forward(
     };
     let Some(alias) = (if resource {
         previous.as_ref().map(|record| record.alias.as_str())
+    } else if operation == Operation::GeminiCacheCreate {
+        input["model"]
+            .as_str()
+            .and_then(|model| model.strip_prefix("models/"))
     } else {
         path_model.or_else(|| input["model"].as_str())
     }) else {
@@ -593,6 +671,13 @@ async fn forward(
     {
         return reject(&mut audit, StatusCode::NOT_FOUND, "response_not_found");
     }
+    if cached.as_ref().is_some_and(|record| record.alias != alias) {
+        return reject(
+            &mut audit,
+            StatusCode::NOT_FOUND,
+            "cached_content_not_found",
+        );
+    }
     let alias = alias.to_owned();
     audit.alias = alias.clone();
     let Some(streaming) = operation.streaming(&input) else {
@@ -610,6 +695,14 @@ async fn forward(
             "invalid_operation_input",
         );
     }
+    let cache_update_mask = if operation == Operation::GeminiCacheUpdate {
+        let Some(mask) = gemini_cache::update_mask(query.as_deref(), &input) else {
+            return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_cache_query");
+        };
+        Some(mask)
+    } else {
+        None
+    };
     if operation.external_context(&input) {
         return reject(
             &mut audit,
@@ -630,7 +723,7 @@ async fn forward(
             let store = job_store.expect("enabled media jobs");
             match timeout_at(deadline, store.find(name, key)).await {
                 Ok(Ok(Some(record))) if record.digest == hash => {
-                    return job_result(
+                    return resource_result(
                         audit,
                         StatusCode::ACCEPTED,
                         media_jobs::local_status(&record),
@@ -662,7 +755,17 @@ async fn forward(
         };
     let mut context = ResponseContext::new(previous, writable_store);
     context.lease = lease;
-    let resource_requirements = json!({"input":[]});
+    let resource_requirements = if operation.is_cache() {
+        json!({"contents":[]})
+    } else {
+        json!({"input":[]})
+    };
+    let cache_requirements =
+        (operation == Operation::GeminiCacheCreate && input.get("contents").is_none()).then(|| {
+            let mut body = input.clone();
+            body["contents"] = json!([]);
+            body
+        });
     let requirements_body = if resource {
         &resource_requirements
     } else if operation == Operation::GeminiCount {
@@ -671,7 +774,7 @@ async fn forward(
             .or_else(|| input.get("generate_content_request"))
             .unwrap_or(&input)
     } else {
-        &input
+        cache_requirements.as_ref().unwrap_or(&input)
     };
     let mut bridge = if context.previous.is_none()
         && g.config.models[&alias]
@@ -689,7 +792,7 @@ async fn forward(
         config: &g.config,
         alias: &alias,
         caller: name,
-        pinned: context.previous.as_ref(),
+        pinned: context.previous.as_ref().or(cached.as_ref()),
         converted_requirements,
         requirements: Requirements::native(operation.protocol(), requirements_body, streaming),
         session: session_id
@@ -704,6 +807,7 @@ async fn forward(
                     && !matches!(operation, Operation::ImageGenerate | Operation::Speech)
                     && !operation.is_upload()
                     && !operation.is_job()
+                    && !operation.is_cache()
                 {
                     audit.enable_pricing(g.pricing.clone());
                 }
@@ -741,12 +845,22 @@ async fn forward(
         };
         let base_url = &g.config.upstreams[&candidate.upstream].base_url;
         let first_deadline = deadline.min(Instant::now() + first_timeout);
-        let resource_id = context
+        let mut resource_id = context
             .previous
             .as_ref()
             .filter(|_| resource)
             .map(|r| r.upstream_id.as_str());
-        let Some(endpoint) =
+        if operation.is_cache_resource() {
+            resource_id = resource_id.and_then(gemini_cache::vendor_id);
+            if resource_id.is_none() {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "cache_store_unavailable",
+                );
+            }
+        }
+        let Some(mut endpoint) =
             upstream_operation.path(base_url, resource_id.unwrap_or(&candidate.model))
         else {
             return reject(
@@ -756,10 +870,19 @@ async fn forward(
             );
         };
         let outbound = match upstream_operation {
-            Operation::ResponsesGet | Operation::JobGet | Operation::JobArtifact => {
-                g.client.get(endpoint)
+            Operation::ResponsesGet
+            | Operation::JobGet
+            | Operation::JobArtifact
+            | Operation::GeminiCacheGet => g.client.get(endpoint),
+            Operation::ResponsesDelete | Operation::JobDelete | Operation::GeminiCacheDelete => {
+                g.client.delete(endpoint)
             }
-            Operation::ResponsesDelete | Operation::JobDelete => g.client.delete(endpoint),
+            Operation::GeminiCacheUpdate => {
+                if let Some(mask) = cache_update_mask {
+                    endpoint.query_pairs_mut().append_pair("updateMask", mask);
+                }
+                g.client.patch(endpoint).json(&input)
+            }
             _ if upload.is_some() => {
                 let upload = upload.as_ref().expect("parsed media upload");
                 let (content_type, bytes) =
@@ -785,6 +908,9 @@ async fn forward(
             }
             _ => {
                 operation.rewrite_request(&mut input, &candidate.model);
+                if let Some((reference, cached)) = cache_ref.as_ref().zip(cached.as_ref()) {
+                    reference.rewrite(&mut input, &cached.upstream_id);
+                }
                 context.apply_request(&mut input);
                 g.client.post(endpoint).json(&input)
             }
@@ -861,7 +987,7 @@ async fn forward(
             {
                 Ok(Ok(JobClaim::New)) => {}
                 Ok(Ok(JobClaim::Existing(record))) => {
-                    return job_result(
+                    return resource_result(
                         audit,
                         StatusCode::ACCEPTED,
                         media_jobs::local_status(&record),
@@ -904,7 +1030,7 @@ async fn forward(
                     StatusCode::BAD_GATEWAY
                 };
                 audit.attempt("job_submission_unknown", status.as_u16(), None);
-                return job_result(
+                return resource_result(
                     audit,
                     status,
                     media_jobs::object(binding, "submission_unknown"),
@@ -966,7 +1092,7 @@ async fn forward(
             } else {
                 (StatusCode::BAD_GATEWAY, "submission_unknown")
             };
-            return job_result(
+            return resource_result(
                 audit,
                 outward,
                 media_jobs::object(binding, state),
@@ -1000,7 +1126,10 @@ async fn forward(
                 g.routing.backoff(&candidate, scope, Some(duration));
                 audit.attempt(reason, 429, Some(duration.as_secs()));
             }
-            status if status == StatusCode::OK || (operation.is_job() && status.is_success()) => {
+            status
+                if status == StatusCode::OK
+                    || ((operation.is_job() || operation.is_cache()) && status.is_success()) =>
+            {
                 candidate
                     .credential
                     .authentication_accepted(sent_auth.as_ref())
@@ -1017,6 +1146,27 @@ async fn forward(
                 let job_reply = job_store
                     .zip(submitted.as_ref().or(context.previous.as_ref()))
                     .map(|(store, binding)| (store, binding.clone()));
+                let cache_reply = if operation == Operation::GeminiCacheCreate {
+                    cache_store.map(|store| {
+                        (
+                            store,
+                            StoredResponse {
+                                public_id: gemini_cache::public_name(&audit.id),
+                                upstream_id: String::new(),
+                                caller: name.to_owned(),
+                                alias: alias.clone(),
+                                upstream: candidate.upstream.clone(),
+                                account: candidate.account.clone(),
+                                model: candidate.model.clone(),
+                                base_url: base_url.clone(),
+                            },
+                        )
+                    })
+                } else if operation.is_cache_resource() {
+                    cache_store.zip(cached.clone())
+                } else {
+                    None
+                };
                 return complete(
                     response,
                     audit,
@@ -1030,6 +1180,7 @@ async fn forward(
                         upstream_operation,
                         transcript_type,
                         job_reply,
+                        cache_reply,
                         include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
                     },
                     g.response_store.as_ref(),
@@ -1040,6 +1191,13 @@ async fn forward(
                 audit.attempt("upstream_rejected", 404, None);
                 let code = if operation.is_job() {
                     "job_not_found"
+                } else if operation.is_cache_resource() {
+                    if let Some((store, binding)) = cache_store.zip(cached.as_ref()) {
+                        let _ =
+                            timeout_at(deadline, store.remove(&binding.caller, &binding.public_id))
+                                .await;
+                    }
+                    "cached_content_not_found"
                 } else {
                     "response_not_found"
                 };
@@ -1188,6 +1346,7 @@ struct ReplyTiming<'a> {
     upstream_operation: Operation,
     transcript_type: Option<&'static str>,
     job_reply: Option<(&'a JobStore, StoredResponse)>,
+    cache_reply: Option<(&'a ResponseStore, StoredResponse)>,
     include_usage: bool,
 }
 
@@ -1207,6 +1366,7 @@ async fn complete(
         upstream_operation,
         transcript_type,
         job_reply,
+        cache_reply,
         include_usage,
     } = timing;
     if streaming {
@@ -1359,7 +1519,11 @@ async fn complete(
             &audit.id,
         );
     }
-    if operation == Operation::JobDelete && data.is_empty() {
+    if matches!(
+        operation,
+        Operation::JobDelete | Operation::GeminiCacheDelete
+    ) && data.is_empty()
+    {
         data.extend_from_slice(b"{}");
     }
     let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
@@ -1374,7 +1538,13 @@ async fn complete(
     }
     if let Some((store, binding)) = job_reply {
         return match media_jobs::reply(operation, &binding, store, &value, deadline).await {
-            Ok((status, body)) => job_result(audit, status, body, "success"),
+            Ok((status, body)) => resource_result(audit, status, body, "success"),
+            Err((status, reason)) => reject(&mut audit, status, reason),
+        };
+    }
+    if let Some((store, binding)) = cache_reply {
+        return match gemini_cache::reply(operation, store, binding, &value, deadline).await {
+            Ok(body) => resource_result(audit, StatusCode::OK, body, "success"),
             Err((status, reason)) => reject(&mut audit, status, reason),
         };
     }

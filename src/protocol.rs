@@ -25,6 +25,10 @@ pub enum Operation {
     GeminiGenerate,
     GeminiStream,
     GeminiCount,
+    GeminiCacheCreate,
+    GeminiCacheGet,
+    GeminiCacheUpdate,
+    GeminiCacheDelete,
 }
 
 impl Operation {
@@ -45,7 +49,31 @@ impl Operation {
                 | Self::Messages
                 | Self::GeminiGenerate
                 | Self::GeminiStream
+                | Self::GeminiCacheCreate
+                | Self::GeminiCacheUpdate
         )
+    }
+
+    pub fn is_cache(self) -> bool {
+        matches!(
+            self,
+            Self::GeminiCacheCreate
+                | Self::GeminiCacheGet
+                | Self::GeminiCacheUpdate
+                | Self::GeminiCacheDelete
+        )
+    }
+
+    pub fn is_cache_resource(self) -> bool {
+        matches!(
+            self,
+            Self::GeminiCacheGet | Self::GeminiCacheUpdate | Self::GeminiCacheDelete
+        )
+    }
+
+    pub fn valid_cache_name(name: &str) -> bool {
+        name.strip_prefix("cachedContents/")
+            .is_some_and(Self::valid_job_id)
     }
 
     pub fn is_job(self) -> bool {
@@ -99,7 +127,13 @@ impl Operation {
                 Protocol::Responses
             }
             Self::Messages | Self::MessagesCount => Protocol::Messages,
-            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => Protocol::Gemini,
+            Self::GeminiGenerate
+            | Self::GeminiStream
+            | Self::GeminiCount
+            | Self::GeminiCacheCreate
+            | Self::GeminiCacheGet
+            | Self::GeminiCacheUpdate
+            | Self::GeminiCacheDelete => Protocol::Gemini,
         }
     }
 
@@ -169,6 +203,15 @@ impl Operation {
                 Self::MessagesCount => {
                     segments.extend(["messages", "count_tokens"]);
                 }
+                Self::GeminiCacheCreate => {
+                    segments.push("cachedContents");
+                }
+                Self::GeminiCacheGet | Self::GeminiCacheUpdate | Self::GeminiCacheDelete => {
+                    if !Self::valid_job_id(model) {
+                        return None;
+                    }
+                    segments.extend(["cachedContents", model]);
+                }
                 Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
                     if model.is_empty()
                         || matches!(model, "." | "..")
@@ -222,7 +265,11 @@ impl Operation {
             | Self::JobCreate
             | Self::JobGet
             | Self::JobDelete
-            | Self::JobArtifact => match input.get("stream") {
+            | Self::JobArtifact
+            | Self::GeminiCacheCreate
+            | Self::GeminiCacheGet
+            | Self::GeminiCacheUpdate
+            | Self::GeminiCacheDelete => match input.get("stream") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => Some(false),
                 _ => None,
             },
@@ -352,7 +399,66 @@ impl Operation {
         fn text(value: &Value) -> bool {
             value.as_str().is_some_and(|s| !s.is_empty())
         }
+        fn no_external_reference(value: &Value) -> bool {
+            match value {
+                Value::Object(object) => object.iter().all(|(key, value)| {
+                    !matches!(
+                        key.as_str(),
+                        "fileData"
+                            | "file_data"
+                            | "fileUri"
+                            | "file_uri"
+                            | "fileId"
+                            | "file_id"
+                            | "cachedContent"
+                            | "cached_content"
+                            | "cachedContents"
+                            | "cached_contents"
+                    ) && no_external_reference(value)
+                }),
+                Value::Array(values) => values.iter().all(no_external_reference),
+                _ => true,
+            }
+        }
+        fn expiration(body: &Value, required: bool) -> bool {
+            if body.get("expire_time").is_some() {
+                return false;
+            }
+            let ttl = body.get("ttl");
+            let expires = body.get("expireTime");
+            if ttl.is_some() && expires.is_some() {
+                return false;
+            }
+            let value = ttl.or(expires);
+            if required && value.is_none() {
+                return false;
+            }
+            value.is_none_or(|v| {
+                v.as_str().is_some_and(|s| {
+                    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
+                })
+            })
+        }
         match self {
+            Self::GeminiCacheCreate => body.as_object().is_some_and(|object| {
+                !object.contains_key("name")
+                    && expiration(body, false)
+                    && no_external_reference(body)
+                    && (body
+                        .get("contents")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                        || body
+                            .get("systemInstruction")
+                            .or_else(|| body.get("system_instruction"))
+                            .is_some_and(Value::is_object))
+            }),
+            Self::GeminiCacheUpdate => body.as_object().is_some_and(|object| {
+                object
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "ttl" | "expireTime"))
+                    && expiration(body, true)
+            }),
             Self::JobCreate => Self::valid_job_content(body),
             Self::Embeddings => match body.get("input") {
                 Some(Value::String(s)) => !s.is_empty(),
@@ -395,6 +501,11 @@ impl Operation {
 
     pub fn rewrite_request(self, body: &mut Value, model: &str) {
         match self.protocol() {
+            Protocol::Gemini if self == Self::GeminiCacheCreate => {
+                if let Some(object) = body.as_object_mut() {
+                    object.insert("model".into(), Value::String(format!("models/{model}")));
+                }
+            }
             Protocol::Gemini if self == Self::GeminiCount => {
                 for field in ["generateContentRequest", "generate_content_request"] {
                     if let Some(request) = body.get_mut(field).and_then(Value::as_object_mut) {
@@ -421,6 +532,11 @@ impl Operation {
         }
         match self {
             Self::Realtime => false,
+            Self::GeminiCacheCreate | Self::GeminiCacheGet | Self::GeminiCacheUpdate => object
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(Self::valid_cache_name),
+            Self::GeminiCacheDelete => true,
             Self::Chat => object.get("choices").is_some_and(Value::is_array),
             Self::JobCreate => object
                 .get("id")
@@ -522,6 +638,11 @@ impl Operation {
             return;
         };
         match self {
+            Self::GeminiCacheCreate | Self::GeminiCacheGet | Self::GeminiCacheUpdate => {
+                if object.contains_key("model") {
+                    object.insert("model".into(), Value::String(format!("models/{alias}")));
+                }
+            }
             Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
                 replace(object, "modelVersion", alias)
             }
@@ -538,6 +659,10 @@ impl Operation {
 
     pub fn usage(self, value: &Value) -> Option<Value> {
         let source = match self {
+            Self::GeminiCacheCreate
+            | Self::GeminiCacheGet
+            | Self::GeminiCacheUpdate
+            | Self::GeminiCacheDelete => None,
             Self::JobCreate
             | Self::JobGet
             | Self::JobDelete
@@ -565,6 +690,10 @@ impl Operation {
         }?;
         let number = |key: &str| source.get(key).and_then(Value::as_u64);
         let (prompt, completion, total) = match self {
+            Self::GeminiCacheCreate
+            | Self::GeminiCacheGet
+            | Self::GeminiCacheUpdate
+            | Self::GeminiCacheDelete => return None,
             Self::JobCreate
             | Self::JobGet
             | Self::JobDelete
@@ -737,7 +866,11 @@ impl Operation {
             | Self::JobGet
             | Self::JobDelete
             | Self::JobArtifact
-            | Self::Realtime => false,
+            | Self::Realtime
+            | Self::GeminiCacheCreate
+            | Self::GeminiCacheGet
+            | Self::GeminiCacheUpdate
+            | Self::GeminiCacheDelete => false,
         }
     }
 }
@@ -961,5 +1094,43 @@ mod tests {
         );
         assert!(Operation::Realtime.is_billable());
         assert_eq!(Operation::Realtime.streaming(&json!({})), Some(true));
+    }
+    #[test]
+    fn gemini_cache_resources_and_scoped_inputs() {
+        let create =
+            json!({"model":"alias","contents":[{"parts":[{"text":"hello"}]}],"ttl":"3600s"});
+        assert!(Operation::GeminiCacheCreate.valid_request(&create));
+        assert!(!Operation::GeminiCacheCreate.valid_request(
+            &json!({"contents":[{"parts":[{"fileData":{"fileUri":"files/private"}}]}]})
+        ));
+        assert!(
+            !Operation::GeminiCacheCreate
+                .valid_request(&json!({"name":"cachedContents/private","contents":[{}]}))
+        );
+        assert!(
+            !Operation::GeminiCacheCreate
+                .valid_request(&json!({"contents":[{}],"ttl":"1s","expireTime":"x"}))
+        );
+        assert!(Operation::GeminiCacheUpdate.valid_request(&json!({"ttl":"30s"})));
+        assert!(
+            !Operation::GeminiCacheUpdate.valid_request(&json!({"ttl":"30s","expireTime":"x"}))
+        );
+        assert_eq!(
+            Operation::GeminiCacheGet
+                .path("https://example.test/v1beta/", "cache123")
+                .unwrap()
+                .path(),
+            "/v1beta/cachedContents/cache123"
+        );
+        assert!(
+            Operation::GeminiCacheCreate.valid_reply(&json!({"name":"cachedContents/cache123"}))
+        );
+        assert!(
+            !Operation::GeminiCacheCreate.valid_reply(&json!({"name":"cachedContents/../bad"}))
+        );
+        assert!(Operation::GeminiCacheDelete.valid_reply(&json!({})));
+        let mut rewritten = create;
+        Operation::GeminiCacheCreate.rewrite_request(&mut rewritten, "real");
+        assert_eq!(rewritten["model"], "models/real");
     }
 }

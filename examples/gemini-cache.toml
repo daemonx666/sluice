@@ -1,0 +1,25 @@
+listen = "127.0.0.1:8787"
+
+[gemini_cache]
+path = "./gemini-cache.sqlite"
+ttl_secs = 86400
+
+[upstreams.google]
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+
+[upstreams.google.accounts]
+primary = "SLUICE_GEMINI_KEY"
+
+[upstreams.google.models.gemini-2.5-flash]
+protocols = ["gemini"]
+inputs = ["text", "image", "audio"]
+tools = true
+streaming = true
+
+[[models.team-gemini]]
+upstream = "google"
+model = "gemini-2.5-flash"
+
+[callers.app]
+key_env = "SLUICE_APP_KEY"
+models = ["team-gemini"]

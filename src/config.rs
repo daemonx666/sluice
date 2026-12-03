@@ -18,6 +18,7 @@ pub struct Config {
     pub usage: Option<crate::usage_store::UsageConfig>,
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
+    pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
     pub models: BTreeMap<String, Vec<Target>>,
@@ -77,6 +78,7 @@ impl Config {
             && self.usage == other.usage
             && self.response_store == other.response_store
             && self.media_jobs == other.media_jobs
+            && self.gemini_cache == other.gemini_cache
             && self.traffic == other.traffic
             && self.models == other.models
             && self.callers == other.callers
@@ -125,6 +127,21 @@ impl Config {
         }
         if let Some(store) = &self.response_store {
             store.validate()?;
+        }
+        if let Some(cache) = &self.gemini_cache {
+            cache.validate()?;
+            if self.usage.as_ref().is_some_and(|u| u.path == cache.path)
+                || self
+                    .response_store
+                    .as_ref()
+                    .is_some_and(|r| r.path == cache.path)
+                || self
+                    .media_jobs
+                    .as_ref()
+                    .is_some_and(|j| j.path == cache.path)
+            {
+                return Err("Gemini cache requires a separate SQLite file".into());
+            }
         }
         if let Some(jobs) = &self.media_jobs {
             jobs.validate()?;
