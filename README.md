@@ -134,6 +134,16 @@ SLUICE_CONFIG=/etc/sluice/sluice.toml sluice oauth-import primary delegated < /s
 
 命令以 0600 权限创建凭证文件。路径已存在时保留原凭证并返回错误。命令输出上游和账号标识，导入期间使用本地文件操作。启用账号后，正常请求沿用现有的 OAuth 刷新与轮换。授权文档和当前 refresh token 应保持私有。[OAuth 令牌保护](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14)
 
+### 浏览器授权上游账号
+
+在文件型 OAuth 账号中配置 `authorization.url` 和供应商要求的 `authorization.scopes`。在供应商注册原生应用客户端，并允许回调 `http://127.0.0.1:<port>/oauth/callback`。供应商要求离线访问参数时，可将该参数包含在授权 URL 中。
+
+```bash
+SLUICE_CONFIG=/etc/sluice/sluice.toml sluice oauth-authorize primary delegated
+```
+
+命令输出授权 URL。打开该 URL 并完成供应商同意流程，Sluice 在本机回调中校验 state，使用 S256 PKCE 交换授权码，然后沿用导入的私有文件写入。账号启用后复用现有刷新和轮换。供应商需要允许本机动态端口并签发 refresh token。[OAuth 原生应用](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3) · [PKCE](https://www.rfc-editor.org/rfc/rfc7636.html#section-4.2)
+
 ## 团队流量控制
 
 可分别为调用方、公开模型别名和上游账号设置 `requests_per_minute` 与 `max_concurrent`。两个参数都是可选的正整数，省略某项即不限该项。示例把调用方 automation 的并发限制为 4，即使有两个上游账号，累计也只能同时服务 4 个该调用方的请求。[完整配置](examples/team-traffic.toml)

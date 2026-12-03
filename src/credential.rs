@@ -1,3 +1,4 @@
+pub(crate) mod authorize;
 mod aws;
 pub(crate) mod import;
 mod oauth;
@@ -12,7 +13,7 @@ use std::{
     env, fs,
     path::Path,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
 use tokio::sync::Mutex;
 use url::Url;
@@ -38,12 +39,39 @@ pub struct AccountOptions {
     client_secret_env: Option<String>,
     refresh_token_env: Option<String>,
     refresh_token_file: Option<String>,
+    authorization: Option<AuthorizationOptions>,
     region: Option<String>,
     service: Option<String>,
     access_key_env: Option<String>,
     secret_key_env: Option<String>,
     session_token_env: Option<String>,
 }
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizationOptions {
+    url: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+impl AccountOptions {
+    fn loopback_authorization_valid(&self) -> bool {
+        self.authorization.as_ref().is_none_or(|settings| {
+            self.kind.as_deref() == Some("oauth")
+                && self.refresh_token_file.is_some()
+                && authorize::valid_endpoint(&settings.url)
+                && settings.scopes.len() <= 16
+                && settings.scopes.iter().all(|scope| {
+                    scope.len() <= 128
+                        && !scope.is_empty()
+                        && scope
+                            .bytes()
+                            .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+                })
+        })
+    }
+}
+
 fn default_enabled() -> bool {
     true
 }
@@ -164,68 +192,77 @@ impl AccountSpec {
                     && o.access_key_env.is_none()
                     && o.secret_key_env.is_none()
                     && o.session_token_env.is_none();
-                match kind {
-                    "bearer" => {
-                        clean_bearer
-                            && match (&o.key_env, &o.key_file) {
-                                (Some(n), None) => valid_env(n) && (!o.enabled || has_secret(n)),
-                                (None, Some(p)) => Path::new(p).is_absolute(),
-                                _ => false,
-                            }
+                o.loopback_authorization_valid()
+                    && match kind {
+                        "bearer" => {
+                            clean_bearer
+                                && match (&o.key_env, &o.key_file) {
+                                    (Some(n), None) => {
+                                        valid_env(n) && (!o.enabled || has_secret(n))
+                                    }
+                                    (None, Some(p)) => Path::new(p).is_absolute(),
+                                    _ => false,
+                                }
+                        }
+                        "oauth" => {
+                            o.key_env.is_none()
+                                && o.key_file.is_none()
+                                && o.region.is_none()
+                                && o.service.is_none()
+                                && o.access_key_env.is_none()
+                                && o.secret_key_env.is_none()
+                                && o.session_token_env.is_none()
+                                && o.token_url.as_deref().is_some_and(safe_url)
+                                && o.client_id.as_deref().is_some_and(|v| !v.is_empty())
+                                && (match (&o.refresh_token_env, &o.refresh_token_file) {
+                                    (Some(n), None) => {
+                                        valid_env(n) && (!o.enabled || has_secret(n))
+                                    }
+                                    (None, Some(p)) => cfg!(unix) && Path::new(p).is_absolute(),
+                                    _ => false,
+                                })
+                                && if o.enabled {
+                                    optional_env_ok(&o.client_secret_env)
+                                } else {
+                                    o.client_secret_env.as_deref().is_none_or(valid_env)
+                                }
+                        }
+                        "aws_sigv4" => {
+                            o.key_env.is_none()
+                                && o.key_file.is_none()
+                                && o.token_url.is_none()
+                                && o.client_id.is_none()
+                                && o.client_secret_env.is_none()
+                                && o.refresh_token_env.is_none()
+                                && o.refresh_token_file.is_none()
+                                && o.region.as_deref().is_some_and(|v| {
+                                    !v.is_empty()
+                                        && v.bytes().all(|b| {
+                                            b.is_ascii_lowercase()
+                                                || b.is_ascii_digit()
+                                                || b == b'-'
+                                        })
+                                })
+                                && o.service.as_deref().is_some_and(|v| {
+                                    !v.is_empty()
+                                        && v.bytes().all(|b| {
+                                            b.is_ascii_lowercase()
+                                                || b.is_ascii_digit()
+                                                || b == b'-'
+                                        })
+                                })
+                                && if o.enabled {
+                                    env_ok(&o.access_key_env)
+                                        && env_ok(&o.secret_key_env)
+                                        && optional_env_ok(&o.session_token_env)
+                                } else {
+                                    o.access_key_env.as_deref().is_some_and(valid_env)
+                                        && o.secret_key_env.as_deref().is_some_and(valid_env)
+                                        && o.session_token_env.as_deref().is_none_or(valid_env)
+                                }
+                        }
+                        _ => false,
                     }
-                    "oauth" => {
-                        o.key_env.is_none()
-                            && o.key_file.is_none()
-                            && o.region.is_none()
-                            && o.service.is_none()
-                            && o.access_key_env.is_none()
-                            && o.secret_key_env.is_none()
-                            && o.session_token_env.is_none()
-                            && o.token_url.as_deref().is_some_and(safe_url)
-                            && o.client_id.as_deref().is_some_and(|v| !v.is_empty())
-                            && (match (&o.refresh_token_env, &o.refresh_token_file) {
-                                (Some(n), None) => valid_env(n) && (!o.enabled || has_secret(n)),
-                                (None, Some(p)) => cfg!(unix) && Path::new(p).is_absolute(),
-                                _ => false,
-                            })
-                            && if o.enabled {
-                                optional_env_ok(&o.client_secret_env)
-                            } else {
-                                o.client_secret_env.as_deref().is_none_or(valid_env)
-                            }
-                    }
-                    "aws_sigv4" => {
-                        o.key_env.is_none()
-                            && o.key_file.is_none()
-                            && o.token_url.is_none()
-                            && o.client_id.is_none()
-                            && o.client_secret_env.is_none()
-                            && o.refresh_token_env.is_none()
-                            && o.refresh_token_file.is_none()
-                            && o.region.as_deref().is_some_and(|v| {
-                                !v.is_empty()
-                                    && v.bytes().all(|b| {
-                                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
-                                    })
-                            })
-                            && o.service.as_deref().is_some_and(|v| {
-                                !v.is_empty()
-                                    && v.bytes().all(|b| {
-                                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
-                                    })
-                            })
-                            && if o.enabled {
-                                env_ok(&o.access_key_env)
-                                    && env_ok(&o.secret_key_env)
-                                    && optional_env_ok(&o.session_token_env)
-                            } else {
-                                o.access_key_env.as_deref().is_some_and(valid_env)
-                                    && o.secret_key_env.as_deref().is_some_and(valid_env)
-                                    && o.session_token_env.as_deref().is_none_or(valid_env)
-                            }
-                    }
-                    _ => false,
-                }
             }
         };
         if ok {
@@ -275,11 +312,7 @@ impl AccountSpec {
                     };
                     let client = match oauth_client {
                         Some(client) => client.clone(),
-                        None => Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .timeout(Duration::from_secs(15))
-                            .build()
-                            .map_err(|_| "cannot create token client")?,
+                        None => oauth::token_client(None)?,
                     };
                     Material::OAuth {
                         current: Arc::new(std::sync::Mutex::new(OAuthSnapshot {
@@ -502,6 +535,7 @@ fn read_token_file(path: &str) -> Result<String, String> {
 mod tests {
     use super::oauth::classify_oauth_error;
     use super::*;
+    use std::time::Duration;
     #[test]
     fn aws_documented_s3_signature() {
         // https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html

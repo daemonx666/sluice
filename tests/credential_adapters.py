@@ -1,4 +1,5 @@
 """Loopback credential acceptance; build first, then run: python3 tests/credential_adapters.py"""
+import base64
 import concurrent.futures
 import hashlib
 import hmac
@@ -7,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import subprocess
 import tempfile
@@ -14,11 +16,12 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target/debug/sluice"
 CALLER = "adapter-caller-secret"
+AUTH_CODE = "adapter-authorized-code"
 REFRESH = "adapter-refresh-initial"
 ROTATED = "adapter-refresh-rotated"
 ACCESS = "adapter-access-token"
@@ -89,6 +92,16 @@ class Mock(BaseHTTPRequestHandler):
         state = self.server.state
         if self.path == "/token":
             form = parse_qs(body.decode(), strict_parsing=True)
+            if form.get("grant_type") == ["authorization_code"]:
+                with state["lock"]:
+                    state["code_exchanges"].append(form)
+                redirect, challenge = state["loopback_grant"]
+                verifier = form.get("code_verifier", [""])[0].encode()
+                computed = base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).decode().rstrip("=")
+                if form.get("code") != [AUTH_CODE] or form.get("redirect_uri") != [redirect] \
+                        or form.get("client_id") != ["adapter-client"] or computed != challenge:
+                    return self.respond(400, {"error": "invalid_grant"})
+                return self.respond(200, {"access_token": ACCESS, "token_type": "Bearer", "refresh_token": REFRESH})
             with state["lock"]:
                 state["refreshes"].append(form)
                 index = len(state["refreshes"])
@@ -113,7 +126,7 @@ class CredentialAdapters(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.state = {"lock": threading.Lock(), "refreshes": [], "chats": [], "mode": "oauth", "reject_chats": 0}
+        self.state = {"lock": threading.Lock(), "refreshes": [], "code_exchanges": [], "chats": [], "mode": "oauth", "reject_chats": 0}
         self.server = AdapterServer(("127.0.0.1", 0), Mock)
         self.server.daemon_threads = True
         self.server.state = self.state
@@ -151,11 +164,12 @@ class CredentialAdapters(unittest.TestCase):
         finally:
             conn.close()
 
-    def settings(self, mode, token_file=None, traffic=""):
+    def settings(self, mode, token_file=None, traffic="", authorize=False):
         upstream = self.server.server_address[1]
         if mode == "oauth":
             source = f"refresh_token_file = {json.dumps(str(token_file))}" if token_file else 'refresh_token_env = "ADAPTER_REFRESH"'
-            account = f'{{ type = "oauth", token_url = "http://127.0.0.1:{upstream}/token", client_id = "adapter-client", {source} }}'
+            auth = f', authorization = {{ url = "http://127.0.0.1:{upstream}/authorize?access_type=offline", scopes = ["chat", "offline_access"] }}' if authorize else ""
+            account = f'{{ type = "oauth", token_url = "http://127.0.0.1:{upstream}/token", client_id = "adapter-client", {source}{auth} }}'
         else:
             account = '{ type = "aws_sigv4", region = "us-east-1", service = "execute-api", access_key_env = "ADAPTER_AWS_ACCESS", secret_key_env = "ADAPTER_AWS_SECRET", session_token_env = "ADAPTER_AWS_SESSION" }'
         config = f'''listen = "127.0.0.1:{self.port}"
@@ -303,6 +317,59 @@ models = ["chat"]
         self.assertEqual(target.read_text(), ROTATED)
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         self.assertNotEqual(run_import("adapter-client").returncode, 0)
+        self.assertEqual(target.read_text(), ROTATED)
+
+    @unittest.skipUnless(os.name == "posix", "OAuth files require Unix")
+    def test_loopback_authorization_validates_state_and_exchanges_pkce_code(self):
+        target = Path(self.temp.name) / "loopback-refresh-token"
+        env = self.settings("oauth", token_file=target, authorize=True)
+        proc = subprocess.Popen(
+            [str(BINARY), "oauth-authorize", "primary", "a"], cwd=ROOT, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        ready, _, _ = select.select([proc.stdout], [], [], 8)
+        self.assertTrue(ready, "local launch did not return an authorization URL")
+        line = proc.stdout.readline()
+        self.assertTrue(line, "local launch exited before returning an authorization URL")
+        authorization = urlsplit(json.loads(line)["authorization_url"])
+        args = parse_qs(authorization.query)
+        redirect = args["redirect_uri"][0]
+        callback = urlsplit(redirect)
+        self.assertEqual(callback.hostname, "127.0.0.1")
+        self.assertEqual(callback.path, "/oauth/callback")
+        self.assertEqual(args["client_id"], ["adapter-client"])
+        self.assertEqual(args["code_challenge_method"], ["S256"])
+        self.assertEqual(args["scope"], ["chat offline_access"])
+        self.assertEqual(args["access_type"], ["offline"])
+        self.state["loopback_grant"] = (redirect, args["code_challenge"][0])
+
+        def complete(state, host=callback.netloc):
+            payload = urlencode({"state": state, "code": AUTH_CODE})
+            conn = http.client.HTTPConnection(callback.hostname, callback.port, timeout=5)
+            try:
+                conn.request("GET", callback.path + "?" + payload, headers={"Host": host})
+                response = conn.getresponse()
+                return response.status, response.getheader("cache-control"), response.read()
+            finally:
+                conn.close()
+
+        self.assertEqual(complete("invalid-state")[0], 400)
+        self.assertEqual(complete(args["state"][0], "wrong-host.test")[0], 400)
+        self.assertEqual(self.state["code_exchanges"], [])
+        status, cache, body = complete(args["state"][0])
+        self.assertEqual((status, cache), (200, "no-store"), body)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out)["operation"], "oauth_authorize")
+        self.assert_no_secrets(out.encode() + err.encode())
+        self.assertNotIn(AUTH_CODE, out + err)
+        self.assertEqual(target.read_text(), REFRESH)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.state["code_exchanges"]), 1)
+        self.assertEqual(self.state["refreshes"], [])
+        self.start("oauth", token_file=target)
+        self.assertEqual(self.chat()[0], 200)
         self.assertEqual(target.read_text(), ROTATED)
 
     def test_oauth_file_rotation_survives_restart(self):

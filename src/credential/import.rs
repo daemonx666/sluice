@@ -36,16 +36,19 @@ fn parse(input: &[u8], client_id: Option<&str>) -> Result<String, String> {
     let credential: DelegatedToken =
         serde_json::from_slice(input).map_err(|_| "invalid OAuth authorization document")?;
     if client_id != Some(credential.client_id.as_str())
-        || credential.refresh_token.len() > MAX_TOKEN_BYTES
-        || !super::bearer_valid(&credential.refresh_token)
+        || !valid_refresh_token(&credential.refresh_token)
     {
         return Err("invalid OAuth authorization document".into());
     }
     Ok(credential.refresh_token)
 }
 
+pub(super) fn valid_refresh_token(token: &str) -> bool {
+    token.len() <= MAX_TOKEN_BYTES && super::bearer_valid(token)
+}
+
 #[cfg(unix)]
-fn install(target: &std::path::Path, token: &str) -> Result<(), String> {
+pub(super) fn install(target: &std::path::Path, token: &str) -> Result<(), String> {
     use std::{
         fs,
         io::{ErrorKind, Write},
@@ -82,7 +85,7 @@ fn install(target: &std::path::Path, token: &str) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn install(_: &std::path::Path, _: &str) -> Result<(), String> {
+pub(super) fn install(_: &std::path::Path, _: &str) -> Result<(), String> {
     Err("OAuth token file import requires Unix".into())
 }
 

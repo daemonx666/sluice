@@ -12,7 +12,7 @@ base_url = "https://gateway.example/v1"
 # The legacy form reads a bearer API key from the process environment.
 team-a = "SLUICE_PRIMARY_KEY"
 team-b = { enabled = false, key_file = "/run/secrets/sluice/team-b.key" }
-delegated = { enabled = false, type = "oauth", token_url = "https://identity.example/oauth/token", client_id = "team-gateway", client_secret_env = "SLUICE_OAUTH_CLIENT_SECRET", refresh_token_file = "/run/secrets/sluice/refresh-token" }
+delegated = { enabled = false, type = "oauth", token_url = "https://identity.example/oauth/token", client_id = "team-gateway", client_secret_env = "SLUICE_OAUTH_CLIENT_SECRET", refresh_token_file = "/run/secrets/sluice/refresh-token", authorization = { url = "https://identity.example/oauth/authorize", scopes = ["offline_access"] } }
 
 [upstreams.primary.probe]
 interval_secs = 60

@@ -65,6 +65,54 @@ pub(super) fn classify_oauth_error(status: reqwest::StatusCode, body: &[u8]) -> 
     }
 }
 
+pub(super) async fn exchange(
+    client: &Client,
+    options: &AccountOptions,
+    fields: &[(&str, &str)],
+    client_secret: Option<&str>,
+) -> Result<TokenResponse, AuthFailure> {
+    let token_url = options.token_url.as_deref().ok_or(AuthFailure::Rejected)?;
+    let client_id = options.client_id.as_deref().ok_or(AuthFailure::Rejected)?;
+    let mut fields = fields.to_vec();
+    if client_secret.is_none() {
+        fields.push(("client_id", client_id));
+    }
+    let mut request = client.post(token_url).form(&fields);
+    if let Some(secret) = client_secret {
+        // RFC 6749 requires form encoding before HTTP Basic encoding.
+        let encode =
+            |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+        request = request.basic_auth(encode(client_id), Some(encode(secret)));
+    }
+    let mut response = request.send().await.map_err(|_| AuthFailure::Temporary)?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| AuthFailure::Temporary)? {
+        if bytes.len().saturating_add(chunk.len()) > 65_536 {
+            return Err(AuthFailure::Temporary);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        return Err(classify_oauth_error(status, &bytes));
+    }
+    serde_json::from_slice::<TokenResponse>(&bytes).map_err(|_| AuthFailure::Temporary)
+}
+
+pub(super) fn token_client(egress: Option<&crate::egress::Policy>) -> Result<Client, String> {
+    let builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(15));
+    let builder = match egress {
+        Some(policy) => policy.http(builder)?,
+        None => builder,
+    };
+    builder
+        .build()
+        .map_err(|_| "cannot create token client".into())
+}
+
 pub(super) async fn refresh_oauth(
     mut state: tokio::sync::OwnedMutexGuard<OAuthState>,
     current: Arc<std::sync::Mutex<OAuthSnapshot>>,
@@ -92,39 +140,12 @@ pub(super) async fn refresh_oauth(
         if Instant::now() < state.retry_at {
             return Err(state.last_failure);
         }
-        let token_url = o.token_url.as_deref().ok_or(AuthFailure::Rejected)?;
-        let client_id = o.client_id.as_deref().ok_or(AuthFailure::Rejected)?;
         let used_refresh_token = state.refresh_token.clone();
-        let mut form = vec![
+        let form = [
             ("grant_type", "refresh_token"),
             ("refresh_token", used_refresh_token.as_str()),
         ];
-        if client_secret.is_none() {
-            form.push(("client_id", client_id));
-        }
-        let mut req = client.post(token_url).form(&form);
-        if let Some(secret) = &client_secret {
-            // RFC 6749 requires form encoding before HTTP Basic encoding.
-            let encode =
-                |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-            req = req.basic_auth(encode(client_id), Some(encode(secret)));
-        }
-        let result = async {
-            let mut response = req.send().await.map_err(|_| AuthFailure::Temporary)?;
-            let status = response.status();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| AuthFailure::Temporary)? {
-                if bytes.len().saturating_add(chunk.len()) > 65_536 {
-                    return Err(AuthFailure::Temporary);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if !status.is_success() {
-                return Err(classify_oauth_error(status, &bytes));
-            }
-            serde_json::from_slice::<TokenResponse>(&bytes).map_err(|_| AuthFailure::Temporary)
-        }
-        .await;
+        let result = exchange(&client, &o, &form, client_secret.as_deref()).await;
         match result {
             Ok(body) => {
                 // A rotated token supersedes the old token even if the access token is unusable.

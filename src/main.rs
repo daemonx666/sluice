@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let path = std::path::PathBuf::from(path);
     let args: Vec<_> = env::args_os().skip(1).collect();
     let desktop_mode = desktop::mode(&args);
-    if desktop_mode.is_none() && run_maintenance(&path, &args)? {
+    if desktop_mode.is_none() && run_maintenance(&path, &args).await? {
         return Ok(());
     }
     let source = read_config_source(&path)?;
@@ -296,12 +296,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_maintenance(
+async fn run_maintenance(
     config_path: &std::path::Path,
     args: &[std::ffi::OsString],
 ) -> Result<bool, String> {
     use std::path::Path;
-    let usage = "usage: sluice [serve | desktop [--no-open] | backup <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account>]";
+    let usage = "usage: sluice [serve | desktop [--no-open] | backup <new-dir> | restore <snapshot-dir> <new-dir> | oauth-import <upstream> <account> | oauth-authorize <upstream> <account>]";
     let (operation, databases) = match args {
         [] => return Ok(false),
         [command] if command == "serve" => return Ok(false),
@@ -309,7 +309,9 @@ fn run_maintenance(
             println!("{usage}");
             return Ok(true);
         }
-        [command, upstream, account] if command == "oauth-import" => {
+        [command, upstream, account]
+            if command == "oauth-import" || command == "oauth-authorize" =>
+        {
             let config = parse_config(&read_config_source(config_path)?)?;
             let (upstream, account) = upstream
                 .to_str()
@@ -320,10 +322,16 @@ fn run_maintenance(
                 .get(upstream)
                 .and_then(|provider| provider.accounts.get(account))
                 .ok_or("OAuth account not found")?;
-            credential::import::import(spec, std::io::stdin().lock())?;
+            let operation = if command == "oauth-import" {
+                credential::import::import(spec, std::io::stdin().lock())?;
+                "oauth_import"
+            } else {
+                credential::authorize::run(spec, config.egress.as_ref()).await?;
+                "oauth_authorize"
+            };
             println!(
                 "{}",
-                serde_json::json!({"operation":"oauth_import","upstream":upstream,"account":account})
+                serde_json::json!({"operation":operation,"upstream":upstream,"account":account})
             );
             return Ok(true);
         }
