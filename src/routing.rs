@@ -84,6 +84,7 @@ struct State {
 
 pub struct Routing {
     state: Mutex<State>,
+    oauth_client: Option<reqwest::Client>,
 }
 
 pub struct RouteRequest<'a> {
@@ -196,10 +197,13 @@ impl Upstream {
 }
 
 impl Routing {
-    pub fn new(config: &Config) -> Result<Self, String> {
+    pub fn with_oauth_client(
+        config: &Config,
+        oauth_client: Option<reqwest::Client>,
+    ) -> Result<Self, String> {
         let mut upstreams = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
-            let accounts = lifecycle::load_accounts(name, upstream)?;
+            let accounts = lifecycle::load_accounts(name, upstream, oauth_client.as_ref())?;
             upstreams.insert(
                 name.clone(),
                 Upstream {
@@ -219,6 +223,7 @@ impl Routing {
                 upstreams,
                 ..State::default()
             }),
+            oauth_client,
         })
     }
 
@@ -562,6 +567,7 @@ accounts = { c = "unused" }
                     upstreams,
                     ..State::default()
                 }),
+                oauth_client: None,
             },
             config,
         )

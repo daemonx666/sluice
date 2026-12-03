@@ -266,6 +266,9 @@ async fn get(
         .get(url)
         .build()
         .map_err(|_| ProbeResult::Temporary)?;
+    if !g.permits_upstream(request.url()) {
+        return Err(ProbeResult::Temporary);
+    }
     match candidate
         .credential
         .authorize(&g.client, &mut request)

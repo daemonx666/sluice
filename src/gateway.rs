@@ -62,6 +62,7 @@ pub struct Gateway {
     pub(crate) distributed_traffic: Option<Arc<DistributedTraffic>>,
     pub(crate) cluster: Option<Arc<crate::cluster::Cluster>>,
     pub(crate) client: reqwest::Client,
+    pub(crate) egress: Option<crate::egress::Policy>,
     pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
 }
@@ -122,12 +123,28 @@ impl Gateway {
             .map(DistributedTraffic::open)
             .transpose()?
             .map(Arc::new);
-        let routing = Routing::new(&config)?;
+        let egress = config
+            .egress
+            .as_ref()
+            .map(crate::egress::Policy::load)
+            .transpose()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(5))
-            .build()?;
+            .connect_timeout(Duration::from_secs(5));
+        let (client, oauth_client) = if let Some(policy) = &egress {
+            let oauth = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(15));
+            (
+                policy.http(client)?.build()?,
+                Some(policy.http(oauth)?.build()?),
+            )
+        } else {
+            (client.build()?, None)
+        };
+        let routing = Routing::with_oauth_client(&config, oauth_client)?;
         Ok(Self {
             config,
             auth,
@@ -144,10 +161,17 @@ impl Gateway {
             distributed_traffic,
             cluster: None,
             client,
+            egress,
             realtime_cancel: tokio_util::sync::CancellationToken::new(),
             realtime_tasks: tokio_util::task::TaskTracker::new(),
         })
     }
+    pub(crate) fn permits_upstream(&self, url: &reqwest::Url) -> bool {
+        self.egress
+            .as_ref()
+            .is_none_or(|policy| policy.check_url(url).is_ok())
+    }
+
     async fn backoff(&self, candidate: &Candidate, scope: Scope, duration: Option<Duration>) {
         if !self.routing.backoff(candidate, scope, duration) {
             return;
@@ -915,6 +939,13 @@ async fn forward(
                 "invalid_upstream_request",
             );
         };
+        if !g.permits_upstream(&endpoint) {
+            return reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "upstream_egress_denied",
+            );
+        }
         let outbound = match upstream_operation {
             Operation::ResponsesGet
             | Operation::JobGet

@@ -228,6 +228,21 @@ key_env = "SLUICE_OBSERVER_KEY"
 
 管理 API 在线修改上游账号配置。模型、调用方和监听地址等改动在预览中报告 `restart_required`。应用和回滚拒绝过时的 revision，成功后同时更新运行中账号池和磁盘，旧版配置写入同目录的 `.sluice-admin-rollback` 后缀文件。部署时应协调外部文件编辑与管理写入。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 不返回配置正文或秘密。
 
+## 上游出网策略
+
+可在现有配置的根级加入以下配置，填写每个上游 API 与 OAuth 令牌端点的精确主机名。
+
+```toml
+[egress]
+allowed_hosts = ["api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com"]
+allow_private = false
+allow_http = false
+```
+
+策略覆盖推理、媒体、实时 WebSocket、账号探测和 OAuth 刷新。直连只使用通过地址检查的 DNS 结果。内部目标需同时在允许列表中并设置 `allow_private = true`，明文 HTTP/WS 另需 `allow_http = true`。修改策略后重启实例。禁用策略时沿用原客户端的代理配置。
+
+接入受信任代理时，在 `[egress]` 中设置 `proxy_env = "SLUICE_UPSTREAM_PROXY"`，再由部署环境提供完整地址，例如 `SLUICE_UPSTREAM_PROXY=http://proxy.internal:3128`。策略启用后只使用这一代理，直连则停用环境代理。代理使用无认证 HTTP，HTTPS/WSS 通过 CONNECT 保留目标 TLS 校验。代理端负责目标 DNS 和对解析地址的网络访问控制。代理配置独立于 Redis 和其他基础设施连接。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -273,6 +288,7 @@ python3 -B tests/video_jobs.py
 python3 -B tests/tool_cache.py
 python3 -B tests/distributed_traffic.py
 python3 -B tests/backup_restore.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/egress.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/responses_ws.py
 ```
 

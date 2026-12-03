@@ -53,14 +53,18 @@ impl Account {
     }
 }
 
-pub(super) fn load_accounts(name: &str, upstream: &UpstreamConfig) -> Result<Vec<Account>, String> {
+pub(super) fn load_accounts(
+    name: &str,
+    upstream: &UpstreamConfig,
+    oauth_client: Option<&reqwest::Client>,
+) -> Result<Vec<Account>, String> {
     upstream
         .accounts
         .iter()
         .map(|(id, spec)| {
             let cred = spec
                 .enabled()
-                .then(|| spec.load())
+                .then(|| spec.load(oauth_client))
                 .transpose()
                 .map_err(|_| format!("could not load upstreams.{name}.accounts.{id}"))?
                 .map(Arc::new);
@@ -81,7 +85,10 @@ impl Routing {
     pub(crate) fn prepare_accounts(&self, config: &Config) -> Result<PreparedAccounts, String> {
         let mut loaded = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
-            loaded.insert(name.clone(), load_accounts(name, upstream)?);
+            loaded.insert(
+                name.clone(),
+                load_accounts(name, upstream, self.oauth_client.as_ref())?,
+            );
         }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if loaded.keys().ne(state.upstreams.keys()) {

@@ -129,6 +129,13 @@ pub(super) async fn connect_upstream(
                 "invalid_upstream_request",
             )));
         };
+        if !g.permits_upstream(&endpoint) {
+            return Err(Box::new(reject(
+                &mut audit,
+                StatusCode::BAD_GATEWAY,
+                "upstream_egress_denied",
+            )));
+        }
         let Ok(mut request) = g.client.get(endpoint).build() else {
             return Err(Box::new(reject(
                 &mut audit,
@@ -162,7 +169,8 @@ pub(super) async fn connect_upstream(
         }
         let authorization = request.headers().get(header::AUTHORIZATION).cloned();
         audit.dispatch_attempt();
-        let socket = match realtime_transport::connect(request, first_deadline).await {
+        let connect = realtime_transport::connect(request, first_deadline, g.egress.as_ref());
+        let socket = match connect.await {
             Ok(socket) => socket,
             Err(ConnectError::Status(StatusCode::UNAUTHORIZED)) => {
                 if candidate

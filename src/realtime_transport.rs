@@ -35,7 +35,11 @@ pub enum ConnectError {
     Transport,
 }
 
-pub async fn connect(req: reqwest::Request, deadline: Instant) -> Result<Upstream, ConnectError> {
+pub async fn connect(
+    req: reqwest::Request,
+    deadline: Instant,
+    policy: Option<&crate::egress::Policy>,
+) -> Result<Upstream, ConnectError> {
     let mut url = req.url().clone();
     let scheme = match url.scheme() {
         "https" => "wss",
@@ -59,12 +63,19 @@ pub async fn connect(req: reqwest::Request, deadline: Instant) -> Result<Upstrea
     config.max_message_size = Some(MAX_FRAME_BYTES);
     config.write_buffer_size = 16 * 1024;
     config.max_write_buffer_size = MAX_FRAME_BYTES + 64 * 1024;
-    match timeout_at(
-        deadline,
-        tokio_tungstenite::connect_async_with_config(request, Some(config), false),
-    )
-    .await
-    {
+    let connect = async {
+        if let Some(policy) = policy {
+            let stream = policy
+                .connect(req.url())
+                .await
+                .map_err(tungstenite::Error::Io)?;
+            tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
+                .await
+        } else {
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false).await
+        }
+    };
+    match timeout_at(deadline, connect).await {
         Err(_) => Err(ConnectError::Timeout),
         Ok(Err(tungstenite::Error::Http(response))) => Err(ConnectError::Status(response.status())),
         Ok(Err(_)) => Err(ConnectError::Transport),

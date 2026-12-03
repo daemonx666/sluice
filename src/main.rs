@@ -10,6 +10,7 @@ mod cluster;
 mod config;
 mod credential;
 mod distributed_traffic;
+mod egress;
 mod gateway;
 mod gemini_cache;
 mod media_jobs;

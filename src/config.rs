@@ -20,6 +20,7 @@ pub struct Config {
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
+    pub egress: Option<crate::egress::Config>,
     #[serde(default)]
     pub traffic: TrafficConfig,
     pub models: BTreeMap<String, Vec<Target>>,
@@ -83,6 +84,7 @@ impl Config {
             && self.media_jobs == other.media_jobs
             && self.gemini_cache == other.gemini_cache
             && self.distributed_traffic == other.distributed_traffic
+            && self.egress == other.egress
             && self.traffic == other.traffic
             && self.models == other.models
             && self.callers == other.callers
@@ -100,6 +102,16 @@ impl Config {
             distributed.validate()?;
             if !has_secret(&distributed.url_env) {
                 return Err("missing distributed traffic Redis URL".into());
+            }
+        }
+        if let Some(egress) = &self.egress {
+            egress.validate()?;
+            if egress
+                .proxy_env
+                .as_deref()
+                .is_some_and(|name| !has_secret(name))
+            {
+                return Err("missing upstream egress proxy URL".into());
             }
         }
         if let Some(management) = &self.management {
@@ -180,6 +192,11 @@ impl Config {
             {
                 return Err(format!("invalid upstream name or base_url for '{name}'"));
             }
+            if let Some(egress) = &self.egress {
+                egress
+                    .check_url(&url)
+                    .map_err(|error| format!("upstreams.{name}.base_url: {error}"))?;
+            }
             for (model, profile) in &upstream.models {
                 if model.trim().is_empty() {
                     return Err(format!("empty model in upstreams.{name}.models"));
@@ -228,6 +245,13 @@ impl Config {
                 spec.validate(&has_secret).map_err(|_| {
                     format!("missing or invalid credential for upstreams.{name}.accounts.{account}")
                 })?;
+                if let (Some(egress), Some(endpoint)) = (&self.egress, spec.token_endpoint()) {
+                    let field = format!("upstreams.{name}.accounts.{account}.token_url");
+                    let url = Url::parse(endpoint).map_err(|_| format!("{field} is invalid"))?;
+                    egress
+                        .check_url(&url)
+                        .map_err(|error| format!("{field}: {error}"))?;
+                }
             }
         }
         for (alias, targets) in &self.models {

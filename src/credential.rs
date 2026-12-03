@@ -132,6 +132,13 @@ fn safe_url(s: &str) -> bool {
         && u.fragment().is_none()
 }
 impl AccountSpec {
+    pub(crate) fn token_endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Structured(options) => options.token_url.as_deref(),
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         match self {
             Self::Legacy(_) => true,
@@ -226,7 +233,7 @@ impl AccountSpec {
             Err("invalid account credential configuration".into())
         }
     }
-    pub fn load(&self) -> Result<Credential, String> {
+    pub fn load(&self, oauth_client: Option<&Client>) -> Result<Credential, String> {
         let loaded_at = Instant::now();
         self.validate(&|n| env::var(n).is_ok_and(|v| !v.trim().is_empty()))?;
         if !self.enabled() {
@@ -265,11 +272,14 @@ impl AccountSpec {
                         client_secret,
                         refresh_token: refresh_token.clone(),
                     };
-                    let client = Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(Duration::from_secs(15))
-                        .build()
-                        .map_err(|_| "cannot create token client")?;
+                    let client = match oauth_client {
+                        Some(client) => client.clone(),
+                        None => Client::builder()
+                            .redirect(reqwest::redirect::Policy::none())
+                            .timeout(Duration::from_secs(15))
+                            .build()
+                            .map_err(|_| "cannot create token client")?,
+                    };
                     Material::OAuth {
                         current: Arc::new(std::sync::Mutex::new(OAuthSnapshot {
                             current: initial,
