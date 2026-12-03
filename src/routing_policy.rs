@@ -1,0 +1,144 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_SESSIONS: usize = 4096;
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+pub struct SessionKey {
+    caller: String,
+    alias: String,
+    id: String,
+}
+
+impl SessionKey {
+    pub fn new(caller: &str, alias: &str, id: &str) -> Self {
+        Self {
+            caller: caller.into(),
+            alias: alias.into(),
+            id: id.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Binding {
+    pub target: usize,
+    pub account: usize,
+    seen: Instant,
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    bindings: HashMap<SessionKey, Binding>,
+    last_sweep: Option<Instant>,
+}
+
+impl Sessions {
+    pub fn lookup(&mut self, key: &SessionKey, now: Instant) -> Result<Option<Binding>, ()> {
+        if let Some(binding) = self.bindings.get(key) {
+            if now.duration_since(binding.seen) < IDLE_TTL {
+                return Ok(Some(binding.clone()));
+            }
+            self.bindings.remove(key);
+        }
+        if self.bindings.len() >= MAX_SESSIONS
+            && self
+                .last_sweep
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            self.bindings
+                .retain(|_, binding| now.duration_since(binding.seen) < IDLE_TTL);
+            self.last_sweep = Some(now);
+        }
+        if self.bindings.len() >= MAX_SESSIONS {
+            return Err(());
+        }
+        Ok(None)
+    }
+
+    pub fn bind(&mut self, key: &SessionKey, target: usize, account: usize, now: Instant) {
+        self.bindings.insert(
+            key.clone(),
+            Binding {
+                target,
+                account,
+                seen: now,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Choice {
+    pub target: usize,
+    pub account: usize,
+    pub priority: usize,
+    pub weight: u16,
+}
+
+// Smooth weighted round robin within the best currently available priority tier.
+// Credits are indexed by configured target, never by caller-controlled session IDs.
+pub fn weighted(choices: &[Choice], credits: &mut [i64]) -> Choice {
+    let priority = choices
+        .iter()
+        .map(|c| c.priority)
+        .min()
+        .expect("nonempty candidates");
+    let mut best = None::<Choice>;
+    let mut total = 0;
+    for &choice in choices.iter().filter(|c| c.priority == priority) {
+        let weight = i64::from(choice.weight);
+        total += weight;
+        credits[choice.target] += weight;
+        if best.is_none_or(|prev| credits[choice.target] > credits[prev.target]) {
+            best = Some(choice);
+        }
+    }
+    let best = best.expect("eligible priority tier");
+    credits[best.target] -= total;
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_share_only_the_highest_priority_tier() {
+        let choices = [(0, 1), (0, 3), (1, 100)]
+            .into_iter()
+            .enumerate()
+            .map(|(target, (priority, weight))| Choice {
+                target,
+                account: 0,
+                priority,
+                weight,
+            })
+            .collect::<Vec<_>>();
+        let mut credits = [0; 3];
+        let mut count = [0; 3];
+        for _ in 0..20 {
+            count[weighted(&choices, &mut credits).target] += 1;
+        }
+        assert_eq!(count, [5, 15, 0]);
+    }
+
+    #[test]
+    fn affinity_expires_after_idle_period() {
+        let now = Instant::now();
+        let key = SessionKey::new("team", "chat", "one");
+        let mut sessions = Sessions::default();
+        sessions.bind(&key, 2, 1, now);
+        assert_eq!(sessions.lookup(&key, now).unwrap().unwrap().target, 2);
+        assert!(
+            sessions
+                .lookup(&SessionKey::new("other", "chat", "one"), now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(sessions.lookup(&key, now + IDLE_TTL).unwrap().is_none());
+    }
+}

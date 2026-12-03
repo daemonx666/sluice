@@ -1,8 +1,10 @@
 mod audit;
 mod auth;
+mod capabilities;
 mod config;
 mod gateway;
 mod routing;
+mod routing_policy;
 mod stream;
 
 use axum::{

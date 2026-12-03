@@ -1,8 +1,10 @@
 use crate::{
     audit::Audit,
     auth::Auth,
+    capabilities::Requirements,
     config::Config,
-    routing::{Routing, Scope},
+    routing::{NoRoute, RouteRequest, Routing, Scope},
+    routing_policy::SessionKey,
     stream,
 };
 use axum::{
@@ -79,7 +81,23 @@ pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
     let rows: Vec<_> = g.config.callers[name]
         .models
         .iter()
-        .map(|alias| json!({"id":alias,"object":"model","created":0,"owned_by":"sluice"}))
+        .map(|alias| {
+            let mut model = json!({"id":alias,"object":"model","created":0,"owned_by":"sluice"});
+            let mut profiles = Vec::new();
+            for target in &g.config.models[alias] {
+                if let Some(profile) = g.config.upstreams[&target.upstream]
+                    .models
+                    .get(&target.model)
+                    && !profiles.contains(&profile)
+                {
+                    profiles.push(profile);
+                }
+            }
+            if !profiles.is_empty() {
+                model["sluice"] = json!({"upstream_profiles":profiles});
+            }
+            model
+        })
         .collect();
     audit.finish(200, "models_list");
     tagged(
@@ -95,6 +113,10 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = name.to_owned();
+    let session_id = match session_id(req.headers()) {
+        Ok(value) => value.map(str::to_owned),
+        Err(()) => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_session_id"),
+    };
     let body = match timeout_at(deadline, to_bytes(req.into_body(), MAX_REQUEST_BYTES)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
@@ -126,13 +148,44 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         None | Some(Value::Null) => false,
         _ => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_stream_flag"),
     };
+    let route = RouteRequest {
+        config: &g.config,
+        alias: &alias,
+        requirements: Requirements::chat(&input, streaming),
+        session: session_id
+            .as_deref()
+            .map(|id| SessionKey::new(name, &alias, id)),
+    };
     let mut tried = HashSet::new();
     while tried.len() < MAX_ATTEMPTS {
         if Instant::now() >= deadline {
             return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
         }
-        let Some(candidate) = g.routing.next(&g.config.models[&alias], &tried) else {
-            break;
+        let decision = g.routing.next(&route, &tried);
+        for (index, reason) in decision.excluded {
+            let target = &g.config.models[&alias][index];
+            tracing::info!(event="route_excluded", request_id=%audit.id, caller=name, alias=%alias,
+                upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
+        }
+        let candidate = match decision.candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                let (status, code) = match error {
+                    NoRoute::Unsupported => {
+                        (StatusCode::BAD_REQUEST, "unsupported_model_capabilities")
+                    }
+                    NoRoute::ContextConflict => {
+                        (StatusCode::CONFLICT, "incompatible_session_context")
+                    }
+                    NoRoute::Unavailable => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "no_available_upstream")
+                    }
+                    NoRoute::SessionCapacity => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "session_capacity_reached")
+                    }
+                };
+                return reject(&mut audit, status, code);
+            }
         };
         tried.insert((candidate.upstream.clone(), candidate.account.clone()));
         audit.attempts = tried.len();
@@ -211,6 +264,24 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "no_available_upstream",
     )
+}
+
+fn session_id(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+    let mut values = headers.get_all("x-sluice-session").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let text = first.to_str().map_err(|_| ())?;
+    if values.next().is_some()
+        || text.is_empty()
+        || text.len() > 128
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    {
+        return Err(());
+    }
+    Ok(Some(text))
 }
 
 fn retry_after(headers: &HeaderMap) -> Duration {

@@ -21,6 +21,10 @@
 | 扩展、管理集成与部署 | JavaScript 插件上传/激活/回滚、任务原生路由、供应商插件、模型部署管理 | MCP/OAuth、管理集成、插件后台、数据管理和备份 | 后续。插件和外部管理接口按用途分别设计，避免为两个项目各造一套。 |
 | 分布式运维 | 多节点同步、DB lease 定时任务 | 数据库、缓存、并发调度与运维服务 | 后续。首版冷却及轮询按单实例设计。 |
 
+### P0 路由增量
+
+模型目录已支持按实际模型声明能力组合。候选选择支持协议、工具、流式和输入过滤、按优先级加权、按调用方和别名的会话亲和，以及显式声明上下文兼容的迁移。实现沿用现有上游账号池。多协议入口、账号管理与探测、多节点调度仍在[后续计划](2026-12-03-roadmap.md)中。
+
 ### 核查依据与限制
 
 - New API 对照[控制面](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/api-router.go)、[转发入口](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/relay-router.go)、[渠道](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/channel-router.go)、[插件](https://github.com/QuantumNous/new-api/tree/5911c8cca/pluginkit)、[前端](https://github.com/QuantumNous/new-api/tree/5911c8cca/web/src/routes)、[后台任务](https://github.com/QuantumNous/new-api/blob/5911c8cca/main.go)。files、fine-tunes、image variations 等有占位路由，不能据此认定上游已实现。

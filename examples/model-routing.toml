@@ -1,0 +1,31 @@
+listen = "127.0.0.1:8787"
+
+[models]
+team-chat = [
+  { upstream = "primary", model = "text-model", priority = 0, weight = 3 },
+  { upstream = "multimodal", model = "tool-model", priority = 0, weight = 1 },
+]
+
+[upstreams.primary]
+base_url = "https://primary.example/v1"
+[upstreams.primary.accounts]
+account-a = "SLUICE_PRIMARY_KEY"
+[upstreams.primary.models.text-model]
+protocols = ["chat_completions"]
+inputs = ["text"]
+tools = false
+streaming = false
+
+[upstreams.multimodal]
+base_url = "https://multimodal.example/v1"
+[upstreams.multimodal.accounts]
+account-b = "SLUICE_MULTIMODAL_KEY"
+[upstreams.multimodal.models.tool-model]
+protocols = ["chat_completions"]
+inputs = ["text", "image"]
+tools = true
+streaming = true
+
+[callers.team-a]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]

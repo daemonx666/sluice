@@ -1,6 +1,8 @@
+use crate::capabilities::Profile;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use url::Url;
 
 #[derive(Deserialize)]
@@ -18,6 +20,16 @@ pub struct Config {
 pub struct Target {
     pub upstream: String,
     pub model: String,
+    #[serde(default)]
+    pub priority: Option<u16>,
+    #[serde(default = "default_weight")]
+    pub weight: NonZeroU16,
+    #[serde(default)]
+    pub context_group: Option<String>,
+}
+
+fn default_weight() -> NonZeroU16 {
+    NonZeroU16::new(1).unwrap()
 }
 
 #[derive(Deserialize)]
@@ -25,6 +37,8 @@ pub struct Target {
 pub struct Upstream {
     pub base_url: String,
     pub accounts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub models: BTreeMap<String, Profile>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +74,14 @@ impl Config {
             {
                 return Err(format!("invalid upstream name or base_url for '{name}'"));
             }
+            for (model, profile) in &upstream.models {
+                if model.trim().is_empty() {
+                    return Err(format!("empty model in upstreams.{name}.models"));
+                }
+                profile.validate().map_err(|error| {
+                    format!("invalid profile in upstreams.{name}.models.{model}: {error}")
+                })?;
+            }
             if upstream.accounts.is_empty() {
                 return Err(format!("upstreams.{name}.accounts is empty"));
             }
@@ -76,6 +98,7 @@ impl Config {
                 return Err(format!("invalid or empty model alias '{alias}'"));
             }
             let mut seen = BTreeSet::new();
+            let mut profiled = None;
             for target in targets {
                 if !self.upstreams.contains_key(&target.upstream)
                     || target.model.trim().is_empty()
@@ -85,6 +108,24 @@ impl Config {
                         "unknown, empty or duplicate target in models.{alias}"
                     ));
                 }
+                if target
+                    .context_group
+                    .as_deref()
+                    .is_some_and(|group| !valid_id(group))
+                {
+                    return Err(format!("invalid context_group in models.{alias}"));
+                }
+                let upstream = &self.upstreams[&target.upstream];
+                let has_profiles = !upstream.models.is_empty();
+                if has_profiles && !upstream.models.contains_key(&target.model) {
+                    return Err(format!("undeclared model in models.{alias}"));
+                }
+                if profiled.is_some_and(|value| value != has_profiles) {
+                    return Err(format!(
+                        "mixed profiled and legacy upstreams in models.{alias}"
+                    ));
+                }
+                profiled = Some(has_profiles);
             }
         }
         for (name, caller) in &self.callers {
@@ -159,6 +200,61 @@ mod tests {
         );
         config.callers.clear();
         assert!(config.validate(|_| true).is_ok());
+    }
+
+    #[test]
+    fn validates_profiles_and_target_defaults() {
+        let mut config = sample();
+        let target = &config.models["team-chat"][0];
+        assert_eq!(target.priority, None);
+        assert_eq!(target.weight.get(), 1);
+        assert_eq!(target.context_group, None);
+        config
+            .upstreams
+            .get_mut("primary")
+            .unwrap()
+            .models
+            .insert("other".into(), Profile::default());
+        assert!(
+            config
+                .validate(|_| true)
+                .unwrap_err()
+                .contains("undeclared model")
+        );
+        let upstream = config.upstreams.get_mut("primary").unwrap();
+        upstream
+            .models
+            .insert("example-chat".into(), Profile::default());
+        assert!(config.validate(|_| true).is_ok());
+        config
+            .upstreams
+            .get_mut("primary")
+            .unwrap()
+            .models
+            .get_mut("example-chat")
+            .unwrap()
+            .inputs
+            .clear();
+        assert!(
+            config
+                .validate(|_| true)
+                .unwrap_err()
+                .contains("invalid profile")
+        );
+    }
+
+    #[test]
+    fn weighted_example_validates_and_partial_capability_migrations_fail() {
+        let mut config: Config =
+            toml::from_str(include_str!("../examples/model-routing.toml")).unwrap();
+        assert!(config.validate(|_| true).is_ok());
+        config.upstreams.get_mut("primary").unwrap().models.clear();
+        assert!(
+            config
+                .validate(|_| true)
+                .unwrap_err()
+                .contains("mixed profiled and legacy")
+        );
     }
 
     #[test]

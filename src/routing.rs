@@ -1,4 +1,8 @@
-use crate::config::{Config, Target};
+use crate::{
+    capabilities::Requirements,
+    config::Config,
+    routing_policy::{Choice, SessionKey, Sessions, weighted},
+};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -52,8 +56,81 @@ struct Upstream {
     cooldown: Option<Cooldown>,
 }
 
+#[derive(Default)]
+struct State {
+    upstreams: BTreeMap<String, Upstream>,
+    credits: BTreeMap<String, Vec<i64>>,
+    sessions: Sessions,
+}
+
 pub struct Routing {
-    upstreams: Mutex<BTreeMap<String, Upstream>>,
+    state: Mutex<State>,
+}
+
+pub struct RouteRequest<'a> {
+    pub config: &'a Config,
+    pub alias: &'a str,
+    pub requirements: Requirements,
+    pub session: Option<SessionKey>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NoRoute {
+    Unsupported,
+    ContextConflict,
+    Unavailable,
+    SessionCapacity,
+}
+
+pub struct Decision {
+    pub candidate: Result<Candidate, NoRoute>,
+    pub excluded: Vec<(usize, &'static str)>,
+}
+
+impl Upstream {
+    fn choose_account(
+        &self,
+        name: &str,
+        bound: Option<usize>,
+        shared_context: bool,
+        now: Instant,
+        tried: &HashSet<(String, String)>,
+    ) -> Result<(usize, bool), &'static str> {
+        if self.cooldown.is_some_and(|c| c.active(now)) {
+            return Err("upstream_cooling");
+        }
+        let available = |index: usize| {
+            let account = &self.accounts[index];
+            !account.cooldown.is_some_and(|c| c.active(now))
+                && !tried
+                    .iter()
+                    .any(|(upstream, id)| upstream == name && id == &account.name)
+        };
+        if let Some(index) = bound {
+            if available(index) {
+                return Ok((index, true));
+            }
+            if !shared_context {
+                return Err("bound_account_unavailable");
+            }
+        }
+        let count = self.accounts.len();
+        for offset in 0..count {
+            let index = (self.next + offset) % count;
+            if available(index) {
+                return Ok((index, false));
+            }
+        }
+        if self
+            .accounts
+            .iter()
+            .all(|a| a.cooldown.is_some_and(|c| c.active(now)))
+        {
+            Err("accounts_cooling")
+        } else {
+            Err("accounts_tried_or_cooling")
+        }
+    }
 }
 
 impl Routing {
@@ -90,46 +167,122 @@ impl Routing {
             );
         }
         Ok(Self {
-            upstreams: Mutex::new(upstreams),
+            state: Mutex::new(State {
+                upstreams,
+                ..State::default()
+            }),
         })
     }
 
-    pub fn next(&self, targets: &[Target], tried: &HashSet<(String, String)>) -> Option<Candidate> {
+    pub fn next(&self, request: &RouteRequest, tried: &HashSet<(String, String)>) -> Decision {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let mut upstreams = self.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-        for target in targets {
-            let Some(upstream) = upstreams.get_mut(&target.upstream) else {
-                continue;
-            };
-            if upstream
-                .cooldown
-                .is_some_and(|cooldown| cooldown.active(now))
-            {
-                continue;
-            }
-            let count = upstream.accounts.len();
-            for offset in 0..count {
-                let index = (upstream.next + offset) % count;
-                let account = &upstream.accounts[index];
-                if tried.contains(&(target.upstream.clone(), account.name.clone()))
-                    || account
-                        .cooldown
-                        .is_some_and(|cooldown| cooldown.active(now))
-                {
-                    continue;
-                }
-                let candidate = Candidate {
-                    upstream: target.upstream.clone(),
-                    account: account.name.clone(),
-                    model: target.model.clone(),
-                    endpoint: upstream.endpoint.clone(),
-                    secret: account.secret.clone(),
+        let targets = &request.config.models[request.alias];
+        let mut denied = Vec::new();
+        let binding = match request
+            .session
+            .as_ref()
+            .map(|key| state.sessions.lookup(key, now))
+            .transpose()
+        {
+            Ok(binding) => binding.flatten(),
+            Err(()) => {
+                return Decision {
+                    candidate: Err(NoRoute::SessionCapacity),
+                    excluded: denied,
                 };
-                upstream.next = (index + 1) % count;
-                return Some(candidate);
             }
+        };
+
+        let mut choices = Vec::new();
+        let mut pinned = None;
+        let mut compatible = false;
+        let mut context_compatible = false;
+        for (index, target) in targets.iter().enumerate() {
+            let profile = request.config.upstreams[&target.upstream]
+                .models
+                .get(&target.model);
+            if let Some(reason) = profile.and_then(|p| request.requirements.mismatch(p)) {
+                denied.push((index, reason));
+                continue;
+            }
+            compatible = true;
+            let same_target = binding.as_ref().is_some_and(|b| b.target == index);
+            let shared_context = binding.as_ref().is_some_and(|b| {
+                target.context_group.is_some()
+                    && target.context_group == targets[b.target].context_group
+            });
+            if binding.is_some() && !same_target && !shared_context {
+                denied.push((index, "session_context_incompatible"));
+                continue;
+            }
+            context_compatible = true;
+            let pool = &state.upstreams[&target.upstream];
+            let bound = binding.as_ref().filter(|_| same_target).map(|b| b.account);
+            let (account, affinity_hit) =
+                match pool.choose_account(&target.upstream, bound, shared_context, now, tried) {
+                    Ok(selected) => selected,
+                    Err(reason) => {
+                        denied.push((index, reason));
+                        continue;
+                    }
+                };
+            let choice = Choice {
+                target: index,
+                account,
+                priority: target.priority.map_or(index, usize::from),
+                weight: target.weight.get(),
+            };
+            if affinity_hit {
+                pinned = Some(choice);
+            }
+            choices.push(choice);
         }
-        None
+        if choices.is_empty() {
+            let cause = if !compatible {
+                NoRoute::Unsupported
+            } else if !context_compatible {
+                NoRoute::ContextConflict
+            } else {
+                NoRoute::Unavailable
+            };
+            return Decision {
+                candidate: Err(cause),
+                excluded: denied,
+            };
+        }
+        let selected = pinned.unwrap_or_else(|| {
+            let credits = state
+                .credits
+                .entry(request.alias.to_owned())
+                .or_insert_with(|| vec![0; targets.len()]);
+            weighted(&choices, credits)
+        });
+        let target = &targets[selected.target];
+        let pool = state
+            .upstreams
+            .get_mut(&target.upstream)
+            .expect("validated upstream");
+        if pinned.is_none() {
+            pool.next = (selected.account + 1) % pool.accounts.len();
+        }
+        let account = &pool.accounts[selected.account];
+        let candidate = Candidate {
+            upstream: target.upstream.clone(),
+            account: account.name.clone(),
+            model: target.model.clone(),
+            endpoint: pool.endpoint.clone(),
+            secret: account.secret.clone(),
+        };
+        if let Some(key) = &request.session {
+            state
+                .sessions
+                .bind(key, selected.target, selected.account, now);
+        }
+        Decision {
+            candidate: Ok(candidate),
+            excluded: denied,
+        }
     }
 
     pub fn backoff(&self, candidate: &Candidate, scope: Scope, duration: Option<Duration>) {
@@ -137,8 +290,8 @@ impl Routing {
         let cooldown = duration
             .and_then(|d| now.checked_add(d))
             .map_or(Cooldown::Indefinite, Cooldown::Until);
-        let mut upstreams = self.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(upstream) = upstreams.get_mut(&candidate.upstream) else {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(upstream) = state.upstreams.get_mut(&candidate.upstream) else {
             return;
         };
         let slot = match scope {
@@ -162,7 +315,7 @@ impl Routing {
 mod tests {
     use super::*;
 
-    fn fixture() -> (Routing, Vec<Target>) {
+    fn fixture() -> (Routing, Config) {
         let config: Config = toml::from_str(
             r#"
 listen = "127.0.0.1:3000"
@@ -205,45 +358,68 @@ accounts = { c = "unused" }
             .collect();
         (
             Routing {
-                upstreams: Mutex::new(upstreams),
+                state: Mutex::new(State {
+                    upstreams,
+                    ..State::default()
+                }),
             },
-            config.models.into_values().next().unwrap(),
+            config,
         )
+    }
+
+    fn plain(config: &Config) -> RouteRequest<'_> {
+        RouteRequest {
+            config,
+            alias: "chat",
+            requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
+            session: None,
+        }
     }
 
     #[test]
     fn round_robins_accounts_and_respects_tried() {
-        let (routing, targets) = fixture();
+        let (routing, config) = fixture();
+        let request = plain(&config);
         let tried = HashSet::new();
-        let a = routing.next(&targets, &tried).unwrap();
-        let b = routing.next(&targets, &tried).unwrap();
+        let a = routing.next(&request, &tried).candidate.unwrap();
+        let b = routing.next(&request, &tried).candidate.unwrap();
         assert_eq!((&*a.upstream, &*a.account, &*a.model), ("first", "a", "m1"));
         assert_eq!(b.account, "b");
         assert_eq!(a.endpoint, "https://first.example/v1/chat/completions");
-        assert_eq!(routing.next(&targets, &tried).unwrap().account, "a");
+        assert_eq!(
+            routing.next(&request, &tried).candidate.unwrap().account,
+            "a"
+        );
         let tried = HashSet::from([("first".into(), "a".into()), ("first".into(), "b".into())]);
-        assert_eq!(routing.next(&targets, &tried).unwrap().upstream, "second");
+        assert_eq!(
+            routing.next(&request, &tried).candidate.unwrap().upstream,
+            "second"
+        );
     }
 
     #[test]
     fn cooldowns_keep_longer_and_fall_through_upstreams() {
-        let (routing, targets) = fixture();
+        let (routing, config) = fixture();
+        let request = plain(&config);
         let tried = HashSet::new();
-        let a = routing.next(&targets, &tried).unwrap();
+        let a = routing.next(&request, &tried).candidate.unwrap();
         routing.backoff(&a, Scope::Account, None);
         routing.backoff(&a, Scope::Account, Some(Duration::ZERO));
-        let b = routing.next(&targets, &tried).unwrap();
+        let b = routing.next(&request, &tried).candidate.unwrap();
         assert_eq!(b.account, "b");
         routing.backoff(&b, Scope::Upstream, Some(Duration::from_secs(60)));
         routing.backoff(&b, Scope::Upstream, Some(Duration::ZERO));
-        let c = routing.next(&targets, &tried).unwrap();
+        let c = routing.next(&request, &tried).candidate.unwrap();
         assert_eq!(
             (&*c.upstream, &*c.account, &*c.model),
             ("second", "c", "m2")
         );
         routing.backoff(&c, Scope::Account, Some(Duration::ZERO));
-        assert_eq!(routing.next(&targets, &tried).unwrap().account, "c");
+        assert_eq!(
+            routing.next(&request, &tried).candidate.unwrap().account,
+            "c"
+        );
         routing.backoff(&c, Scope::Upstream, None);
-        assert!(routing.next(&targets, &tried).is_none());
+        assert!(routing.next(&request, &tried).candidate.is_err());
     }
 }
