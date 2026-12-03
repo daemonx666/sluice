@@ -26,3 +26,13 @@
 - New API 对照[控制面](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/api-router.go)、[转发入口](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/relay-router.go)、[渠道](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/channel-router.go)、[插件](https://github.com/QuantumNous/new-api/tree/5911c8cca/pluginkit)、[前端](https://github.com/QuantumNous/new-api/tree/5911c8cca/web/src/routes)、[后台任务](https://github.com/QuantumNous/new-api/blob/5911c8cca/main.go)。files、fine-tunes、image variations 等有占位路由，不能据此认定上游已实现。
 - Sub2API 对照[网关入口](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/gateway.go)、[管理接口](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/admin.go)、[认证、支付、MCP 与用户接口](https://github.com/Wei-Shaw/sub2api/tree/667902572/backend/internal/server/routes)、[后台服务](https://github.com/Wei-Shaw/sub2api/tree/667902572/backend/internal/service)、[前端](https://github.com/Wei-Shaw/sub2api/tree/667902572/frontend/src/views)。Codex 和 Antigravity 路径含专用行为，SystemOne 是额外协议；Seedance 有多个路径别名。Grok 语音在路由与说明文档间存在差异，需实测确认。这些不能仅靠增加 URL 别名覆盖。
 - [声明入口索引](upstream-route-index.md)记录固定版本中静态可定位的 HTTP 注册点，供后续逐项核查。动态插件、供应商参数、前端与后台任务按功能族盘点；具体供应商兼容性需要独立验收。相同意图可映射到同一能力，影响鉴权、协议、计量或调度的差异必须保留在适配层和验收用例中。
+
+### 后续适配必须保留的差异
+
+| 能力 | 差异及去重规则 |
+| --- | --- |
+| 实时会话与平台边界 | Sub2API 的通用路径 `/v1/realtime` 有 Grok 平台限制，Codex Live 和 Responses WebSocket 各有协议。媒体能力还可能取决于账号资格。协议识别、能力准入和底层传输分别验收。[网关](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/gateway.go) |
+| 组和会话连续性 | Sub2API 的复合组按实际平台归属计价和检查权限，Claude 与 Antigravity 会话上下文存在互操作限制。共用候选选择器时，平台兼容性必须先于调度。TypeSafe 的 System One 有独立请求语义。[复合组](https://github.com/Wei-Shaw/sub2api/blob/667902572/docs/COMPOSITE_GROUPS.md) · [平台说明](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md) |
+| 缓存 | Gemini 显式缓存有资源 ID 和生命周期；Grok 客户端工具缓存有单独的选择策略；缓存 Token 的计费和统计另行处理。三者可共享观测事件，各自保留契约。[Grok 缓存](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/service/openai_gateway_grok_cache.go) |
+| 管理扩展与出网 | New API 插件有独立的 allowedHosts 和管理员信任边界。Sub2API 有上游出网白名单、私网选项、计费熔断，以及面向用户或管理员的 MCP OAuth 授权和审计。统一管理身份，下设扩展权限与目的地策略。[插件规范](https://github.com/QuantumNous/new-api/blob/5911c8cca/pluginkit/v1.md) · [管理 MCP](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/mcp.go) |
+| 使用方式 | New API 提供 Electron 桌面打包；Sub2API 有适合单用户或内网的 Simple Mode。桌面包装、运行模式与服务部署分别评估。[Electron](https://github.com/QuantumNous/new-api/tree/5911c8cca/electron) · [Simple Mode](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md#simple-mode) |
