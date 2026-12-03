@@ -430,6 +430,30 @@ curl --fail-with-body --silent --show-error \
 
 连接完成后由客户端发送初始化通知，再通过 `tools/list` 和 `tools/call` 发现与调用工具。该入口接受服务器到服务器或命令行客户端的请求，使用同一套管理审计和凭证。
 
+## Ollama 模型部署管理
+
+将受管实例和可操作模型配置在 `[deployments]`。Viewer 可以查询已安装及运行中的模型。Operator 可以拉取、加载或卸载白名单内的模型。管理请求与推理共用出网策略，拉取等待时间最多五分钟。[完整配置](examples/model-deployments.toml) · [Ollama 拉取接口](https://docs.ollama.com/api/pull)
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${SLUICE_OPERATOR_KEY}" \
+  -H 'Content-Type: application/json' --data-binary '{"model":"gemma4"}' \
+  http://127.0.0.1:8080/admin/v1/model-deployments/workstation/pull
+```
+
+通过 `GET /admin/v1/model-deployments` 查询受管实例，`GET /admin/v1/model-deployments/{id}/models` 查询已安装模型，`GET /admin/v1/model-deployments/{id}/running` 查询运行状态。对同一实例的 `load` 或 `unload` 路径提交相同模型请求体可预热或从内存卸载模型。[Ollama 生成和保温参数](https://docs.ollama.com/api/generate) · [Ollama 运行模型接口](https://docs.ollama.com/api/ps)
+
+## 桌面入口和 macOS 应用包
+
+使用 `sluice desktop` 在回环地址启动网关并打开现有门户，`desktop --no-open` 只输出门户地址。以下 macOS 命令使用现有配置生成新的 `Sluice.app`。
+
+```bash
+cargo build --release --locked
+sh scripts/package-macos-desktop.sh ./target/release/sluice ./Sluice.app "$PWD/sluice.toml"
+```
+
+应用包引用配置文件的原路径，从配置所在目录启动。配置使用的 Key 由启动环境提供。打包产物为本地使用的未签名应用。
+
 ## SQLite 备份与恢复
 
 备份使用 SQLite 在线快照，范围为已配置的用量、Responses 上下文、Gemini 缓存和异步任务数据库。快照逐库建立，校验清单最后写入，配置和凭据由部署方单独管理。恢复会先校验整份清单并验证数据库，然后在新目录写入副本。使用各自独立的新目录作为目的地。
@@ -468,6 +492,8 @@ python3 -B tests/subscriptions.py
 python3 -B tests/vouchers.py
 python3 -B tests/referrals.py
 python3 -B tests/extensions.py
+python3 -B tests/deployments.py
+python3 -B tests/desktop.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/moderation.py
 python3 -B tests/admin_api.py
 python3 tests/credential_adapters.py

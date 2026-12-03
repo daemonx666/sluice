@@ -10,6 +10,8 @@ mod capabilities;
 mod cluster;
 mod config;
 mod credential;
+mod deployment_http;
+mod desktop;
 mod distributed_traffic;
 mod egress;
 mod extension_http;
@@ -63,12 +65,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .init();
     let path = env::var_os("SLUICE_CONFIG").unwrap_or_else(|| "sluice.toml".into());
     let path = std::path::PathBuf::from(path);
-    if run_maintenance(&path)? {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let desktop_mode = desktop::mode(&args);
+    if desktop_mode.is_none() && run_maintenance(&path, &args)? {
         return Ok(());
     }
     let source = read_config_source(&path)?;
     let config = parse_config(&source)?;
     let addr = config.listen;
+    if desktop_mode.is_some() {
+        desktop::validate(addr)?;
+    }
     let node = config
         .distributed_traffic
         .as_ref()
@@ -83,7 +90,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     let reload = start_reload(Arc::clone(&state), path)?;
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!(event="listening", address=%listener.local_addr()?);
+    let address = listener.local_addr()?;
+    tracing::info!(event="listening", %address);
+    if let Some(mode) = desktop_mode {
+        desktop::launch(mode, address);
+    }
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
     let usage = state.usage.clone();
     let distributed = state.distributed_traffic.clone();
@@ -117,6 +128,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .route("/admin/v1/metrics", get(admin_http::metrics))
         .route("/admin/v1/usage", get(admin_http::usage))
+        .route("/admin/v1/model-deployments", get(deployment_http::list))
+        .route(
+            "/admin/v1/model-deployments/{id}/{action}",
+            get(deployment_http::get).post(deployment_http::post),
+        )
         .route("/admin/v1/extensions", get(extension_http::list))
         .route("/admin/v1/extensions/{id}", get(extension_http::view))
         .route(
@@ -248,11 +264,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_maintenance(config_path: &std::path::Path) -> Result<bool, String> {
+fn run_maintenance(
+    config_path: &std::path::Path,
+    args: &[std::ffi::OsString],
+) -> Result<bool, String> {
     use std::path::Path;
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "usage: sluice [serve | backup <new-dir> | restore <snapshot-dir> <new-dir>]";
-    let (operation, databases) = match args.as_slice() {
+    let usage = "usage: sluice [serve | desktop [--no-open] | backup <new-dir> | restore <snapshot-dir> <new-dir>]";
+    let (operation, databases) = match args {
         [] => return Ok(false),
         [command] if command == "serve" => return Ok(false),
         [command] if command == "--help" || command == "-h" => {

@@ -18,7 +18,7 @@
 | 管理台、门户与交互 | Web 控制台、Playground、模型目录、设置 | 用户/运维控制台、模型广场、嵌入外部系统、设置 | 部分。运维台共用管理 API，读模型、上游账号健康、调用方授权和用量，支持账号配置校验及回滚。调用方门户提供模型广场、流式或普通 Playground、钱包兑换和设置。 |
 | 渠道探测和运维 | 渠道测试、余额、模型发现/同步、Ollama/vLLM/SGLang、系统任务、节点心跳 | 账号/渠道监控、监控模板、定时探测、告警、运维详情 | 部分。已有只读主动探测、健康/配额/模型发现和结构化状态变化日志。跨节点心跳、已应用配置对照和 Prometheus 指标已接入运维台及管理 API。Prometheus 和 Alertmanager 提供聚合告警及触发/恢复投递。 |
 | 安全、审计与出网 | 管理审计、过滤/脱敏/审核插件、渠道出网配置 | 风控、提示词审计、代理、TLS 指纹、错误透传与合规设置 | 部分。凭证隔离、网关错误和日志脱敏；管理 API 产生结构化审计。主机白名单和受控代理覆盖推理、探测及 OAuth。原生审核按权限和模型输入能力路由，输出脱敏摘要审计。 |
-| 扩展、管理集成与部署 | JavaScript 插件上传/激活/回滚、任务原生路由、供应商插件、模型部署管理 | MCP/OAuth、管理集成、插件后台、数据管理和备份 | 部分。HTTP 扩展共用管理员角色、出网策略和持久化版本登记，支持激活与回滚。管理 MCP 共用只读管理工具与角色。模型部署和厂商扩展后续。 |
+| 扩展、管理集成与部署 | JavaScript 插件上传/激活/回滚、任务原生路由、供应商插件、模型部署管理 | MCP/OAuth、管理集成、插件后台、数据管理和备份 | 部分。HTTP 扩展共用管理员角色、出网策略和持久化版本登记，支持激活与回滚。管理 MCP 共用只读管理工具与角色。Ollama 部署支持模型库存、运行状态、拉取、加载及卸载。其他厂商扩展后续。 |
 | 分布式运维 | 多节点同步、DB lease 定时任务 | 数据库、缓存、并发调度与运维服务 | 部分。Redis 跨实例共享调用方、模型与账号的速率和并发准入；已增加共享账号轮询及有期限的上游和账号冷却。运维台可查看活跃节点、共享期望版本和收敛状态；共享探测通过 Redis 租约协调，同代样本按版本校验。支持持久数据的 SQLite 在线备份和独立目录恢复。附带节点、版本与账号异常的聚合告警。 |
 
 ### P0 路由增量
@@ -47,4 +47,4 @@
 | 组和会话连续性 | Sub2API 的复合组按实际平台归属计价和检查权限，Claude 与 Antigravity 会话上下文存在互操作限制。共用候选选择器时，平台兼容性必须先于调度。TypeSafe 的 System One 有独立请求语义。[复合组](https://github.com/Wei-Shaw/sub2api/blob/667902572/docs/COMPOSITE_GROUPS.md) · [平台说明](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md) |
 | 缓存 | Gemini 显式缓存有资源 ID 和生命周期；Grok 客户端工具缓存有单独的选择策略；OpenAI 兼容提示词缓存键按调用方、模型、账号、出站协议和工具定义隔离；缓存 Token 共用现有统计与计价。[Grok 缓存](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/service/openai_gateway_grok_cache.go) |
 | 管理扩展与出网 | New API 插件有独立的 allowedHosts 和管理员信任边界。Sub2API 有上游出网白名单、私网选项、计费熔断，以及面向用户或管理员的 MCP OAuth 授权和审计。统一管理身份，下设扩展权限与目的地策略。[插件规范](https://github.com/QuantumNous/new-api/blob/5911c8cca/pluginkit/v1.md) · [管理 MCP](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/mcp.go) |
-| 使用方式 | New API 提供 Electron 桌面打包；Sub2API 有适合单用户或内网的 Simple Mode。桌面包装、运行模式与服务部署分别评估。[Electron](https://github.com/QuantumNous/new-api/tree/5911c8cca/electron) · [Simple Mode](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md#simple-mode) |
+| 使用方式 | New API 提供 Electron 桌面打包；Sub2API 有适合单用户或内网的 Simple Mode。已提供回环桌面入口及 macOS 本地应用包脚本，沿用调用方门户和服务配置。[Electron](https://github.com/QuantumNous/new-api/tree/5911c8cca/electron) · [Simple Mode](https://github.com/Wei-Shaw/sub2api/blob/667902572/README.md#simple-mode) |

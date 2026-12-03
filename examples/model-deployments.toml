@@ -1,0 +1,29 @@
+listen = "127.0.0.1:8080"
+
+[management.admins.viewer]
+key_env = "SLUICE_VIEWER_KEY"
+role = "viewer"
+
+[management.admins.operator]
+key_env = "SLUICE_OPERATOR_KEY"
+role = "operator"
+
+[egress]
+allowed_hosts = ["127.0.0.1"]
+allow_private = true
+allow_http = true
+
+[deployments.workstation]
+base_url = "http://127.0.0.1:11434"
+managed_models = ["gemma4"]
+
+[callers.app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["gemma4"]
+
+[models]
+gemma4 = [{ upstream = "ollama", model = "gemma4" }]
+
+[upstreams.ollama]
+base_url = "http://127.0.0.1:11434/v1"
+accounts = { primary = "SLUICE_LOCAL_UPSTREAM_KEY" }

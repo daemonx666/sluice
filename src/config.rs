@@ -23,6 +23,8 @@ pub struct Config {
     pub egress: Option<crate::egress::Config>,
     #[serde(default)]
     pub extensions: bool,
+    #[serde(default)]
+    pub deployments: BTreeMap<String, crate::deployment_http::DeploymentTarget>,
     pub stripe: Option<crate::stripe::StripeConfig>,
     #[serde(default)]
     pub traffic: TrafficConfig,
@@ -89,6 +91,7 @@ impl Config {
             && self.distributed_traffic == other.distributed_traffic
             && self.egress == other.egress
             && self.extensions == other.extensions
+            && self.deployments == other.deployments
             && self.stripe == other.stripe
             && self.traffic == other.traffic
             && self.models == other.models
@@ -113,6 +116,31 @@ impl Config {
             && (self.egress.is_none() || self.usage.is_none() || self.management.is_none())
         {
             return Err("extensions require egress, usage storage and management".into());
+        }
+        if !self.deployments.is_empty() {
+            let egress = self
+                .egress
+                .as_ref()
+                .ok_or("model deployments require upstream egress controls")?;
+            if self.management.is_none() {
+                return Err("model deployments require management".into());
+            }
+            for (id, target) in &self.deployments {
+                if !valid_id(id)
+                    || id.len() > 128
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+                {
+                    return Err("invalid model deployment identifier".into());
+                }
+                target
+                    .validate()
+                    .map_err(|error| format!("model deployment {id}: {error}"))?;
+                egress
+                    .check_url(&target.base_url()?)
+                    .map_err(|error| format!("model deployment {id}: {error}"))?;
+            }
         }
         if let Some(egress) = &self.egress {
             egress.validate()?;
