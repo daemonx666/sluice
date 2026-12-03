@@ -33,6 +33,7 @@ pub async fn upgrade(
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = caller.to_owned();
+    let issued = g.auth.issued_key_digest(&headers, None);
     if uri.query().is_some() {
         return reject(
             &mut audit,
@@ -51,7 +52,7 @@ pub async fn upgrade(
             let _token = token;
             tokio::select! {
                 _ = cancellation.cancelled() => {}
-                _ = open(client, g, audit) => {}
+                _ = open(client, g, audit, issued) => {}
             }
         });
     tagged(response, &id)
@@ -79,7 +80,12 @@ async fn send_error(socket: &mut WebSocket, rejection: Response) {
     let _ = timeout(FIRST, socket.send(Message::Text(body.to_string().into()))).await;
 }
 
-async fn open(mut client: WebSocket, g: Arc<Gateway>, mut audit: Audit) {
+async fn open(
+    mut client: WebSocket,
+    g: Arc<Gateway>,
+    mut audit: Audit,
+    issued: Option<crate::auth::IssuedKeyDigest>,
+) {
     let deadline = Instant::now() + FIRST * 2;
     let first = loop {
         match timeout_at(deadline, client.recv()).await {
@@ -189,7 +195,8 @@ async fn open(mut client: WebSocket, g: Arc<Gateway>, mut audit: Audit) {
         pinned: previous.as_ref(),
     };
     let result = {
-        let connect = realtime::connect_upstream(&g, &route, audit, Operation::Responses, deadline);
+        let connect =
+            realtime::connect_upstream(&g, &route, audit, Operation::Responses, deadline, issued);
         tokio::pin!(connect);
         loop {
             tokio::select! {
@@ -222,5 +229,13 @@ async fn open(mut client: WebSocket, g: Arc<Gateway>, mut audit: Audit) {
         store: g.response_store.clone(),
         previous,
     };
-    responses_ws_transport::relay(client, socket, audit, scope, first, &g.auth).await;
+    responses_ws_transport::relay(
+        client,
+        socket,
+        audit,
+        scope,
+        first,
+        g.auth.dispatcher(issued),
+    )
+    .await;
 }

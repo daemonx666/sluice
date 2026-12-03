@@ -375,3 +375,176 @@ byId("settings-form").addEventListener("submit", async (event) => {
 
 themes.addEventListener("change", theme);
 theme();
+
+// The browser session and the caller API key are independent credentials.
+let teamEpoch = 0;
+let teamActive = false;
+
+async function teamApi(path, { method = "GET", body } = {}) {
+  const response = await fetch(path, {
+    method, cache: "no-store", credentials: "same-origin",
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const error = new Error("请求失败，HTTP " + response.status + "。");
+    error.status = response.status;
+    throw error;
+  }
+  return response;
+}
+
+function clearNewKey() {
+  byId("new-key").hidden = true;
+  text("new-key-value", "");
+}
+
+function clearTeam() {
+  teamEpoch++;
+  teamActive = false;
+  clearNewKey();
+  byId("team-session").hidden = true;
+  byId("key-list").replaceChildren();
+  byId("key-caller").replaceChildren();
+  byId("key-create").reset();
+  text("team-identity", "");
+}
+
+async function loadTeamKeys(epoch) {
+  try {
+    const result = await (await teamApi("/v1/auth/keys")).json();
+    if (!teamActive || epoch !== teamEpoch) return;
+    const selected = byId("key-caller").value;
+    byId("key-caller").replaceChildren(...result.callers.map((caller) => option(caller)));
+    if (result.callers.includes(selected)) byId("key-caller").value = selected;
+    const rows = result.data.map((record) => {
+      const row = element("li");
+      const details = element("div");
+      details.append(element("strong", record.label), element("p", record.caller, "muted"));
+      const status = record.revoked_at ? "已撤销" : (record.expires_at && record.expires_at * 1000 <= Date.now() ? "已过期" : "有效");
+      details.append(element("p", status, "muted"));
+      row.append(details);
+      if (status === "有效") {
+        const button = element("button", "撤销");
+        button.type = "button";
+        button.dataset.keyId = record.id;
+        button.setAttribute("aria-label", "撤销 Key " + record.label);
+        row.append(button);
+      }
+      return row;
+    });
+    byId("key-list").replaceChildren(...rows);
+    byId("keys-empty").hidden = rows.length > 0;
+  } catch (error) {
+    if (teamActive && epoch === teamEpoch) text("team-result", error.message);
+  }
+}
+
+async function loadTeamSession() {
+  const epoch = ++teamEpoch;
+  try {
+    const info = await (await teamApi("/v1/auth/session")).json();
+    if (epoch !== teamEpoch) return;
+    teamActive = true;
+    byId("team-access").hidden = false;
+    byId("team-signin").hidden = true;
+    byId("team-session").hidden = false;
+    text("team-identity", info.team + " · " + info.member);
+    void loadTeamKeys(epoch);
+  } catch (error) {
+    if (epoch !== teamEpoch) return;
+    clearTeam();
+    if (error.status === 404) return;
+    byId("team-access").hidden = false;
+    byId("team-signin").hidden = false;
+    if (error.status !== 401) text("team-result", error.message);
+  }
+}
+
+byId("team-signin").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  const body = { team: byId("team-name").value.trim() };
+  const invitation = byId("team-invitation").value.trim();
+  if (invitation) body.invitation = invitation;
+  button.disabled = true;
+  text("team-result", "");
+  try {
+    const data = await (await teamApi("/v1/auth/oidc/start", { method: "POST", body })).json();
+    const url = new URL(data.authorization_url);
+    const loopback = url.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+    if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) || url.username || url.password || url.hash) throw new Error("登录地址无效。");
+    window.location.assign(url.href);
+  } catch (error) {
+    text("team-result", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("team-logout").addEventListener("click", async () => {
+  const button = byId("team-logout");
+  button.disabled = true;
+  try {
+    await teamApi("/v1/auth/logout", { method: "POST" });
+    clearTeam();
+    byId("team-signin").hidden = false;
+    byId("team-invitation").value = "";
+    text("team-result", "已退出团队账号。");
+  } catch (error) {
+    text("team-result", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("key-create").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const epoch = teamEpoch;
+  const button = event.submitter;
+  const body = { caller: byId("key-caller").value, label: byId("key-label").value.trim() };
+  if (byId("key-ttl").value) body.ttl_days = Number(byId("key-ttl").value);
+  button.disabled = true;
+  text("team-result", "");
+  clearNewKey();
+  try {
+    const result = await (await teamApi("/v1/auth/keys", { method: "POST", body })).json();
+    if (!teamActive || epoch !== teamEpoch) return;
+    text("new-key-value", result.key);
+    byId("new-key").hidden = false;
+    byId("key-label").value = "";
+    void loadTeamKeys(epoch);
+  } catch (error) {
+    if (teamActive && epoch === teamEpoch) text("team-result", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("key-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-key-id]");
+  if (!button) return;
+  const epoch = teamEpoch;
+  button.disabled = true;
+  try {
+    await teamApi("/v1/auth/keys/" + encodeURIComponent(button.dataset.keyId) + "/revoke", { method: "POST" });
+    if (teamActive && epoch === teamEpoch) {
+      text("team-result", "Key 已撤销。");
+      void loadTeamKeys(epoch);
+    }
+  } catch (error) {
+    if (teamActive && epoch === teamEpoch) text("team-result", error.message);
+    button.disabled = false;
+  }
+});
+byId("hide-key").addEventListener("click", clearNewKey);
+byId("use-key").addEventListener("click", () => {
+  const key = byId("new-key-value").textContent;
+  if (!key) return;
+  if (session) userSignedOut();
+  byId("api-key").value = key;
+  clearNewKey();
+  const form = byId("signin");
+  form.requestSubmit(form.querySelector('button[type="submit"]'));
+});
+void loadTeamSession();

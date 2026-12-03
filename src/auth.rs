@@ -1,6 +1,38 @@
 use crate::{config::Config, usage_store::Store};
 use axum::http::{HeaderMap, header::AUTHORIZATION};
-use std::env;
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const ISSUED_KEY_PREFIX: &str = "sluice_sk_";
+pub(crate) type IssuedKeyDigest = [u8; 32];
+
+pub(crate) fn secret_digest(secret: &str) -> IssuedKeyDigest {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+pub(crate) fn unix_seconds() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+pub(crate) struct DispatchAuth<'a> {
+    auth: &'a Auth,
+    issued: Option<IssuedKeyDigest>,
+}
+
+impl DispatchAuth<'_> {
+    pub async fn allows(&self, caller: &str) -> bool {
+        match self.issued {
+            Some(digest) => self.auth.resolve_issued(digest).await.as_deref() == Some(caller),
+            None => self.auth.allows(caller).await,
+        }
+    }
+}
 
 pub struct Auth {
     credentials: Vec<(String, String)>,
@@ -42,14 +74,14 @@ impl Auth {
     }
 
     pub fn configured_bearer(&self, headers: &HeaderMap) -> Option<&str> {
-        self.match_headers(headers, None)
+        self.identify_key(Self::header_key(headers, None)?)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
         self.credentials.iter().any(|(_, existing)| existing == key)
     }
 
-    fn match_headers(&self, headers: &HeaderMap, native: Option<&'static str>) -> Option<&str> {
+    fn header_key<'a>(headers: &'a HeaderMap, native: Option<&'static str>) -> Option<&'a str> {
         let mut bearer = headers.get_all(AUTHORIZATION).iter();
         let mut api_keys = native
             .into_iter()
@@ -68,7 +100,7 @@ impl Auth {
         if key.is_empty() || bearer.next().is_some() || api_keys.next().is_some() {
             return None;
         }
-        self.identify_key(key)
+        Some(key)
     }
 
     fn identify_key(&self, key: &str) -> Option<&str> {
@@ -78,7 +110,32 @@ impl Auth {
             .map(|(name, _)| name.as_str())
     }
 
-    pub async fn allows(&self, caller: &str) -> bool {
+    pub fn issued_key_digest(
+        &self,
+        headers: &HeaderMap,
+        native: Option<&'static str>,
+    ) -> Option<IssuedKeyDigest> {
+        let key = Self::header_key(headers, native)?;
+        if self.contains_key(key) {
+            return None;
+        }
+        issued_digest(key)
+    }
+
+    pub fn dispatcher(&self, issued: Option<IssuedKeyDigest>) -> DispatchAuth<'_> {
+        DispatchAuth { auth: self, issued }
+    }
+
+    async fn resolve_issued(&self, digest: IssuedKeyDigest) -> Option<String> {
+        self.identity
+            .as_ref()?
+            .resolve_issued_key(digest, unix_seconds()?)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn allows(&self, caller: &str) -> bool {
         match &self.identity {
             None => true,
             Some(store) => store.identity_allows(caller).await.unwrap_or(false),
@@ -90,8 +147,14 @@ impl Auth {
         headers: &HeaderMap,
         native: Option<&'static str>,
     ) -> Option<&str> {
-        let caller = self.match_headers(headers, native)?;
-        self.allows(caller).await.then_some(caller)
+        let key = Self::header_key(headers, native)?;
+        if let Some(caller) = self.identify_key(key) {
+            return self.allows(caller).await.then_some(caller);
+        }
+        let owned = self.resolve_issued(issued_digest(key)?).await?;
+        self.credentials
+            .iter()
+            .find_map(|(caller, _)| (caller == &owned).then_some(caller.as_str()))
     }
 
     pub async fn identify(&self, headers: &HeaderMap) -> Option<&str> {
@@ -99,10 +162,24 @@ impl Auth {
     }
 }
 
+fn issued_digest(key: &str) -> Option<IssuedKeyDigest> {
+    let token = key.strip_prefix(ISSUED_KEY_PREFIX)?;
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| secret_digest(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn issued_key_digest_requires_a_complete_managed_key() {
+        let key = format!("{ISSUED_KEY_PREFIX}{}", "a".repeat(64));
+        assert_eq!(issued_digest(&key), Some(secret_digest(&key)));
+        assert_eq!(issued_digest("sluice_sk_123"), None);
+        assert_eq!(issued_digest(&"a".repeat(64)), None);
+    }
 
     #[tokio::test]
     async fn identifies_bearer_and_rejects_other_credentials() {

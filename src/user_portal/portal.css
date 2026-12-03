@@ -159,3 +159,13 @@ form.paper button[type="submit"] { justify-self: start; }
 @media (max-width: 470px) {
   .wallet-balances { grid-template-columns: minmax(0, 1fr); }
 }
+
+.team-access { width: min(37rem, calc(100% - 2rem)); margin: 1rem auto 3rem; }
+.team-access form { display: grid; gap: .65rem; margin-block: 1rem; }
+.team-access form button[type="submit"] { justify-self: start; }
+.team-heading, .key-list li { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+.key-list { list-style: none; margin: 0; padding: 0; }
+.key-list li { border-bottom: 1px solid var(--line); padding-block: .7rem; overflow-wrap: anywhere; }
+.key-list li div { min-width: 0; }
+.new-key { border: 1px solid var(--accent); padding: 1rem; margin-block: 1rem; }
+.new-key pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin-block: .7rem; user-select: all; }

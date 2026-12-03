@@ -60,7 +60,7 @@ class UserPortal(unittest.TestCase):
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("console", lambda message: errors.append(message.text)
                 if message.type == "error" and "Failed to load resource" not in message.text else None)
-        page.goto(f"http://127.0.0.1:{self.port}/portal", wait_until="networkidle")
+        page.goto(f"http://127.0.0.1:{self.port}/portal", wait_until="domcontentloaded")
         expect(page.locator("#signin")).to_be_visible()
         return page, errors
 
@@ -74,6 +74,106 @@ class UserPortal(unittest.TestCase):
     def assert_no_saved_secret(self, page, secret):
         storage = page.evaluate("""() => JSON.stringify({local: {...localStorage}, session: {...sessionStorage}, cookies: document.cookie})""")
         self.assertNotIn(secret, storage)
+
+    def test_team_session_key_once_revoke_logout_and_legacy_login(self):
+        page, errors = self.browser()
+        state = {"session_status": 404, "records": [], "created": []}
+        def team_routes(route):
+            request = route.request
+            path = request.url.split("?", 1)[0].rsplit("/v1/auth", 1)[-1]
+            if path == "/session":
+                if state["session_status"] == 200:
+                    route.fulfill(status=200, json={"team": "alpha", "member": "alice", "expires_at": 4102444800})
+                else:
+                    route.fulfill(status=state["session_status"], json={"error": "unavailable"})
+            elif path == "/keys" and request.method == "GET":
+                route.fulfill(status=200, json={"callers": ["chat-owner"], "data": state["records"]})
+            elif path == "/keys" and request.method == "POST":
+                payload = request.post_data_json
+                state["created"].append(payload)
+                index = len(state["created"])
+                record = {"id": f"key-{index}", "caller": payload["caller"], "label": payload["label"],
+                          "created_at": 1700000000, "expires_at": 4102444800, "revoked_at": None}
+                state["records"].append(record)
+                route.fulfill(status=201, json={"key": f"sluice_sk_local_once_{index}", "record": record})
+            elif path.startswith("/keys/") and path.endswith("/revoke"):
+                identifier = path.split("/")[2]
+                next(record for record in state["records"] if record["id"] == identifier)["revoked_at"] = 1700000001
+                route.fulfill(status=204, body="")
+            elif path == "/logout":
+                state["session_status"] = 401
+                route.fulfill(status=204, body="")
+            else:
+                route.fulfill(status=404, json={"error": "not found"})
+        page.route("**/v1/auth/**", team_routes)
+        with page.expect_response("**/v1/auth/session") as pending:
+            page.reload(wait_until="domcontentloaded")
+        self.assertEqual(pending.value.status, 404)
+        expect(page.locator("#team-access")).not_to_be_visible()
+        expect(page.locator("#signin")).to_be_visible()
+        state["session_status"] = 401
+        with page.expect_response("**/v1/auth/session") as pending:
+            page.reload(wait_until="domcontentloaded")
+        self.assertEqual(pending.value.status, 401)
+        expect(page.locator("#team-signin")).to_be_visible()
+        expect(page.locator("#signin")).to_be_visible()
+        state["session_status"] = 200
+        with page.expect_response("**/v1/auth/session") as pending:
+            page.reload(wait_until="domcontentloaded")
+        self.assertEqual(pending.value.status, 200)
+        expect(page.locator("#team-session")).to_be_visible()
+        expect(page.locator("#team-identity")).to_have_text("alpha · alice")
+        expect(page.locator("#key-caller")).to_have_value("chat-owner")
+        page.locator("#key-caller").select_option("chat-owner")
+        page.locator("#key-label").fill("first")
+        page.locator("#key-ttl").fill("30")
+        with page.expect_response(lambda response: response.url.endswith("/v1/auth/keys") and response.request.method == "POST") as pending:
+            page.locator("#key-create").get_by_role("button", name="创建 Key").click()
+        self.assertEqual(pending.value.status, 201)
+        expect(page.locator("#new-key-value")).to_have_text("sluice_sk_local_once_1")
+        expect(page.locator("#api-key")).to_have_value("")
+        self.assertEqual(state["created"][0], {"caller": "chat-owner", "label": "first", "ttl_days": 30})
+        self.assert_no_saved_secret(page, "sluice_sk_local_once_1")
+        page.locator("#hide-key").click()
+        expect(page.locator("#new-key")).not_to_be_visible()
+        expect(page.locator("#new-key-value")).to_have_text("")
+        expect(page.locator("#key-list")).to_contain_text("first")
+        with page.expect_response(lambda response: response.url.endswith("/v1/auth/keys/key-1/revoke")) as pending:
+            page.locator('#key-list button[data-key-id="key-1"]').click()
+        self.assertEqual(pending.value.status, 204)
+        expect(page.locator("#key-list")).to_contain_text("已撤销")
+        page.locator("#key-label").fill("second")
+        with page.expect_response(lambda response: response.url.endswith("/v1/auth/keys") and response.request.method == "POST") as pending:
+            page.locator("#key-create").get_by_role("button", name="创建 Key").click()
+        self.assertEqual(pending.value.status, 201)
+        expect(page.locator("#new-key-value")).to_have_text("sluice_sk_local_once_2")
+        adopted = []
+        def simulate_issued_key(route):
+            request = route.request
+            original = request.headers.get("authorization")
+            if original == "Bearer sluice_sk_local_once_2":
+                adopted.append(original)
+                route.continue_(headers={**request.headers, "authorization": "Bearer " + CALLER_A})
+            else:
+                route.fallback()
+        page.route("**/v1/**", simulate_issued_key)
+        with page.expect_response("**/v1/marketplace") as pending:
+            page.locator("#use-key").click()
+        self.assertEqual(pending.value.status, 200)
+        self.assertTrue(adopted)
+        expect(page.locator("#model-list")).to_be_visible()
+        with page.expect_response(lambda response: response.url.endswith("/v1/auth/logout")) as pending:
+            page.locator("#team-logout").click()
+        self.assertEqual(pending.value.status, 204)
+        expect(page.locator("#team-session")).not_to_be_visible()
+        expect(page.locator("#team-signin")).to_be_visible()
+        expect(page.locator("#new-key-value")).to_have_text("")
+        self.assert_no_saved_secret(page, "sluice_sk_local_once_2")
+        page.locator("#signout").click()
+        expect(page.locator("#signin")).to_be_visible()
+        self.login(page, CALLER_A)
+        expect(page.locator("#model-list")).to_be_visible()
+        self.assertEqual(errors, [])
 
     def test_marketplace_playground_json_and_stream_with_local_upstream(self):
         page, errors = self.browser()
@@ -110,7 +210,7 @@ class UserPortal(unittest.TestCase):
         page.locator("#signout").click()
         expect(page.locator("#signin")).to_be_visible()
         self.assert_no_saved_secret(page, CALLER_A)
-        page.reload(wait_until="networkidle")
+        page.reload(wait_until="domcontentloaded")
         expect(page.locator("#api-key")).to_have_value("")
         self.assertEqual(errors, [])
 
@@ -138,7 +238,7 @@ class UserPortal(unittest.TestCase):
         status, _, raw = self.request("GET", "/v1/settings", key=CALLER_A)
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw), settings)
-        page.reload(wait_until="networkidle")
+        page.reload(wait_until="domcontentloaded")
         expect(page.locator("#api-key")).to_have_value("")
         self.login(page, CALLER_A)
         page.locator('[data-view="settings"]').click()

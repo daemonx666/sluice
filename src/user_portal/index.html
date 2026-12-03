@@ -24,6 +24,39 @@
       <p id="signin-result" class="notice" role="status"></p>
     </form>
 
+    <section id="team-access" class="team-access paper" aria-labelledby="team-title" hidden>
+      <h2 id="team-title">团队账号</h2>
+      <form id="team-signin" method="post" action="/v1/auth/oidc/start" aria-labelledby="team-title" hidden>
+        <label for="team-name">团队 ID</label>
+        <input id="team-name" name="team" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <label for="team-invitation">邀请码（可选）</label>
+        <input id="team-invitation" name="invitation" maxlength="256" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <button type="submit" class="primary">团队登录</button>
+      </form>
+      <div id="team-session" hidden>
+        <div class="team-heading"><p id="team-identity"></p><button id="team-logout" type="button">退出团队账号</button></div>
+        <form id="key-create" method="post" action="/v1/auth/keys" aria-labelledby="key-title">
+          <h3 id="key-title">创建 API Key</h3>
+          <label for="key-caller">调用方</label>
+          <select id="key-caller" name="caller" required></select>
+          <label for="key-label">名称</label>
+          <input id="key-label" name="label" required maxlength="128">
+          <label for="key-ttl">有效天数（可选）</label>
+          <input id="key-ttl" name="ttl_days" type="number" min="1" step="1" inputmode="numeric">
+          <button type="submit" class="primary">创建 Key</button>
+        </form>
+        <div id="new-key" class="new-key" hidden>
+          <p>请立即保存此 Key，离开后无法再次查看。</p>
+          <pre id="new-key-value" tabindex="0"></pre>
+          <div class="actions"><button id="use-key" type="button">用此 Key 进入门户</button><button id="hide-key" type="button">关闭</button></div>
+        </div>
+        <h3>我的 Key</h3>
+        <ul id="key-list" class="key-list"></ul>
+        <p id="keys-empty" class="muted" hidden>暂无 Key</p>
+      </div>
+      <p id="team-result" class="notice" role="status"></p>
+    </section>
+
     <div id="workspace" class="workspace" hidden>
       <nav aria-label="门户" class="navigation">
         <button data-view="market" type="button">模型广场</button>

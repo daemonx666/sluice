@@ -499,6 +499,9 @@ async fn forward(
     let Some(name) = g.auth.identify_with_header(req.headers(), key_header).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let dispatch = g
+        .auth
+        .dispatcher(g.auth.issued_key_digest(req.headers(), key_header));
     let anthropic_headers = (key_header == Some("x-api-key")).then(|| {
         (
             req.headers().get("anthropic-version").cloned(),
@@ -1078,7 +1081,7 @@ async fn forward(
                 "invalid_upstream_request",
             );
         };
-        if !g.auth.allows(name).await {
+        if !dispatch.allows(name).await {
             return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
         }
         match timeout_at(
@@ -1100,7 +1103,7 @@ async fn forward(
                 continue;
             }
         }
-        if !g.auth.allows(name).await {
+        if !dispatch.allows(name).await {
             return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
         }
         if !g.routing.dispatchable(&candidate) {
@@ -1145,7 +1148,7 @@ async fn forward(
                     );
                 }
             }
-            if !g.auth.allows(name).await {
+            if !dispatch.allows(name).await {
                 let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
                 return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
             }

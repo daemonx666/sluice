@@ -402,7 +402,19 @@ curl --fail-with-body --silent --show-error \
 
 Operator 通过 `POST /admin/v1/identity/teams/{team}/members/{member}/invitation` 为已有成员签发单次邀请，同一成员的新邀请替换尚未使用的旧邀请。邀请保留 24 小时。客户端向 `POST /v1/auth/oidc/start` 发送 JSON `{"team":"team-id","invitation":"签发的邀请"}`，然后在同一浏览器打开返回的 `authorization_url`。初次登录后，同一团队的后续登录可以只传 `team`。回调验证签名、发行方、受众及浏览器状态，并把会话 Cookie 写回浏览器。
 
-会话最长 8 小时。用 `GET /v1/auth/session` 查看当前成员，用 `POST /v1/auth/logout` 注销。团队或成员撤销后，会话查询立即拒绝访问。推理和现有门户功能继续用调用方 Key，成员会话供即将交付的团队自助功能使用。
+会话最长 8 小时。用 `GET /v1/auth/session` 查看当前成员，用 `POST /v1/auth/logout` 注销。团队或成员撤销后，会话查询立即拒绝访问。推理继续用调用方 Key。成员会话用于在门户创建和撤销自己的 Key。
+
+### 成员自助 Key
+
+在门户中登录团队后，可为已绑定到自己的调用方创建 Key。新 Key 沿用该调用方的模型权限、流控、预算和用量归属。明文仅在签发时返回，成员可以选择复制保存或用于当前门户会话。每枚 Key 默认有效 30 天，可以设置 1 到 90 天。撤销一枚 Key 保留同一调用方的其他 Key；撤销调用方、成员或团队会同时使所属 Key 失效。
+
+| 操作 | 端点 |
+| --- | --- |
+| 查询可用调用方和 Key | `GET /v1/auth/keys` |
+| 创建 Key | `POST /v1/auth/keys`，JSON 为 `{"caller":"team-app","label":"本地工具","ttl_days":30}` |
+| 撤销 Key | `POST /v1/auth/keys/{id}/revoke` |
+
+签发和撤销需要成员会话。列表优先显示仍有效的 Key，再显示最近的过期与撤销记录。Key 在退出门户后仍有效，直到到期或因所属权限被撤销。
 
 ## 用户门户
 

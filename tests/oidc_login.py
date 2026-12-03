@@ -20,6 +20,7 @@ except ImportError:
     hashes = padding = rsa = None
 
 import admin_api as fixture
+import usage_persistence as usage_fixture
 
 OPERATOR = fixture.OPERATOR
 CALLER = fixture.CALLER_A
@@ -113,6 +114,24 @@ class Issuer(BaseHTTPRequestHandler):
             signature = bytes([signature[0] ^ 1]) + signature[1:]
         token = signing.decode() + "." + b64(signature)
         self.reply(200, {"access_token": "local-oidc-access", "token_type": "Bearer", "expires_in": 300, "id_token": token})
+
+
+class NativeMessages(usage_fixture.Upstream):
+    def do_POST(self):
+        if self.path != "/v1/messages":
+            return super().do_POST()
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with self.server.lock:
+            self.server.calls.append((self.path, self.headers.get("x-api-key"), body))
+        result = {"id": "msg_local", "type": "message", "role": "assistant", "model": body["model"],
+                  "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                  "usage": {"input_tokens": 1, "output_tokens": 1}}
+        payload = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
 
 @unittest.skipIf(rsa is None, "install cryptography to generate local synthetic OIDC signatures")
@@ -333,6 +352,136 @@ redirect_uri = "http://127.0.0.1:{self.port}/v1/auth/oidc/callback"
             status, headers, _ = self.http("GET", callback.path + "?" + callback.query, cookie=wrong_cookie)
         self.assertGreaterEqual(status, 400)
         self.assertIsNone(self.cookie(headers, "sluice_session")[0])
+
+    def bind_caller(self, team, member, caller):
+        path = f"/admin/v1/identity/teams/{team}/members/{member}/keys/{caller}"
+        self.assertEqual(self.http("PUT", path, key=OPERATOR)[0], 204)
+
+    def issue_key(self, session, caller="a", label="local-key", ttl_days=None):
+        body = {"caller": caller, "label": label}
+        if ttl_days is not None:
+            body["ttl_days"] = ttl_days
+        status, _, raw = self.http("POST", "/v1/auth/keys", body, cookie=session)
+        self.assertEqual(status, 201, raw)
+        result = json.loads(raw)
+        self.assertTrue(result["key"].startswith("sluice_sk_"))
+        self.assertEqual((result["record"]["caller"], result["record"]["label"]), (caller, label))
+        self.assertGreater(result["record"]["expires_at"], result["record"]["created_at"])
+        self.assertIsNone(result["record"]["revoked_at"])
+        return result["key"], result["record"]
+
+    def key_list(self, session):
+        status, _, raw = self.http("GET", "/v1/auth/keys", cookie=session)
+        self.assertEqual(status, 200, raw)
+        return json.loads(raw), raw.decode()
+
+    def deny_dynamic_key(self, key):
+        before = len(self.server.calls)
+        status, _, _ = self.chat(key)
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.server.calls), before)
+
+    def native_message(self, key):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            payload = json.dumps({"model": "chat", "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]})
+            conn.request("POST", "/v1/messages", payload, {"x-api-key": key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            data = response.read()
+            return response.status, data
+        finally:
+            conn.close()
+
+    def test_self_service_key_bearer_native_independent_revoke_and_restart(self):
+        self.stop_process()
+        config = self.path.read_text().replace('protocols = ["chat_completions"]', 'protocols = ["chat_completions", "messages"]')
+        self.path.write_text(config)
+        self.server.RequestHandlerClass = NativeMessages
+        self.start_process()
+        session, _ = self.complete()
+        self.bind_caller("alpha", "alice", "a")
+        first, first_record = self.issue_key(session, label="first", ttl_days=1)
+        sibling, sibling_record = self.issue_key(session, label="second", ttl_days=90)
+        listing, raw = self.key_list(session)
+        self.assertIn("a", listing["callers"])
+        self.assertEqual({item["id"] for item in listing["data"]}, {first_record["id"], sibling_record["id"]})
+        self.assertNotIn(first, raw)
+        self.assertNotIn(sibling, raw)
+        self.assertEqual(self.chat(first)[0], 200)
+        status, raw = self.native_message(first)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self.server.calls[-1][0], "/v1/messages")
+        self.assertEqual(self.chat(sibling)[0], 200)
+        for invalid in (0, 91):
+            status, _, _ = self.http("POST", "/v1/auth/keys", {"caller": "a", "label": "bad", "ttl_days": invalid}, cookie=session)
+            self.assertEqual(status, 400)
+        path = "/v1/auth/keys/" + first_record["id"] + "/revoke"
+        self.assertEqual(self.http("POST", path, cookie=session)[0], 204)
+        self.deny_dynamic_key(first)
+        self.assertEqual(self.chat(sibling)[0], 200)
+        self.assertEqual(self.chat(CALLER)[0], 200)
+        self.stop_process()
+        self.start_process()
+        self.deny_dynamic_key(first)
+        self.assertEqual(self.chat(sibling)[0], 200)
+        self.assertEqual(self.chat(CALLER)[0], 200)
+        listing, raw = self.key_list(session)
+        self.assertNotIn(first, raw)
+        self.assertNotIn(sibling, raw)
+        self.assertIsNotNone(next(item for item in listing["data"] if item["id"] == first_record["id"])["revoked_at"])
+
+    def test_self_service_keys_cannot_cross_members_or_teams(self):
+        alice, _ = self.complete("alpha", "alice")
+        self.bind_caller("alpha", "alice", "a")
+        first, first_record = self.issue_key(alice)
+        self.issuer.subject = "local-subject-bob"
+        bob, _ = self.complete("beta", "bob")
+        self.bind_caller("beta", "bob", "b")
+        second, _ = self.issue_key(bob, caller="b")
+        listing, raw = self.key_list(bob)
+        self.assertNotIn("a", listing["callers"])
+        self.assertNotIn(first_record["id"], raw)
+        self.assertNotIn(first, raw)
+        self.assertNotIn(second, raw)
+        status, _, _ = self.http("POST", "/v1/auth/keys", {"caller": "a", "label": "foreign"}, cookie=bob)
+        self.assertIn(status, (403, 404))
+        status, _, _ = self.http("POST", "/v1/auth/keys/" + first_record["id"] + "/revoke", cookie=bob)
+        self.assertIn(status, (403, 404))
+        self.assertEqual(self.chat(first)[0], 200)
+        self.assertEqual(self.chat(second)[0], 200)
+
+    def test_parent_caller_and_member_revocations_disable_issued_children(self):
+        alice, _ = self.complete("alpha", "alice")
+        self.bind_caller("alpha", "alice", "a")
+        first, _ = self.issue_key(alice, label="first")
+        sibling, _ = self.issue_key(alice, label="second")
+        self.assertEqual(self.chat(first)[0], 200)
+        self.assertEqual(self.http("POST", "/admin/v1/identity/teams/alpha/members/alice/keys/a/revoke", key=OPERATOR)[0], 204)
+        self.deny_dynamic_key(first)
+        self.deny_dynamic_key(sibling)
+        self.deny_dynamic_key(CALLER)
+        self.issuer.subject = "local-subject-bob"
+        bob, _ = self.complete("alpha", "bob")
+        self.bind_caller("alpha", "bob", "b")
+        bob_key, _ = self.issue_key(bob, caller="b")
+        self.assertEqual(self.chat(bob_key)[0], 200)
+        self.assertEqual(self.http("POST", "/admin/v1/identity/teams/alpha/members/bob/revoke", key=OPERATOR)[0], 204)
+        self.deny_dynamic_key(bob_key)
+        self.stop_process()
+        self.start_process()
+        self.deny_dynamic_key(first)
+        self.deny_dynamic_key(bob_key)
+
+    def test_team_revocation_disables_issued_children(self):
+        session, _ = self.complete()
+        self.bind_caller("alpha", "alice", "a")
+        key, _ = self.issue_key(session)
+        self.assertEqual(self.chat(key)[0], 200)
+        self.assertEqual(self.http("POST", "/admin/v1/identity/teams/alpha/revoke", key=OPERATOR)[0], 204)
+        self.deny_dynamic_key(key)
+        self.stop_process()
+        self.start_process()
+        self.deny_dynamic_key(key)
 
     def test_revoked_team_invalidates_existing_session(self):
         session, _ = self.complete()

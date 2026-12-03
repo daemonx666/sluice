@@ -1,7 +1,8 @@
 use crate::{
     admin_http::{audit, authenticate, error, response},
+    auth::{secret_digest as digest, unix_seconds as now},
     gateway::Gateway,
-    usage_store::{IdentityError, VerifiedLogin, valid_identity_id},
+    usage_store::{IdentityError, LoginSession, Store, VerifiedLogin, valid_identity_id},
 };
 use axum::{
     Router,
@@ -13,11 +14,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tokio::time::timeout;
@@ -76,7 +76,7 @@ pub(crate) fn routes(router: Router<Arc<Gateway>>) -> Router<Arc<Gateway>> {
         .route("/v1/auth/logout", post(logout))
 }
 
-fn token() -> String {
+pub(crate) fn token() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -86,17 +86,6 @@ fn token() -> String {
 
 fn valid_token(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn digest(value: &str) -> [u8; 32] {
-    Sha256::digest(value.as_bytes()).into()
-}
-
-fn now() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|elapsed| elapsed.as_secs())
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -340,21 +329,49 @@ async fn callback(
     out
 }
 
+pub(crate) struct MemberSession<'a> {
+    pub store: &'a Store,
+    pub login: LoginSession,
+    pub digest: [u8; 32],
+    pub now: u64,
+}
+
+pub(crate) async fn member_session<'a>(
+    g: &'a Gateway,
+    headers: &HeaderMap,
+    id: &str,
+    write: bool,
+) -> Result<MemberSession<'a>, Box<Response>> {
+    let (Some(oidc), Some(store)) = (&g.oidc, &g.usage) else {
+        return Err(Box::new(disabled(id)));
+    };
+    if write && !same_origin(headers, oidc.redirect_uri()) {
+        return Err(Box::new(error(
+            id,
+            StatusCode::FORBIDDEN,
+            "invalid_login_origin",
+        )));
+    }
+    let value = cookie(headers, SESSION_COOKIE).ok_or_else(|| Box::new(login_denied(id)))?;
+    let digest = digest(value);
+    let now = now().ok_or_else(|| Box::new(unavailable(id)))?;
+    match timeout(IO_TIMEOUT, store.lookup_login_session(digest, now)).await {
+        Ok(Ok(Some(login))) => Ok(MemberSession {
+            store,
+            login,
+            digest,
+            now,
+        }),
+        Ok(Ok(None)) => Err(Box::new(login_denied(id))),
+        _ => Err(Box::new(unavailable(id))),
+    }
+}
+
 async fn session(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (Some(_), Some(store)) = (&g.oidc, &g.usage) else {
-        return disabled(&id);
-    };
-    let Some(value) = cookie(&headers, SESSION_COOKIE) else {
-        return login_denied(&id);
-    };
-    let Some(now) = now() else {
-        return unavailable(&id);
-    };
-    match timeout(IO_TIMEOUT, store.lookup_login_session(digest(value), now)).await {
-        Ok(Ok(Some(value))) => response(&id, StatusCode::OK, json!(value)),
-        Ok(Ok(None)) => login_denied(&id),
-        _ => unavailable(&id),
+    match member_session(&g, &headers, &id, false).await {
+        Ok(session) => response(&id, StatusCode::OK, json!(session.login)),
+        Err(err) => *err,
     }
 }
 
@@ -386,7 +403,7 @@ async fn logout(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     out
 }
 
-fn empty(id: &str, status: StatusCode) -> Response {
+pub(crate) fn empty(id: &str, status: StatusCode) -> Response {
     let mut out = Response::new(Body::empty());
     *out.status_mut() = status;
     out.headers_mut()

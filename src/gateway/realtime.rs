@@ -39,6 +39,7 @@ pub async fn upgrade(
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = caller.to_owned();
+    let issued = g.auth.issued_key_digest(&headers, None);
     let Some(alias) = requested_alias(uri.query()) else {
         return reject(
             &mut audit,
@@ -65,7 +66,7 @@ pub async fn upgrade(
         audit,
         candidate,
         profile,
-    } = match connect_upstream(&g, &route, audit, Operation::Realtime, deadline).await {
+    } = match connect_upstream(&g, &route, audit, Operation::Realtime, deadline, issued).await {
         Ok(connected) => connected,
         Err(response) => return *response,
     };
@@ -80,7 +81,7 @@ pub async fn upgrade(
                 let _token = token;
                 tokio::select! {
                     _ = cancellation.cancelled() => {}
-                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model, &g.auth) => {}
+                    _ = realtime_transport::relay(client, socket, audit, profile, alias, candidate.model, g.auth.dispatcher(issued)) => {}
                 }
             });
     tagged(response, &id)
@@ -99,7 +100,9 @@ pub(super) async fn connect_upstream(
     mut audit: Audit,
     operation: Operation,
     deadline: Instant,
+    issued: Option<crate::auth::IssuedKeyDigest>,
 ) -> Result<Connected, Box<Response>> {
+    let dispatch = g.auth.dispatcher(issued);
     if let Some(store) = &g.usage {
         match timeout_at(deadline, store.reserve()).await {
             Ok(Ok(permit)) => audit.reserve_usage(permit),
@@ -144,7 +147,7 @@ pub(super) async fn connect_upstream(
             )));
         };
         let first_deadline = deadline.min(Instant::now() + FIRST);
-        if !g.auth.allows(route.caller).await {
+        if !dispatch.allows(route.caller).await {
             return Err(Box::new(reject(
                 &mut audit,
                 StatusCode::UNAUTHORIZED,
@@ -170,7 +173,7 @@ pub(super) async fn connect_upstream(
                 continue;
             }
         }
-        if !g.auth.allows(route.caller).await {
+        if !dispatch.allows(route.caller).await {
             return Err(Box::new(reject(
                 &mut audit,
                 StatusCode::UNAUTHORIZED,
