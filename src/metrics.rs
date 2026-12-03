@@ -158,9 +158,60 @@ pub fn finish(
         .finish(protocol, status, elapsed_ms, first_ms, dispatched);
 }
 
-pub fn render() -> String {
+pub fn render(
+    accounts: &[crate::routing::AccountStatus],
+    cluster: Option<Result<crate::cluster::Snapshot, ()>>,
+) -> String {
     let snapshot = metrics().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    snapshot.render()
+    let mut out = snapshot.render();
+    let mut rejected = 0;
+    let mut exhausted = 0;
+    let mut unhealthy = 0;
+    for account in accounts {
+        match account.state {
+            "rejected" => rejected += 1,
+            "exhausted" => exhausted += 1,
+            "disabled" => {}
+            _ if matches!(
+                account.probe,
+                Some("temporary" | "rate_limited" | "quota_unavailable")
+            ) =>
+            {
+                unhealthy += 1;
+            }
+            _ => {}
+        }
+    }
+    out.push_str("# HELP sluice_upstream_accounts_problem Upstream accounts with a problem by reason.\n# TYPE sluice_upstream_accounts_problem gauge\n");
+    for (reason, count) in [
+        ("credential_rejected", rejected),
+        ("quota_exhausted", exhausted),
+        ("probe_unhealthy", unhealthy),
+    ] {
+        let _ = writeln!(
+            out,
+            "sluice_upstream_accounts_problem{{reason=\"{reason}\"}} {count}"
+        );
+    }
+    if let Some(cluster) = cluster {
+        out.push_str("# HELP sluice_cluster_state_available Whether cluster membership can be read.\n# TYPE sluice_cluster_state_available gauge\n");
+        let _ = writeln!(
+            out,
+            "sluice_cluster_state_available {}",
+            u8::from(cluster.is_ok())
+        );
+        if let Ok(cluster) = cluster {
+            out.push_str("# HELP sluice_cluster_active_nodes Cluster members with a current heartbeat.\n# TYPE sluice_cluster_active_nodes gauge\n");
+            let _ = writeln!(out, "sluice_cluster_active_nodes {}", cluster.nodes.len());
+            out.push_str("# HELP sluice_cluster_config_drift Whether active cluster members report different config revisions.\n# TYPE sluice_cluster_config_drift gauge\n");
+            let _ = writeln!(
+                out,
+                "sluice_cluster_config_drift {}",
+                u8::from(cluster.config_drift)
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -1,0 +1,12 @@
+route:
+  receiver: sluice-ops
+  group_by: [alertname, cluster, reason, instance]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: sluice-ops
+    webhook_configs:
+      - url: http://127.0.0.1:9085/sluice-alerts
+        send_resolved: true

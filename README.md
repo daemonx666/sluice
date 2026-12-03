@@ -224,9 +224,24 @@ key_env = "SLUICE_OBSERVER_KEY"
 | `POST /admin/v1/config/apply` | 使用同样的请求体应用上游账号变更 |
 | `POST /admin/v1/config/rollback` | 将当前 revision 作为 `{"revision":"…"}` 提交，恢复上次保存的配置 |
 
-启用跨实例流控后，各节点每 5 秒向同命名空间报送心跳和已应用配置指纹，30 秒无心跳的实例从活跃列表中失效。运维台会显示版本差异。指纹计算忽略本地监听地址、SQLite 路径和节点标识。Prometheus 可用 Viewer Key 抓取指标，标签只含协议和状态。[Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
+启用跨实例流控后，各节点每 5 秒向同命名空间报送心跳和已应用配置指纹，30 秒无心跳的实例从活跃列表中失效。运维台会显示版本差异。指纹计算忽略本地监听地址、SQLite 路径和节点标识。Prometheus 可用 Viewer Key 抓取指标，请求指标的标签只含协议和状态。[Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
 
 管理 API 在线修改上游账号配置。模型、调用方和监听地址等改动在预览中报告 `restart_required`。应用和回滚拒绝过时的 revision，成功后同时更新运行中账号池和磁盘，旧版配置写入同目录的 `.sluice-admin-rollback` 后缀文件。部署时应协调外部文件编辑与管理写入。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 不返回配置正文或秘密。
+
+### 节点与上游告警
+
+[Prometheus 抓取配置](examples/sluice-prometheus.yml)通过 Viewer Key 读取指标。将目标按共享 Redis 命名空间分配给独立的 `cluster` 标签，配置该集群预期运行的全部节点。账号异常按原因汇总，账号名及详情可通过授权运维台查询。
+
+[告警规则](examples/sluice-alerts.yml)检测节点抓取中断、Redis 状态不可读、配置漂移、活跃节点不足及账号异常。异常持续一分钟进入 firing，同一集群的相同故障按固定标签合并，恢复后解除。[Alertmanager 示例](examples/sluice-alertmanager.yml)向指定接收端发送触发与恢复通知，部署时替换为自己的告警接收端。告警保留时间、静默及重试由 Prometheus 和 Alertmanager 管理。
+
+```bash
+promtool check rules examples/sluice-alerts.yml
+promtool test rules tests/sluice_alert_rules.yml
+amtool check-config examples/sluice-alertmanager.yml
+python3 -B tests/alert_delivery.py
+```
+
+[Prometheus 告警规则](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/) · [Alertmanager 配置](https://prometheus.io/docs/alerting/latest/configuration/)
 
 ## 上游出网策略
 

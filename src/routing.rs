@@ -6,6 +6,7 @@ use crate::{
     routing_policy::{Choice, SessionKey, Sessions, weighted},
     traffic::{Admission, Limited, Traffic},
 };
+pub(crate) use lifecycle::AccountStatus;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

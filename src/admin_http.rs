@@ -277,6 +277,18 @@ pub async fn metrics(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respo
         Ok(actor) => actor,
         Err(error) => return error,
     };
+    let cluster = match &g.distributed_traffic {
+        Some(shared) => Some(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::cluster::Cluster::snapshot(Some(shared)),
+            )
+            .await
+            .unwrap_or(Err(())),
+        ),
+        None => None,
+    };
+    let accounts = g.routing.account_status();
     audit(&actor, "metrics", "success", &id);
     (
         [
@@ -290,7 +302,7 @@ pub async fn metrics(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respo
                 id.parse().expect("generated UUID"),
             ),
         ],
-        crate::metrics::render(),
+        crate::metrics::render(&accounts, cluster),
     )
         .into_response()
 }

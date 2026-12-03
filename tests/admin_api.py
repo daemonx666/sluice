@@ -138,6 +138,20 @@ key_env = "MANAGEMENT_OPERATOR_KEY"
         self.start_process()
         self.assert_live_account(ACCOUNT_A)
 
+    def test_metrics_without_distributed_traffic_omit_cluster_and_expose_fixed_zero_reasons(self):
+        self.assertEqual(self.admin("GET", "/admin/v1/metrics", key=None)[0], 401)
+        status, _, raw = self.admin("GET", "/admin/v1/metrics")
+        self.assertEqual(status, 200, raw)
+        metrics = raw.decode()
+        for name in ("sluice_cluster_state_available", "sluice_cluster_config_drift", "sluice_cluster_active_nodes"):
+            self.assertNotIn(name, metrics)
+        samples = [line for line in metrics.splitlines() if line.startswith("sluice_upstream_accounts_problem{")]
+        self.assertEqual(len(samples), 3)
+        for reason in ("credential_rejected", "quota_exhausted", "probe_unhealthy"):
+            self.assertIn('sluice_upstream_accounts_problem{reason="' + reason + '"} 0', samples)
+        for secret in (VIEWER, OPERATOR, CALLER_A, CALLER_B, ACCOUNT_A, ACCOUNT_B):
+            self.assertNotIn(secret, metrics)
+
     def test_management_audit_and_redaction(self):
         current = self.status(OPERATOR)["revision"]
         original = self.path.read_text()

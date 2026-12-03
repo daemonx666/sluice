@@ -3,6 +3,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -55,9 +56,9 @@ class MockUpstream(BaseHTTPRequestHandler):
             self.server.calls.append((self.path, self.headers.get("Authorization"), body))
             mode = self.server.mode
             action = self.server.actions.get(self.headers.get("Authorization"))
-        if action in ("upstream429", "account429"):
+        if action in ("upstream429", "account429", "unauthorized"):
             data = b'{"error":"local rate limit"}'
-            self.send_response(429)
+            self.send_response(401 if action == "unauthorized" else 429)
             self.send_header("Retry-After", "60")
             if action == "account429":
                 self.send_header("x-ratelimit-scope", "account")
@@ -289,6 +290,26 @@ streaming = true
         with self.server.lock:
             return list(self.server.calls)
 
+    def metrics(self, port):
+        status, _, raw = self.request(port, "GET", "/admin/v1/metrics", key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        return raw.decode()
+
+    def metric_value(self, text, name):
+        matches = re.findall(r"(?m)^" + re.escape(name) + r"\s+([0-9.]+)\s*$", text)
+        self.assertEqual(len(matches), 1, (name, text))
+        return float(matches[0])
+
+    def wait_metrics(self, port, expected):
+        deadline = time.monotonic() + 15
+        while True:
+            text = self.metrics(port)
+            if all(self.metric_value(text, name) == value for name, value in expected.items()):
+                return text
+            if time.monotonic() >= deadline:
+                self.fail("metrics did not converge: " + text)
+            time.sleep(0.05)
+
     def cluster(self, port):
         status, _, raw = self.request(port, "GET", "/admin/v1/cluster", key=VIEWER)
         self.assertEqual(status, 200, raw)
@@ -315,19 +336,27 @@ streaming = true
                 self.assertTrue(node["instance"])
                 self.assertTrue(node["revision"])
                 self.assertGreater(node["last_seen_unix_ms"], 0)
+        self.wait_metrics(self.ports[0], {"sluice_cluster_state_available": 1,
+                                          "sluice_cluster_config_drift": 0, "sluice_cluster_active_nodes": 2})
         changed = self.start_gateway("cluster-one", drift=True)
         snapshot = self.wait_cluster(self.ports[0], lambda value: len(value["nodes"]) == 3 and value["config_drift"])
         self.assertEqual(len({node["revision"] for node in snapshot["nodes"]}), 2)
+        self.wait_metrics(self.ports[0], {"sluice_cluster_state_available": 1,
+                                          "sluice_cluster_config_drift": 1, "sluice_cluster_active_nodes": 3})
         isolated = self.start_gateway("cluster-two")
         snapshot = self.wait_cluster(isolated, lambda value: len(value["nodes"]) == 1)
         self.assertFalse(snapshot["config_drift"])
         self.assertEqual(snapshot["nodes"][0]["node_id"], f"node-{isolated}")
+        self.wait_metrics(isolated, {"sluice_cluster_state_available": 1,
+                                     "sluice_cluster_config_drift": 0, "sluice_cluster_active_nodes": 1})
         self.assertEqual(len(self.cluster(self.ports[0])["nodes"]), 3)
         changed_index = next(index for index, proc in enumerate(self.procs) if proc.args and str(changed) in str(self.logs[index].name))
         self.procs[changed_index].terminate()
         self.procs[changed_index].wait(timeout=5)
         snapshot = self.wait_cluster(self.ports[0], lambda value: len(value["nodes"]) == 2 and not value["config_drift"])
         self.assertNotIn(f"node-{changed}", [node["node_id"] for node in snapshot["nodes"]])
+        self.wait_metrics(self.ports[0], {"sluice_cluster_state_available": 1,
+                                          "sluice_cluster_config_drift": 0, "sluice_cluster_active_nodes": 2})
 
     def test_viewer_metrics_show_aggregates_without_caller_secrets_or_request_id(self):
         port = self.ports[0]
@@ -421,6 +450,25 @@ streaming = true
         before = len(self.calls())
         self.assertEqual(self.chat(second, "probed-model")[0], 503)
         self.assertEqual(len(self.calls()), before)
+
+    def test_rejected_account_problem_gauge_uses_only_fixed_reason_labels(self):
+        port = self.ports[0]
+        before = self.metrics(port)
+        for reason in ("credential_rejected", "quota_exhausted", "probe_unhealthy"):
+            self.assertRegex(before, r'(?m)^sluice_upstream_accounts_problem\{reason="' + reason + r'"\}\s+0(?:\.0+)?\s*$')
+        self.server.actions["Bearer " + ACCOUNT] = "unauthorized"
+        status, _, raw = self.chat(port, "caller-model")
+        self.assertEqual(status, 200, raw)
+        metrics = self.metrics(port)
+        self.assertRegex(metrics, r'(?m)^sluice_upstream_accounts_problem\{reason="credential_rejected"\}\s+1(?:\.0+)?\s*$')
+        samples = [line for line in metrics.splitlines() if line.startswith("sluice_upstream_accounts_problem{")]
+        self.assertEqual(len(samples), 3)
+        self.assertEqual({re.search(r'reason="([^"]+)"', line).group(1) for line in samples},
+                         {"credential_rejected", "quota_exhausted", "probe_unhealthy"})
+        for line in samples:
+            self.assertRegex(line, r'^sluice_upstream_accounts_problem\{reason="(?:credential_rejected|quota_exhausted|probe_unhealthy)"\}\s+[0-9.]+$')
+            for secret in (CALLER, LIMITED, ACCOUNT, ACCOUNT_B, VIEWER):
+                self.assertNotIn(secret, line)
 
     def test_cross_instance_rate_limits_for_caller_model_and_account(self):
         for alias, key, scope in (("caller-model", LIMITED, "caller"), ("model-limit", CALLER, "model"),
@@ -536,6 +584,9 @@ streaming = true
                     break
                 time.sleep(0.05)
             self.assertEqual(status, 503)
+            metrics = self.wait_metrics(port, {"sluice_cluster_state_available": 0})
+            self.assertNotRegex(metrics, r"(?m)^sluice_cluster_config_drift(?:\{|\s)")
+            self.assertNotRegex(metrics, r"(?m)^sluice_cluster_active_nodes(?:\{|\s)")
             before = len(self.calls())
             status, _, raw = self.chat(port, "caller-model")
             self.assertEqual(status, 503, raw)

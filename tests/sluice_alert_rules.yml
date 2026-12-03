@@ -1,0 +1,132 @@
+rule_files:
+  - ../examples/sluice-alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  - name: pending firing recovery and cluster deduplication
+    interval: 30s
+    input_series:
+      - series: 'up{job="sluice",cluster="alpha",instance="a:8080"}'
+        values: '1 0 0 0 1 1'
+      - series: 'up{job="sluice",cluster="alpha",instance="b:8080"}'
+        values: '1 1 1 1 1 1'
+      - series: 'sluice_cluster_state_available{job="sluice",cluster="alpha",instance="a:8080"}'
+        values: '1 0 0 0 1 1'
+      - series: 'sluice_cluster_state_available{job="sluice",cluster="alpha",instance="b:8080"}'
+        values: '1 0 0 0 1 1'
+      - series: 'sluice_cluster_config_drift{job="sluice",cluster="alpha",instance="a:8080"}'
+        values: '0 1 1 1 0 0'
+      - series: 'sluice_cluster_config_drift{job="sluice",cluster="alpha",instance="b:8080"}'
+        values: '0 1 1 1 0 0'
+      - series: 'sluice_cluster_active_nodes{job="sluice",cluster="alpha",instance="a:8080"}'
+        values: '2 1 1 1 2 2'
+      - series: 'sluice_cluster_active_nodes{job="sluice",cluster="alpha",instance="b:8080"}'
+        values: '2 1 1 1 2 2'
+      - series: 'sluice_upstream_accounts_problem{job="sluice",cluster="alpha",instance="a:8080",reason="credential_rejected"}'
+        values: '0 2 2 2 0 0'
+      - series: 'sluice_upstream_accounts_problem{job="sluice",cluster="alpha",instance="b:8080",reason="credential_rejected"}'
+        values: '0 2 2 2 0 0'
+      - series: 'sluice_upstream_accounts_problem{job="sluice",cluster="alpha",instance="a:8080",reason="quota_exhausted"}'
+        values: '0 1 1 1 0 0'
+      - series: 'sluice_upstream_accounts_problem{job="sluice",cluster="alpha",instance="b:8080",reason="quota_exhausted"}'
+        values: '0 1 1 1 0 0'
+      - series: 'sluice_upstream_accounts_problem{job="sluice",cluster="alpha",instance="a:8080",reason="probe_unhealthy"}'
+        values: '0 1 1 1 0 0'
+      - series: 'sluice_upstream_accounts_problem{job="sluice",cluster="alpha",instance="b:8080",reason="probe_unhealthy"}'
+        values: '0 1 1 1 0 0'
+      - series: 'up{job="sluice",cluster="beta",instance="c:8080"}'
+        values: '1 1 1 1 1 1'
+      - series: 'sluice_cluster_active_nodes{job="sluice",cluster="beta",instance="c:8080"}'
+        values: '1 1 1 1 1 1'
+
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="SluiceClusterConfigDrift",alertstate="pending"}'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'ALERTS{alertname="SluiceClusterConfigDrift",alertstate="pending",job="sluice",cluster="alpha",severity="warning"}'
+            value: 1
+
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: SluiceInstanceDown
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: SluiceClusterConfigDrift
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: SluiceInstanceDown
+        exp_alerts:
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              instance: a:8080
+              severity: warning
+            exp_annotations:
+              summary: "Sluice instance is unavailable"
+      - eval_time: 90s
+        alertname: SluiceClusterStateUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              severity: warning
+            exp_annotations:
+              summary: "Sluice cluster state is unavailable"
+      - eval_time: 90s
+        alertname: SluiceClusterConfigDrift
+        exp_alerts:
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              severity: warning
+            exp_annotations:
+              summary: "Sluice cluster configuration differs between nodes"
+      - eval_time: 90s
+        alertname: SluiceClusterNodesMissing
+        exp_alerts:
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              severity: warning
+            exp_annotations:
+              summary: "Sluice cluster has fewer active nodes than configured targets"
+      - eval_time: 90s
+        alertname: SluiceUpstreamAccountProblem
+        exp_alerts:
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              reason: credential_rejected
+              severity: warning
+            exp_annotations:
+              summary: "Sluice upstream accounts need attention"
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              reason: quota_exhausted
+              severity: warning
+            exp_annotations:
+              summary: "Sluice upstream accounts need attention"
+          - exp_labels:
+              job: sluice
+              cluster: alpha
+              reason: probe_unhealthy
+              severity: warning
+            exp_annotations:
+              summary: "Sluice upstream accounts need attention"
+      - eval_time: 2m
+        alertname: SluiceInstanceDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: SluiceClusterStateUnavailable
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: SluiceClusterConfigDrift
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: SluiceClusterNodesMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: SluiceUpstreamAccountProblem
+        exp_alerts: []

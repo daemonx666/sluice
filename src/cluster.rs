@@ -21,8 +21,8 @@ pub struct Cluster {
 
 #[derive(Serialize)]
 pub struct Snapshot {
-    nodes: Vec<crate::distributed_traffic::ClusterNode>,
-    config_drift: bool,
+    pub(crate) nodes: Vec<crate::distributed_traffic::ClusterNode>,
+    pub(crate) config_drift: bool,
 }
 
 fn revision(source: &str) -> Result<String, String> {

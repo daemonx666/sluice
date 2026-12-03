@@ -1,0 +1,48 @@
+groups:
+  - name: sluice
+    interval: 30s
+    rules:
+      - alert: SluiceInstanceDown
+        expr: up{job="sluice"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sluice instance is unavailable"
+
+      - alert: SluiceClusterStateUnavailable
+        expr: min by (job, cluster) (sluice_cluster_state_available{job="sluice"}) == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sluice cluster state is unavailable"
+
+      - alert: SluiceClusterConfigDrift
+        expr: max by (job, cluster) (sluice_cluster_config_drift{job="sluice"}) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sluice cluster configuration differs between nodes"
+
+      # Each cluster must use the same static target set as its expected node set.
+      - alert: SluiceClusterNodesMissing
+        expr: |
+          max by (job, cluster) (sluice_cluster_active_nodes{job="sluice"})
+          < on (job, cluster) count by (job, cluster) (up{job="sluice"})
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sluice cluster has fewer active nodes than configured targets"
+
+      - alert: SluiceUpstreamAccountProblem
+        expr: |
+          max by (job, cluster, reason)
+            (sluice_upstream_accounts_problem{job="sluice",reason=~"credential_rejected|quota_exhausted|probe_unhealthy"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sluice upstream accounts need attention"
