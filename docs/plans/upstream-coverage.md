@@ -1,0 +1,28 @@
+# New API 与 Sub2API 功能对照
+
+基线为 [New API 5911c8cca](https://github.com/QuantumNous/new-api/tree/5911c8cca) 和 [Sub2API 667902572](https://github.com/Wei-Shaw/sub2api/tree/667902572)。本表按调用方和管理员要完成的工作合并功能。首版覆盖两者的部分团队网关能力；协议兼容、供应商覆盖和完整平台运营均有缺口。下表的「首版」是交付目标，实际验证以七阶段验收为准。
+
+| 统一能力 | New API 的入口或实现 | Sub2API 的入口或实现 | Sluice 首版覆盖及后续边界 |
+| --- | --- | --- | --- |
+| 发现模型、选择模型 | 模型列表、映射、模型供应商管理 | 模型列表、模型广场、复合分组白名单 | 部分。共用一个别名目录和调用方权限；价格展示、在线编辑后续。 |
+| 对话与工具调用 | Chat Completions、Responses、Claude、Gemini、协议转换 | Chat、Messages、Responses、Gemini、Codex/Antigravity 专用入口 | 部分。Chat JSON 与 SSE、工具和扩展字段走一套管线；Responses、Messages、Gemini 和转换后续。路径别名沿用相同处理器。 |
+| 实时长连接和上下文 | Realtime、Responses WebSocket | Realtime、Responses WebSocket、Gemini cachedContents、count_tokens 等 | 后续。按传输和协议扩展。 |
+| 多模态、向量及任务 | 图像、音频、向量、重排、视频和第三方异步任务插件 | 图片、视频、向量、异步生成与制品、厂商专用接口 | 后续。统一任务标识、轮询、取消、产物生命周期；同步与异步各走对应契约。 |
+| 供应商和认证适配 | 渠道适配器、多密钥、凭证刷新 | OAuth/API Key、各类订阅账号、账号导入和令牌生命周期 | 部分。OpenAI 兼容 HTTP 和管理员配置的 API Key；OAuth、云供应商签名、订阅刷新后续。 |
+| 路由、调度与容错 | 渠道组、优先级、权重、亲和与重试 | 复合组、粘性会话、账号调度、平台准入 | 部分。别名候选排序、上游内轮询、冷却与故障切换共用一份状态；权重、亲和、分布式调度后续。 |
+| 访问控制、资源配额 | API Token、用户组、令牌权限、限额 | API Key、用户组、模型白名单、并发/速率限制 | 部分。独立调用方 Key、模型权限；消费额度、用户/账号限流、并发配额后续。上游返回 429 的冷却独立于主动限流。 |
+| 用户身份与后台权限 | 注册登录、OAuth/OIDC、通行密钥、2FA、会话、RBAC | 注册登录、外部身份、TOTP、通行密钥、自定义管理 Key 和权限 | 后续。网关调用身份和用户后台登录分别建模。 |
+| 用量和定价 | 调用日志、消费统计、缓存/阶梯/倍率定价 | 用量明细、缓存计价、组价、成本和利润 | 部分。结构化请求日志、Token 用量；持久化查询、费率、账本和对账后续。 |
+| 钱包、支付及订阅 | 充值、支付渠道、兑换、套餐、订阅额度重置 | 订单、支付和 webhook、退款、套餐订阅、兑换与促销 | 后续。一份交易与权益模型，支付渠道分别适配。 |
+| 邀请、运营及用户自助 | 邀请返利、签到、公告、个人设置、钱包 | 邀请返利、推广、公告、通知、用户设置 | 后续。 |
+| 管理台、门户与交互 | Web 控制台、Playground、模型目录、设置 | 用户/运维控制台、模型广场、嵌入外部系统、设置 | 后续。首版靠配置文件和日志运维。 |
+| 渠道探测和运维 | 渠道测试、余额、模型发现/同步、Ollama/vLLM/SGLang、系统任务、节点心跳 | 账号/渠道监控、监控模板、定时探测、告警、运维详情 | 部分。健康检查、故障追踪和恢复日志；主动探测、告警、后台任务后续。 |
+| 安全、审计与出网 | 管理审计、过滤/脱敏/审核插件、渠道出网配置 | 风控、提示词审计、代理、TLS 指纹、错误透传与合规设置 | 部分。凭证隔离、网关错误和日志脱敏；业务审核、管理审计、代理策略后续。 |
+| 扩展、管理集成与部署 | JavaScript 插件上传/激活/回滚、任务原生路由、供应商插件、模型部署管理 | MCP/OAuth、管理集成、插件后台、数据管理和备份 | 后续。插件和外部管理接口按用途分别设计，避免为两个项目各造一套。 |
+| 分布式运维 | 多节点同步、DB lease 定时任务 | 数据库、缓存、并发调度与运维服务 | 后续。首版冷却及轮询按单实例设计。 |
+
+### 核查依据与限制
+
+- New API 对照[控制面](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/api-router.go)、[转发入口](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/relay-router.go)、[渠道](https://github.com/QuantumNous/new-api/blob/5911c8cca/router/channel-router.go)、[插件](https://github.com/QuantumNous/new-api/tree/5911c8cca/pluginkit)、[前端](https://github.com/QuantumNous/new-api/tree/5911c8cca/web/src/routes)、[后台任务](https://github.com/QuantumNous/new-api/blob/5911c8cca/main.go)。files、fine-tunes、image variations 等有占位路由，不能据此认定上游已实现。
+- Sub2API 对照[网关入口](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/gateway.go)、[管理接口](https://github.com/Wei-Shaw/sub2api/blob/667902572/backend/internal/server/routes/admin.go)、[认证、支付、MCP 与用户接口](https://github.com/Wei-Shaw/sub2api/tree/667902572/backend/internal/server/routes)、[后台服务](https://github.com/Wei-Shaw/sub2api/tree/667902572/backend/internal/service)、[前端](https://github.com/Wei-Shaw/sub2api/tree/667902572/frontend/src/views)。Codex 和 Antigravity 路径含专用行为，SystemOne 是额外协议；Seedance 有多个路径别名。Grok 语音在路由与说明文档间存在差异，需实测确认。这些不能仅靠增加 URL 别名覆盖。
+- [声明入口索引](upstream-route-index.md)记录固定版本中静态可定位的 HTTP 注册点，供后续逐项核查。动态插件、供应商参数、前端与后台任务按功能族盘点；具体供应商兼容性需要独立验收。相同意图可映射到同一能力，影响鉴权、协议、计量或调度的差异必须保留在适配层和验收用例中。
