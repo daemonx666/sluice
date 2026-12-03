@@ -16,6 +16,26 @@ fn default_api_base() -> String {
     "https://api.stripe.com/v1".into()
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+enum PaymentMethod {
+    Card,
+    Alipay,
+}
+
+impl PaymentMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Alipay => "alipay",
+        }
+    }
+}
+
+fn default_payment_methods() -> BTreeSet<PaymentMethod> {
+    BTreeSet::from([PaymentMethod::Card])
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StripeConfig {
@@ -24,6 +44,8 @@ pub struct StripeConfig {
     pub success_url: String,
     pub cancel_url: String,
     pub topups_micros: BTreeSet<u64>,
+    #[serde(default = "default_payment_methods")]
+    payment_methods: BTreeSet<PaymentMethod>,
     #[serde(default = "default_api_base")]
     pub api_base_url: String,
 }
@@ -62,6 +84,7 @@ impl StripeConfig {
             || !has_secret(&self.webhook_secret_env)
             || !valid_redirect(&self.success_url)
             || !valid_redirect(&self.cancel_url)
+            || self.payment_methods.is_empty()
             || self.topups_micros.is_empty()
             || self.topups_micros.iter().any(|amount| {
                 *amount == 0 || !amount.is_multiple_of(10_000) || *amount > i64::MAX as u64
@@ -104,6 +127,7 @@ pub struct Stripe {
     cancel_url: String,
     endpoint: Url,
     topups_micros: BTreeSet<u64>,
+    payment_methods: BTreeSet<PaymentMethod>,
     live_mode: bool,
 }
 
@@ -187,6 +211,7 @@ impl Stripe {
             cancel_url: config.cancel_url.clone(),
             endpoint: config.endpoint()?,
             topups_micros: config.topups_micros.clone(),
+            payment_methods: config.payment_methods.clone(),
             live_mode,
         })
     }
@@ -204,23 +229,27 @@ impl Stripe {
             return Err(());
         }
         let cents = (amount_micros / 10_000).to_string();
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("mode", "payment")
-            .append_pair("success_url", &self.success_url)
-            .append_pair("cancel_url", &self.cancel_url)
-            .append_pair("client_reference_id", order_id)
-            .append_pair("metadata[sluice_order]", order_id)
-            .append_pair("payment_method_types[0]", "card")
-            .append_pair("adaptive_pricing[enabled]", "false")
-            .append_pair("allow_promotion_codes", "false")
-            .append_pair("line_items[0][quantity]", "1")
-            .append_pair("line_items[0][price_data][currency]", "usd")
-            .append_pair("line_items[0][price_data][unit_amount]", &cents)
-            .append_pair(
-                "line_items[0][price_data][product_data][name]",
-                "Wallet credit",
-            )
-            .finish();
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            for (index, method) in self.payment_methods.iter().enumerate() {
+                form.append_pair(&format!("payment_method_types[{index}]"), method.as_str());
+            }
+            form.append_pair("mode", "payment")
+                .append_pair("success_url", &self.success_url)
+                .append_pair("cancel_url", &self.cancel_url)
+                .append_pair("client_reference_id", order_id)
+                .append_pair("metadata[sluice_order]", order_id)
+                .append_pair("adaptive_pricing[enabled]", "false")
+                .append_pair("allow_promotion_codes", "false")
+                .append_pair("line_items[0][quantity]", "1")
+                .append_pair("line_items[0][price_data][currency]", "usd")
+                .append_pair("line_items[0][price_data][unit_amount]", &cents)
+                .append_pair(
+                    "line_items[0][price_data][product_data][name]",
+                    "Wallet credit",
+                );
+            form.finish()
+        };
         let response = client
             .post(self.endpoint.clone())
             .bearer_auth(&self.api_key)
@@ -577,6 +606,7 @@ mod tests {
             success_url: "https://example.test/success".into(),
             cancel_url: "https://example.test/cancel".into(),
             endpoint: Url::parse("https://api.stripe.com/v1/checkout/sessions").unwrap(),
+            payment_methods: default_payment_methods(),
             topups_micros: [1_000_000].into_iter().collect(),
             live_mode: false,
         }
@@ -619,6 +649,7 @@ mod tests {
             webhook_secret_env: "WEBHOOK".into(),
             success_url: "https://example.test/ok".into(),
             cancel_url: "https://example.test/cancel".into(),
+            payment_methods: default_payment_methods(),
             topups_micros: [1_000_000].into_iter().collect(),
             api_base_url: "https://api.stripe.com/v1".into(),
         };
@@ -631,6 +662,8 @@ mod tests {
         ));
         assert!(!checkout_url("https://checkout.stripe.com.evil.test/path"));
         let mut invalid = config.clone();
+        invalid.payment_methods.clear();
+        assert!(invalid.validate(&|_| true).is_err());
         invalid.api_base_url = "https://evil.test/v1".into();
         assert!(invalid.endpoint().is_err());
     }

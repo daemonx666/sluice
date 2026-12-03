@@ -45,3 +45,5 @@ webhook_secret_env = "SLUICE_STRIPE_WEBHOOK_SECRET"
 success_url = "https://gateway.example.com/payment/success"
 cancel_url = "https://gateway.example.com/payment/cancel"
 topups_micros = [1000000, 5000000, 10000000]
+# Keep card as the default. Eligible US Stripe accounts can opt into ["card", "alipay"].
+payment_methods = ["card"]

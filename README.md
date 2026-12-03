@@ -407,6 +407,8 @@ curl --fail-with-body --silent --show-error \
 
 打开返回的 `checkout_url` 付款，用 `GET /v1/wallet/orders/{id}` 查看状态。重试创建订单时复用原金额及幂等键。成功返回页面仅用于导航，钱包入账由服务器验证过的 Stripe 事件驱动。将 Stripe 的 `checkout.session.completed`、`checkout.session.async_payment_succeeded` 和 `checkout.session.expired` 发送至 `POST /webhooks/stripe`，并注入与该端点匹配的签名密钥。启用出网策略时将 `api.stripe.com` 加入允许列表。[Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Webhook 签名校验](https://docs.stripe.com/webhooks/signature)
 
+默认支付方式为 `card`。符合 Stripe 支付宝资格且支持 USD 收款的美国商户可在 Stripe 控制台启用支付宝，再将 `payment_methods` 配置为 `["card", "alipay"]`。两种方式共用 USD 订单及同一个 Webhook。支付宝支持支付后 90 天内的异步全额或部分退款，钱包依据签名通知确认最终结果。[Stripe 支付宝说明](https://docs.stripe.com/payments/alipay)
+
 ### Stripe 退款
 
 Operator 使用已付款订单的 `SLUICE_ORDER_ID` 提交整分金额，退款可以分次办理，总额受原订单和钱包可用余额限制。调用方用量已经预留的金额不可用于退款。请求先在本地扣减钱包可用余额，Stripe 确认失败或取消时原额退回钱包。

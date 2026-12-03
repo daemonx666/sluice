@@ -89,6 +89,8 @@ cancel_url = "https://example.invalid/cancel"
 topups_micros = [1000000]
 api_base_url = "http://127.0.0.1:{self.stripe.server_address[1]}/v1"
 '''
+            if self._testMethodName == "test_alipay_checkout_requires_confirmed_payment":
+                config += 'payment_methods = ["card", "alipay"]\n'
             self.path.write_text(config)
             self.stripe_configured = True
         values = {"TEST_STRIPE_KEY": STRIPE_KEY, "TEST_STRIPE_WEBHOOK": WEBHOOK_SECRET}
@@ -160,6 +162,8 @@ api_base_url = "http://127.0.0.1:{self.stripe.server_address[1]}/v1"
         path, auth, idem, form = calls[0]
         self.assertEqual((path, auth), ("/v1/checkout/sessions", "Bearer " + STRIPE_KEY))
         self.assertIn(order["id"], idem)
+        self.assertEqual(form["payment_method_types[0]"], ["card"])
+        self.assertNotIn("payment_method_types[1]", form)
         self.assertEqual(form["line_items[0][price_data][unit_amount]"], ["100"])
         self.assertEqual(form["line_items[0][price_data][currency]"], ["usd"])
         self.assertEqual(form["client_reference_id"], [order["id"]])
@@ -189,6 +193,24 @@ api_base_url = "http://127.0.0.1:{self.stripe.server_address[1]}/v1"
         self.assertEqual(self.webhook(event)[0], 204)
         self.assert_wallet(1000000, 0, CALLER_A)
         self.assertEqual(json.loads(self.get_order(order["id"])[1])["state"], "paid")
+
+    def test_alipay_checkout_requires_confirmed_payment(self):
+        order = self.create_order()
+        form = self.stripe_calls()[0][3]
+        self.assertEqual(form["payment_method_types[0]"], ["card"])
+        self.assertEqual(form["payment_method_types[1]"], ["alipay"])
+        unpaid = self.event(order["id"], payment="unpaid", event_id="evt_unpaid")
+        self.assertEqual(self.webhook(unpaid)[0], 204)
+        failed = self.event(order["id"], kind="checkout.session.async_payment_failed",
+                            payment="unpaid", event_id="evt_failed")
+        self.assertEqual(self.webhook(failed)[0], 204)
+        self.assert_wallet(0, 0, CALLER_A)
+        paid = self.event(order["id"], kind="checkout.session.async_payment_succeeded",
+                          event_id="evt_alipay")
+        self.assertEqual(self.webhook(paid, signed=False)[0], 400)
+        self.assertEqual(self.webhook(paid)[0], 204)
+        self.assertEqual(self.webhook(paid)[0], 204)
+        self.assert_wallet(1000000, 0, CALLER_A)
 
     def test_two_callers_own_orders_and_expired_does_not_credit(self):
         first = self.create_order(idem="shared-key")
