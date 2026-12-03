@@ -1,0 +1,30 @@
+listen = "127.0.0.1:8787"
+
+[models]
+team-chat = [{ upstream = "primary", model = "example-chat" }]
+
+[upstreams.primary]
+base_url = "https://gateway.example/v1"
+[upstreams.primary.accounts]
+account-a = "SLUICE_PRIMARY_A"
+account-b = "SLUICE_PRIMARY_B"
+
+[callers.automation]
+key_env = "SLUICE_AUTOMATION_KEY"
+models = ["team-chat"]
+
+[traffic.callers.automation]
+requests_per_minute = 60
+max_concurrent = 4
+
+[traffic.models.team-chat]
+requests_per_minute = 240
+max_concurrent = 12
+
+[traffic.accounts.primary.account-a]
+requests_per_minute = 100
+max_concurrent = 5
+
+[traffic.accounts.primary.account-b]
+requests_per_minute = 100
+max_concurrent = 5

@@ -8,6 +8,7 @@ mod probe;
 mod routing;
 mod routing_policy;
 mod stream;
+mod traffic;
 
 use axum::{
     Router,

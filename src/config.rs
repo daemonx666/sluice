@@ -1,4 +1,6 @@
-use crate::{capabilities::Profile, credential::AccountSpec, probe::ProbeConfig};
+use crate::{
+    capabilities::Profile, credential::AccountSpec, probe::ProbeConfig, traffic::TrafficConfig,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -9,6 +11,8 @@ use url::Url;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    #[serde(default)]
+    pub traffic: TrafficConfig,
     pub models: BTreeMap<String, Vec<Target>>,
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default)]
@@ -60,6 +64,7 @@ fn valid_env_name(value: &str) -> bool {
 impl Config {
     pub fn same_non_account_config(&self, other: &Self) -> bool {
         self.listen == other.listen
+            && self.traffic == other.traffic
             && self.models == other.models
             && self.callers == other.callers
             && self.upstreams.len() == other.upstreams.len()
@@ -71,6 +76,7 @@ impl Config {
     }
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.traffic.validate(self)?;
         if self.models.is_empty() || self.upstreams.is_empty() {
             return Err("models and upstreams must both have entries".into());
         }

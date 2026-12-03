@@ -46,6 +46,24 @@ bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorizati
 - 探测间隔可设 1–86400 秒，单次最多 10 秒，全进程最多 16 个探测并发。429 遵循已有账号级/上游级退避。临时连接错误、服务端错误和探测端点权限不足会标记探测异常，同时保留最后确认的配额状态。模型探测成功但配额接口缺少权限时，记录 `quota_unavailable` 并保留模型发现结果。模型发现记录进日志，发布别名及调用方权限仍由管理员配置。
 - `account_probe` 记录结果和剩余配额，`models_discovered` 记录模型列表变更，`account_alert` 标记异常/恢复转换。可由日志平台订阅这些事件；`/healthz` 用于服务进程探活。
 
+## 团队流量控制
+
+可分别为调用方、公开模型别名和上游账号设置 `requests_per_minute` 与 `max_concurrent`。两个参数都是可选的正整数，省略某项即不限该项。示例把调用方 automation 的并发限制为 4，即使有两个上游账号，累计也只能同时服务 4 个该调用方的请求。[完整配置](examples/team-traffic.toml)
+
+| 配置表 | 作用范围 | 计数单位 |
+| --- | --- | --- |
+| `traffic.callers.<调用方>` | 同一调用方访问的全部模型 | 一次逻辑请求 |
+| `traffic.models.<别名>` | 使用该公开别名的全部调用方 | 一次逻辑请求 |
+| `traffic.accounts.<上游>.<账号>` | 所有走该上游账号的调用方和模型 | 一次获准的上游尝试 |
+
+流控适用于普通和流式 Chat Completions。模型目录、进程健康检查和后台账号探测独立运行。速率采用最近 60 秒的精确滑动窗口；并发从首次准入开始，覆盖凭证准备、上游响应及整个 SSE 流。取消、超时、错误和正常结束都会归还并发名额，已计入窗口的请求随时间到期。
+
+网关在发起上游调用前统一检查额度。三个维度都允许时才计数；本地拒绝不消耗其他维度的额度。账号已满时仍可选择符合能力、优先级和上下文约束的备用账号。已准入请求发生故障切换时，调用方和模型只计一次，旧账号的并发名额在尝试下一个账号前释放。
+
+本地拒绝立即返回 HTTP 429，响应含 `x-request-id`。查看 `error.scope` 可定位 caller、model 或 account；`error.code` 为 `local_rate_limit` 或 `local_concurrency_limit`。速率超限附带按秒向上取整的 `Retry-After`；并发名额的释放时间取决于在途请求。可通过日志 `traffic_rejected` 关联相同请求 ID。如果请求已经尝试过上游，备用账号又已满，网关返回 503，并记录备用账号的准入失败。
+
+计数按单实例保存在内存，重启后重新开始；修改流控策略需重启。账号策略绑定稳定的“上游 + 账号 ID”，可提前预设。SIGHUP 热增删、暂停和凭证轮换保留已有额度记录。
+
 ## 用量与排障
 
 业务响应带 `x-request-id`。服务向标准错误输出 JSON 日志。通过 `fields.request_id` 关联每条 `upstream_attempt` 和唯一的 `request_completed`；借助账号 ID、实际模型、失败原因和恢复时间定位切换。完成事件按调用方记录首包及总延迟、尝试数、上游报告的 token 用量。没有上报的计数按未知处理。流式用量取决于上游是否发送 usage 事件；可用时客户端可设置 `stream_options.include_usage`。
@@ -65,6 +83,7 @@ cargo test --locked --all-targets
 cargo build --locked
 python3 tests/gateway_e2e.py
 python3 tests/account_lifecycle.py
+python3 -B tests/traffic_control.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0

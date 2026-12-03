@@ -1,3 +1,4 @@
+use crate::traffic::Admission;
 use serde_json::Value;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -10,6 +11,7 @@ pub struct Audit {
     pub account: String,
     pub model: String,
     pub attempts: usize,
+    pub admission: Admission,
     started: Instant,
     first_ms: Option<u64>,
     prompt: Option<u64>,
@@ -28,6 +30,7 @@ impl Audit {
             account: String::new(),
             model: String::new(),
             attempts: 0,
+            admission: Admission::default(),
             started: Instant::now(),
             first_ms: None,
             prompt: None,
@@ -77,6 +80,7 @@ impl Audit {
             return;
         }
         self.finished = true;
+        self.admission = Admission::default();
         tracing::info!(event="request_completed", request_id=%self.id, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, account=%self.account, model=%self.model,
             attempts=self.attempts, status, outcome, first_byte_ms=self.first_ms,

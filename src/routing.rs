@@ -4,6 +4,7 @@ use crate::{
     config::Config,
     credential::Credential,
     routing_policy::{Choice, SessionKey, Sessions, weighted},
+    traffic::{Admission, Limited, Traffic},
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,7 @@ struct State {
     upstreams: BTreeMap<String, Upstream>,
     credits: BTreeMap<String, Vec<i64>>,
     sessions: Sessions,
+    traffic: Traffic,
 }
 
 pub struct Routing {
@@ -78,6 +80,7 @@ pub struct Routing {
 pub struct RouteRequest<'a> {
     pub config: &'a Config,
     pub alias: &'a str,
+    pub caller: &'a str,
     pub requirements: Requirements,
     pub session: Option<SessionKey>,
 }
@@ -88,11 +91,19 @@ pub enum NoRoute {
     ContextConflict,
     Unavailable,
     SessionCapacity,
+    Traffic(Limited),
 }
 
 pub struct Decision {
     pub candidate: Result<Candidate, NoRoute>,
     pub excluded: Vec<(usize, &'static str)>,
+}
+
+// When several alternate accounts are full, expose the earliest known release.
+fn remember_limit(slot: &mut Option<Limited>, limit: Limited) {
+    if slot.is_none_or(|previous| limit.retry_after < previous.retry_after) {
+        *slot = Some(limit);
+    }
 }
 
 impl Upstream {
@@ -103,11 +114,12 @@ impl Upstream {
         shared_context: bool,
         now: Instant,
         tried: &HashSet<(String, String)>,
+        mut has_capacity: impl FnMut(&str) -> bool,
     ) -> Result<(usize, bool), &'static str> {
         if self.cooldown.is_some_and(|c| c.active(now)) {
             return Err("upstream_cooling");
         }
-        let available = |index: usize| {
+        let mut available = |index: usize| {
             let account = &self.accounts[index];
             account.credential.is_some()
                 && !account.rejected
@@ -116,6 +128,7 @@ impl Upstream {
                 && !tried
                     .iter()
                     .any(|(upstream, id)| upstream == name && id == &account.name)
+                && has_capacity(&account.name)
         };
         if let Some(name) = bound {
             if let Some(index) = self.accounts.iter().position(|a| a.name == name)
@@ -179,14 +192,30 @@ impl Routing {
         }
         Ok(Self {
             state: Mutex::new(State {
+                traffic: Traffic::new(&config.traffic),
                 upstreams,
                 ..State::default()
             }),
         })
     }
 
-    pub fn next(&self, request: &RouteRequest, tried: &HashSet<(String, String)>) -> Decision {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn next(
+        &self,
+        request: &RouteRequest,
+        tried: &HashSet<(String, String)>,
+        admission: &mut Admission,
+    ) -> Decision {
+        admission.release_account();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        let mut traffic = state.traffic.transaction();
+        if let Err(limit) = traffic.check_request(request.caller, request.alias, admission) {
+            return Decision {
+                candidate: Err(NoRoute::Traffic(limit)),
+                excluded: Vec::new(),
+            };
+        }
+        let mut account_limit = None;
         let now = Instant::now();
         let targets = &request.config.models[request.alias];
         let mut denied = Vec::new();
@@ -233,14 +262,33 @@ impl Routing {
                 .as_ref()
                 .filter(|_| same_target)
                 .map(|b| b.account.as_str());
-            let (account, affinity_hit) =
-                match pool.choose_account(&target.upstream, bound, shared_context, now, tried) {
-                    Ok(selected) => selected,
-                    Err(reason) => {
-                        denied.push((index, reason));
-                        continue;
+            let mut blocked = None;
+            let selection = pool.choose_account(
+                &target.upstream,
+                bound,
+                shared_context,
+                now,
+                tried,
+                |account| {
+                    if let Err(limit) = traffic.check_account(&target.upstream, account) {
+                        remember_limit(&mut blocked, limit);
+                        return false;
                     }
-                };
+                    true
+                },
+            );
+            let (account, affinity_hit) = match selection {
+                Ok(selected) => selected,
+                Err(reason) => {
+                    if let Some(limit) = blocked {
+                        remember_limit(&mut account_limit, limit);
+                        denied.push((index, limit.code()));
+                    } else {
+                        denied.push((index, reason));
+                    }
+                    continue;
+                }
+            };
             let choice = Choice {
                 target: index,
                 account,
@@ -257,6 +305,8 @@ impl Routing {
                 NoRoute::Unsupported
             } else if !context_compatible {
                 NoRoute::ContextConflict
+            } else if let Some(limit) = account_limit {
+                NoRoute::Traffic(limit)
             } else {
                 NoRoute::Unavailable
             };
@@ -284,6 +334,13 @@ impl Routing {
         let candidate = account
             .candidate(&target.upstream, &pool.endpoint, &target.model)
             .expect("eligible account has credentials");
+        traffic.commit(
+            request.caller,
+            request.alias,
+            &candidate.upstream,
+            &candidate.account,
+            admission,
+        );
         if let Some(key) = &request.session {
             state
                 .sessions
@@ -382,6 +439,7 @@ accounts = { c = "unused" }
         RouteRequest {
             config,
             alias: "chat",
+            caller: "team",
             requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
             session: None,
         }
@@ -391,7 +449,7 @@ accounts = { c = "unused" }
     fn late_probe_cannot_clear_a_new_passive_rejection() {
         let (routing, config) = fixture();
         let selected = routing
-            .next(&plain(&config), &HashSet::new())
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
             .candidate
             .unwrap();
         let snapshot = routing.probe_candidates("first").remove(0);
@@ -406,7 +464,7 @@ accounts = { c = "unused" }
         assert!(!routing.probe_current(&snapshot));
         assert!(!routing.dispatchable(&selected));
         let alternate = routing
-            .next(&plain(&config), &HashSet::new())
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
             .candidate
             .unwrap();
         assert_ne!(alternate.account, selected.account);
@@ -439,18 +497,32 @@ accounts = { c = "unused" }
         let (routing, config) = fixture();
         let request = plain(&config);
         let tried = HashSet::new();
-        let a = routing.next(&request, &tried).candidate.unwrap();
-        let b = routing.next(&request, &tried).candidate.unwrap();
+        let a = routing
+            .next(&request, &tried, &mut Admission::default())
+            .candidate
+            .unwrap();
+        let b = routing
+            .next(&request, &tried, &mut Admission::default())
+            .candidate
+            .unwrap();
         assert_eq!((&*a.upstream, &*a.account, &*a.model), ("first", "a", "m1"));
         assert_eq!(b.account, "b");
         assert_eq!(a.endpoint, "https://first.example/v1/chat/completions");
         assert_eq!(
-            routing.next(&request, &tried).candidate.unwrap().account,
+            routing
+                .next(&request, &tried, &mut Admission::default())
+                .candidate
+                .unwrap()
+                .account,
             "a"
         );
         let tried = HashSet::from([("first".into(), "a".into()), ("first".into(), "b".into())]);
         assert_eq!(
-            routing.next(&request, &tried).candidate.unwrap().upstream,
+            routing
+                .next(&request, &tried, &mut Admission::default())
+                .candidate
+                .unwrap()
+                .upstream,
             "second"
         );
     }
@@ -460,24 +532,42 @@ accounts = { c = "unused" }
         let (routing, config) = fixture();
         let request = plain(&config);
         let tried = HashSet::new();
-        let a = routing.next(&request, &tried).candidate.unwrap();
+        let a = routing
+            .next(&request, &tried, &mut Admission::default())
+            .candidate
+            .unwrap();
         routing.backoff(&a, Scope::Account, None);
         routing.backoff(&a, Scope::Account, Some(Duration::ZERO));
-        let b = routing.next(&request, &tried).candidate.unwrap();
+        let b = routing
+            .next(&request, &tried, &mut Admission::default())
+            .candidate
+            .unwrap();
         assert_eq!(b.account, "b");
         routing.backoff(&b, Scope::Upstream, Some(Duration::from_secs(60)));
         routing.backoff(&b, Scope::Upstream, Some(Duration::ZERO));
-        let c = routing.next(&request, &tried).candidate.unwrap();
+        let c = routing
+            .next(&request, &tried, &mut Admission::default())
+            .candidate
+            .unwrap();
         assert_eq!(
             (&*c.upstream, &*c.account, &*c.model),
             ("second", "c", "m2")
         );
         routing.backoff(&c, Scope::Account, Some(Duration::ZERO));
         assert_eq!(
-            routing.next(&request, &tried).candidate.unwrap().account,
+            routing
+                .next(&request, &tried, &mut Admission::default())
+                .candidate
+                .unwrap()
+                .account,
             "c"
         );
         routing.backoff(&c, Scope::Upstream, None);
-        assert!(routing.next(&request, &tried).candidate.is_err());
+        assert!(
+            routing
+                .next(&request, &tried, &mut Admission::default())
+                .candidate
+                .is_err()
+        );
     }
 }

@@ -147,7 +147,7 @@ class CredentialAdapters(unittest.TestCase):
         finally:
             conn.close()
 
-    def start(self, mode, token_file=None):
+    def start(self, mode, token_file=None, traffic=""):
         self.state["mode"] = mode
         upstream = self.server.server_address[1]
         if mode == "oauth":
@@ -166,7 +166,7 @@ key_env = "ADAPTER_CALLER"
 models = ["chat"]
 '''
         config_path = Path(self.temp.name) / "sluice.toml"
-        config_path.write_text(config)
+        config_path.write_text(config + traffic)
         env = dict(os.environ, SLUICE_CONFIG=str(config_path), ADAPTER_CALLER=CALLER, ADAPTER_REFRESH=REFRESH,
                    ADAPTER_AWS_ACCESS=AWS_ACCESS, ADAPTER_AWS_SECRET=AWS_SECRET, ADAPTER_AWS_SESSION=AWS_SESSION)
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
@@ -226,6 +226,19 @@ models = ["chat"]
             self.assertEqual(len(self.state["refreshes"]), 2)
             self.assertEqual(self.state["refreshes"][1]["refresh_token"], [ROTATED])
             self.assertEqual(self.state["chats"][-1][1]["authorization"], "Bearer " + ACCESS + "2")
+
+    def test_local_account_limit_precedes_oauth_refresh_and_chat(self):
+        self.state["reject_chats"] = 1
+        self.start("oauth", traffic='[traffic.accounts.primary.a]\nrequests_per_minute = 1\n')
+        # The provider's first 401 invalidates the cached token. Another admitted
+        # attempt would need both a refresh and a chat call.
+        self.assertEqual(self.chat()[0], 503)
+        status, raw = self.chat()
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "account")
+        with self.state["lock"]:
+            self.assertEqual(len(self.state["refreshes"]), 1)
+            self.assertEqual(len(self.state["chats"]), 1)
 
     def test_oauth_repeated_rejection_disables_account(self):
         self.state["reject_chats"] = 2

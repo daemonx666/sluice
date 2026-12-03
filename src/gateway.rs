@@ -6,6 +6,7 @@ use crate::{
     routing::{NoRoute, RouteRequest, Routing, Scope},
     routing_policy::SessionKey,
     stream,
+    traffic::Limited,
 };
 use axum::{
     Json,
@@ -70,6 +71,35 @@ fn reject(audit: &mut Audit, status: StatusCode, code: &'static str) -> Response
     };
     let body = Json(json!({"error":{"message":code,"type":kind,"code":code,"param":null}}));
     tagged((status, body).into_response(), &audit.id)
+}
+
+fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
+    tracing::info!(event="traffic_rejected", request_id=%audit.id, caller=%audit.caller, alias=%audit.alias,
+        scope=limit.scope, kind=limit.kind, attempts=audit.attempts, retry_after=limit.retry_after);
+    if audit.attempts > 0 {
+        // A previously admitted attempt already failed. Do not label that whole request
+        // as a locally rejected request, or encourage a client to replay it as one.
+        return reject(
+            audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_available_upstream",
+        );
+    }
+    let code = limit.code();
+    audit.finish(429, code);
+    let error = Json(
+        json!({"error":{"message":code,"type":"rate_limit_error","code":code,"scope":limit.scope,"param":null}}),
+    );
+    let mut response = tagged(
+        (StatusCode::TOO_MANY_REQUESTS, error).into_response(),
+        &audit.id,
+    );
+    if let Some(seconds) = limit.retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, seconds.into());
+    }
+    response
 }
 
 pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
@@ -151,6 +181,7 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let route = RouteRequest {
         config: &g.config,
         alias: &alias,
+        caller: name,
         requirements: Requirements::chat(&input, streaming),
         session: session_id
             .as_deref()
@@ -161,7 +192,7 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         if Instant::now() >= deadline {
             return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
         }
-        let decision = g.routing.next(&route, &tried);
+        let decision = g.routing.next(&route, &tried, &mut audit.admission);
         for (index, reason) in decision.excluded {
             let target = &g.config.models[&alias][index];
             tracing::info!(event="route_excluded", request_id=%audit.id, caller=name, alias=%alias,
@@ -171,6 +202,7 @@ pub async fn chat(State(g): State<Arc<Gateway>>, req: Request) -> Response {
             Ok(candidate) => candidate,
             Err(error) => {
                 let (status, code) = match error {
+                    NoRoute::Traffic(limit) => return traffic_rejection(&mut audit, limit),
                     NoRoute::Unsupported => {
                         (StatusCode::BAD_REQUEST, "unsupported_model_capabilities")
                     }

@@ -64,6 +64,17 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
+            if state["stream_end"] == "observe_pre_first_cancel":
+                state["received"].set()
+                readable, _, _ = select.select([self.connection], [], [], 5)
+                if readable:
+                    try:
+                        if not self.connection.recv(1, socket.MSG_PEEK):
+                            state["disconnected"].set()
+                    except ConnectionResetError:
+                        state["disconnected"].set()
+                self.close_connection = True
+                return
             if state["stream_end"] == "delay":
                 state["release"].wait(15)
                 self.close_connection = True
@@ -107,6 +118,7 @@ class GatewayFixture(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.state = {"lock": threading.Lock(), "calls": [], "headers": [], "actions": {},
                       "first_sent": threading.Event(), "release": threading.Event(), "disconnected": threading.Event(),
+                      "received": threading.Event(),
                       "stream_end": "done", "retry_after": 60}
         self.server = MockServer(("127.0.0.1", 0), MockHandler)
         self.server.daemon_threads = True
