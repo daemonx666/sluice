@@ -1,4 +1,5 @@
 """Local native moderation acceptance; optional official OpenAI SDK test."""
+import copy
 import http.client
 import json
 import os
@@ -36,8 +37,14 @@ class ModerationUpstream(BaseHTTPRequestHandler):
                    {"flagged": True, "categories": {CATEGORY: True}, "category_scores": {CATEGORY: 0.9}}]
         if malformed:
             results = [{"flagged": "yes", "categories": {}}]
-        response = {"id": "mod-local", "model": body["model"], "results": results}
-        if self.path == "/v1/chat/completions":
+        response = {"id": "mod-local", "model": body.get("model"), "results": results}
+        if self.path.endswith(("/input_tokens", "/count_tokens")):
+            response = {"input_tokens": 3}
+        elif self.path.endswith(":countTokens"):
+            response = {"totalTokens": 3}
+        elif self.path.endswith("/count-tokens"):
+            response = {"inputTokens": 3}
+        elif self.path == "/v1/chat/completions":
             response = {"id": "chat-local", "model": body["model"], "object": "chat.completion",
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ack"},
                                      "finish_reason": "stop"}]}
@@ -70,6 +77,7 @@ text = [{{ upstream = "provider", model = "text-real" }}]
 vision = [{{ upstream = "provider", model = "text-real" }}, {{ upstream = "provider", model = "omni-real" }}]
 limited = [{{ upstream = "provider", model = "omni-real" }}]
 chat = [{{ upstream = "provider", model = "chat-real" }}]
+cross = [{{ upstream = "provider", model = "cross-real" }}]
 [upstreams.provider]
 base_url = "http://127.0.0.1:{upstream}/v1"
 [upstreams.provider.accounts]
@@ -87,9 +95,12 @@ streaming = false
 [upstreams.provider.models.chat-real]
 protocols = ["chat_completions"]
 inputs = ["text"]
+[upstreams.provider.models.cross-real]
+protocols = ["responses", "messages", "gemini", "bedrock_converse"]
+inputs = ["text"]
 [callers.full]
 key_env = "MODERATION_CALLER"
-models = ["omni-moderation-latest", "text", "vision", "limited", "chat"]
+models = ["omni-moderation-latest", "text", "vision", "limited", "chat", "cross"]
 [callers.unique]
 key_env = "MODERATION_UNIQUE"
 models = ["text"]
@@ -101,7 +112,13 @@ requests_per_minute = 1
 [chat_request_policy.chat]
 blocked_literals = ["blocked-example"]
 redacted_literals = ["private-prefix", "prefix-42"]
+[chat_request_policy.cross]
+protocols = ["responses", "messages", "gemini", "bedrock_converse"]
+blocked_literals = ["blocked-example"]
+redacted_literals = ["private-prefix"]
 ''')
+        if self._testMethodName == "test_cross_protocol_count_requests_screen_text_before_dispatch":
+            path.write_text(path.read_text().replace("[chat_request_policy.", "[request_policy."))
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), MODERATION_ACCOUNT=ACCOUNT, MODERATION_CALLER=CALLER,
@@ -193,6 +210,47 @@ redacted_literals = ["private-prefix", "prefix-42"]
         self.assertIn(headers["x-request-id"], text)
         self.assertNotIn("private-prefix", text)
         self.assertNotIn("blocked-example", text)
+
+    def test_cross_protocol_count_requests_screen_text_before_dispatch(self):
+        secret = "before private-prefix after"
+        cases = [
+            ("/v1/responses/input_tokens", {"model": "cross", "input": secret},
+             ("input",), {"input_tokens": 3}),
+            ("/v1/messages/count_tokens", {"model": "cross", "system": [{"type": "text", "text": secret}],
+                                           "messages": [{"role": "user", "content": "hello"}]},
+             ("system", 0, "text"), {"input_tokens": 3}),
+            ("/v1beta/models/cross:countTokens", {"contents": [{"role": "user", "parts": [{"text": secret}]}]},
+             ("contents", 0, "parts", 0, "text"), {"totalTokens": 3}),
+            ("/v1/bedrock/count-tokens", {"model": "cross", "input": {"converse": {
+                "system": [{"text": "hello"}], "messages": [{"role": "user", "content": [
+                    {"guardContent": {"text": {"text": secret}}}]}]}}},
+             ("input", "converse", "messages", 0, "content", 0, "guardContent", "text", "text"), {"inputTokens": 3}),
+        ]
+        for path, body, keys, expected in cases:
+            with self.subTest(path=path):
+                blocked = copy.deepcopy(body)
+                field = blocked
+                for key in keys[:-1]:
+                    field = field[key]
+                field[keys[-1]] = "blocked-example"
+                count = len(self.calls())
+                status, _, raw = self.request("POST", path, blocked)
+                self.assertEqual(status, 403, raw)
+                self.assertEqual(len(self.calls()), count)
+                status, _, raw = self.request("POST", path, body)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(json.loads(raw), expected)
+                self.assertEqual(len(self.calls()), count + 1)
+                forwarded = self.calls()[-1][2]
+                for key in keys:
+                    forwarded = forwarded[key]
+                self.assertEqual(forwarded, "before [REDACTED] after")
+        self.log.flush()
+        self.log.seek(0)
+        log = self.log.read()
+        self.assertIn("request_policy_redacted", log)
+        self.assertNotIn("private-prefix", log)
+        self.assertNotIn("blocked-example", log)
 
     def test_default_alias_and_unique_fallback_preserve_response_and_redact_audit(self):
         body = {"input": [PROMPT, "another input"]}

@@ -543,17 +543,18 @@ curl --fail-with-body --silent --show-error \
 
 返回上游的类别、分数和命中标记。结构化日志 `moderation_summary` 通过 `request_id` 关联请求，只含调用方、公开别名、审核数量和命中数量。审核请求作为独立接口运行，沿用流控，并按 OpenAI 审核接口规则免收推理费。
 
-### Chat 文本审核与脱敏
+### 请求文本审核与脱敏
 
-可按公开模型别名为 `POST /v1/chat/completions` 启用本地规则。
+可按公开模型别名启用本地规则。原有 `chat_request_policy` 配置继续生效，省略 `protocols` 时只作用于 Chat Completions。以下示例在一个同时支持多个 HTTP 协议的别名上启用规则。
 
 ```toml
-[chat_request_policy.public-chat]
+[request_policy.public-chat]
+protocols = ["chat_completions", "responses", "messages", "gemini", "bedrock_converse"]
 blocked_literals = ["内部保密标识"]
 redacted_literals = ["固定敏感字段"]
 ```
 
-规则匹配消息的字符串内容和多模态 `text` 块，区分大小写。命中阻断规则返回 403。命中脱敏规则的原文在出站前替换为 `[REDACTED]`，审计记录请求 ID、别名和替换计数。规则逐段匹配文本，请求文本累计上限为 64 KiB。
+规则逐段匹配本次 HTTP 请求的消息文本和各协议对应的系统指令，区分大小写。相应的计数、HTTP 流式生成和 Gemini 缓存写入共用规则。命中阻断规则返回 403。脱敏命中的原文在出站前替换为 `[REDACTED]`。审计记录请求 ID、别名、协议和替换计数。规则累计处理最多 64 KiB 文本。此批覆盖随请求发送的明文文本。
 
 ## HTTP 扩展
 

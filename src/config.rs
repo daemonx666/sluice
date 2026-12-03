@@ -21,7 +21,7 @@ pub struct Config {
     pub portal_announcement_embed_origins: std::collections::BTreeSet<String>,
     pub oidc: Option<crate::oidc::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
-    #[serde(default)]
+    #[serde(default, alias = "request_policy")]
     pub chat_request_policy: BTreeMap<String, crate::chat_request_policy::Policy>,
     #[serde(default)]
     pub provider_bill_feeds: BTreeMap<String, crate::provider_bill_feeds::FeedSpec>,

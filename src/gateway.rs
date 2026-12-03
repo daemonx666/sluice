@@ -1035,33 +1035,44 @@ async fn forward(
             "invalid_operation_input",
         );
     }
-    if operation == Operation::Chat
-        && let Some(policy) = g.config.chat_request_policy.get(&alias)
+    if let Some(policy) = g.config.chat_request_policy.get(&alias)
+        && policy.applies_to(operation)
     {
         use crate::chat_request_policy::Rejection;
-        let redacted = match policy.apply(&mut input) {
+        let chat = operation == Operation::Chat;
+        let redacted = match policy.apply(operation, &mut input) {
             Ok(count) => count,
-            Err(Rejection::Invalid) => {
-                return reject(
-                    &mut audit,
-                    StatusCode::BAD_REQUEST,
-                    "invalid_chat_policy_input",
-                );
-            }
-            Err(Rejection::TooLarge) => {
-                return reject(
-                    &mut audit,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "chat_policy_text_too_large",
-                );
-            }
-            Err(Rejection::Blocked) => {
-                return reject(&mut audit, StatusCode::FORBIDDEN, "chat_policy_blocked");
+            Err(rejection) => {
+                let (status, reason) = match (rejection, chat) {
+                    (Rejection::Invalid, true) => {
+                        (StatusCode::BAD_REQUEST, "invalid_chat_policy_input")
+                    }
+                    (Rejection::Invalid, false) => {
+                        (StatusCode::BAD_REQUEST, "invalid_request_policy_input")
+                    }
+                    (Rejection::TooLarge, true) => {
+                        (StatusCode::PAYLOAD_TOO_LARGE, "chat_policy_text_too_large")
+                    }
+                    (Rejection::TooLarge, false) => (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request_policy_text_too_large",
+                    ),
+                    (Rejection::Blocked, true) => (StatusCode::FORBIDDEN, "chat_policy_blocked"),
+                    (Rejection::Blocked, false) => {
+                        (StatusCode::FORBIDDEN, "request_policy_blocked")
+                    }
+                };
+                return reject(&mut audit, status, reason);
             }
         };
         if redacted > 0 {
-            tracing::info!(event = "chat_policy_redacted", request_id = %audit.id,
-                caller = %audit.caller, alias = %audit.alias, redacted);
+            let event = if chat {
+                "chat_policy_redacted"
+            } else {
+                "request_policy_redacted"
+            };
+            tracing::info!(event, request_id = %audit.id, caller = %audit.caller, alias = %audit.alias,
+                protocol = operation.protocol().name(), redacted);
         }
     }
     let cache_update_mask = if operation == Operation::GeminiCacheUpdate {
