@@ -33,6 +33,7 @@ mod pricing;
 mod probe;
 mod prompt_cache;
 mod protocol;
+mod provider_bills_http;
 mod realtime_transport;
 mod referral_http;
 mod response_context;
@@ -255,7 +256,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let app = identity_http::routes(app);
     let app = oidc_http::routes(app);
     let app = member_keys_http::routes(app);
-    let app = team_members_http::routes(app).with_state(state);
+    let app = team_members_http::routes(app);
+    let app = provider_bills_http::routes(app).with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;

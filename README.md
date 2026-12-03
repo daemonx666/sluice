@@ -191,6 +191,32 @@ tiers = [
 
 模型广场返回默认适用的销售价，另用 `upstream_pricing` 列出当前调用方团队有差异的路由价格。当前规则适用于已有的按 Token 计价 HTTP 请求。
 
+### 供应商账单对账
+
+Operator 可自动化调用 `POST /admin/v1/provider-bills` 导入标准化的供应商账单。Viewer 可通过 `GET /admin/v1/provider-bills` 查询账单，或通过 `GET /admin/v1/provider-bills/{id}` 查看每条成本差异。金额使用账单币种的整数微单位，贷项可以使用负数。
+
+```json
+{
+  "upstream": "primary",
+  "reference": "statement-example-01",
+  "currency": "USD",
+  "lines": [
+    {
+      "id": "item-01",
+      "request_id": "53f99f30-0071-47f0-a6bd-0ced98405abe",
+      "attempt_index": 1,
+      "actual_micros": 120
+    },
+    {
+      "id": "item-02",
+      "actual_micros": 48
+    }
+  ]
+}
+```
+
+匹配使用存档的请求 ID、尝试编号及上游标识；缺少关联时保留账单行供复核。对账区分金额一致、金额差异、缺少估算、上游不符、币种不符和未匹配。相同上游、账单引用及内容可重复提交；每次尝试在同一上游只计入一个归一化账单行。调用方扣款继续使用现有销售账本。
+
 ### 日预算与对账
 
 日预算按调用方、币种和 UTC 日期维护。启用预算的调用方可访问 `GET /v1/usage/budget`，查看当日已结金额、跨日未结占用以及当前上限。
