@@ -952,6 +952,35 @@ async fn forward(
             "invalid_operation_input",
         );
     }
+    if operation == Operation::Chat
+        && let Some(policy) = g.config.chat_request_policy.get(&alias)
+    {
+        use crate::chat_request_policy::Rejection;
+        let redacted = match policy.apply(&mut input) {
+            Ok(count) => count,
+            Err(Rejection::Invalid) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_chat_policy_input",
+                );
+            }
+            Err(Rejection::TooLarge) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "chat_policy_text_too_large",
+                );
+            }
+            Err(Rejection::Blocked) => {
+                return reject(&mut audit, StatusCode::FORBIDDEN, "chat_policy_blocked");
+            }
+        };
+        if redacted > 0 {
+            tracing::info!(event = "chat_policy_redacted", request_id = %audit.id,
+                caller = %audit.caller, alias = %audit.alias, redacted);
+        }
+    }
     let cache_update_mask = if operation == Operation::GeminiCacheUpdate {
         let Some(mask) = gemini_cache::update_mask(query.as_deref(), &input) else {
             return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_cache_query");
@@ -1758,6 +1787,13 @@ async fn reserve_caller_budget(
     let Some(usage) = g.config.usage.as_ref() else {
         return Ok(());
     };
+    if usage.pause_billable {
+        return Err(Box::new(reject(
+            audit,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_circuit_open",
+        )));
+    }
     let Some(policy) = usage
         .budget
         .as_ref()

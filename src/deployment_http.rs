@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, env, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
 const MAX_BODY: usize = 4096;
@@ -19,10 +19,23 @@ const NORMAL_TIMEOUT: Duration = Duration::from_secs(20);
 const PULL_TIMEOUT: Duration = Duration::from_secs(300);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Engine {
+    #[default]
+    Ollama,
+    Vllm,
+    Sglang,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentTarget {
     pub base_url: String,
+    #[serde(default)]
+    engine: Engine,
+    #[serde(default)]
+    key_env: Option<String>,
     #[serde(default)]
     pub managed_models: BTreeSet<String>,
 }
@@ -39,8 +52,22 @@ fn valid_model(value: &str) -> bool {
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
 impl DeploymentTarget {
-    pub fn validate(&self) -> Result<(), String> {
-        self.base_url()?;
+    pub fn validate(&self, has_secret: &impl Fn(&str) -> bool) -> Result<(), String> {
+        let url = self.base_url()?;
+        if self.key_env.as_ref().is_some_and(|env| {
+            url.scheme() != "https" && !crate::oidc::secure_url(&url)
+                || env.is_empty()
+                || env.len() > 255
+                || !env
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || !has_secret(env)
+        }) {
+            return Err("invalid deployment credential configuration".into());
+        }
+        if self.engine != Engine::Ollama && !self.managed_models.is_empty() {
+            return Err("managed_models requires an Ollama deployment".into());
+        }
         if self.managed_models.len() > 1024
             || self.managed_models.iter().any(|model| !valid_model(model))
         {
@@ -75,21 +102,37 @@ impl DeploymentTarget {
         }
         Ok(url)
     }
+
+    fn authenticated(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ()> {
+        if let Some(name) = &self.key_env {
+            let key = env::var(name).map_err(|_| ())?;
+            if key.is_empty()
+                || key.len() > 8192
+                || !key.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+            {
+                return Err(());
+            }
+            return Ok(request.bearer_auth(key));
+        }
+        Ok(request)
+    }
 }
+
 fn endpoint(target: &DeploymentTarget, action: &str) -> Option<reqwest::Url> {
     let mut url = target.base_url().ok()?;
-    let part = match action {
-        "models" => "tags",
-        "running" => "ps",
-        "pull" => "pull",
-        "load" | "unload" => "generate",
+    let parts: &[&str] = match (target.engine, action) {
+        (Engine::Ollama, "models") => &["api", "tags"],
+        (Engine::Ollama, "running") => &["api", "ps"],
+        (Engine::Ollama, "pull") => &["api", "pull"],
+        (Engine::Ollama, "load" | "unload") => &["api", "generate"],
+        (Engine::Vllm | Engine::Sglang, "models") => &["v1", "models"],
+        (Engine::Vllm | Engine::Sglang, "health") => &["health"],
         _ => return None,
     };
-    {
-        let mut segments = url.path_segments_mut().ok()?;
-        segments.pop_if_empty();
-        segments.extend(["api", part]);
-    }
+    url.path_segments_mut().ok()?.pop_if_empty().extend(parts);
     Some(url)
 }
 fn fail(
@@ -118,7 +161,13 @@ pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response
         .config
         .deployments
         .iter()
-        .map(|(id, target)| json!({"id":id,"managed_models":target.managed_models}))
+        .map(|(id, target)| {
+            let mut row = json!({"id":id,"managed_models":target.managed_models});
+            if target.engine != Engine::Ollama {
+                row["engine"] = json!(target.engine);
+            }
+            row
+        })
         .collect();
     audit(&actor, "deployment_list", "success", &id);
     response(&id, StatusCode::OK, json!({"data":data}))
@@ -134,7 +183,7 @@ pub async fn get(
         Ok(value) => value,
         Err(response) => return response,
     };
-    if !matches!(action.as_str(), "models" | "running") {
+    if !matches!(action.as_str(), "models" | "running" | "health") {
         return fail(
             &id,
             &actor,
@@ -157,8 +206,8 @@ pub async fn get(
             &id,
             &actor,
             "deployment_read",
-            StatusCode::BAD_GATEWAY,
-            "deployment_invalid_url",
+            StatusCode::NOT_IMPLEMENTED,
+            "deployment_action_unsupported",
         );
     };
     if !g.permits_upstream(&url) {
@@ -171,8 +220,27 @@ pub async fn get(
         );
     }
     let deadline = Instant::now() + NORMAL_TIMEOUT;
-    let request = g.client.get(url);
-    let result = timeout_at(deadline, exchange(request)).await;
+    let Ok(request) = target.authenticated(g.client.get(url)) else {
+        return fail(
+            &id,
+            &actor,
+            "deployment_read",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deployment_credential_unavailable",
+        );
+    };
+    let result = timeout_at(deadline, async {
+        if action == "health" {
+            let upstream = request.send().await.map_err(|_| ())?;
+            return upstream
+                .status()
+                .is_success()
+                .then(|| json!({"healthy":true}))
+                .ok_or(());
+        }
+        exchange(request).await
+    })
+    .await;
     match result {
         Ok(Ok(value)) => {
             audit(&actor, "deployment_read", "success", &id);
@@ -217,6 +285,15 @@ pub async fn post(
             "deployment_not_found",
         );
     };
+    if target.engine != Engine::Ollama {
+        return fail(
+            &id,
+            &actor,
+            "deployment_modify",
+            StatusCode::NOT_IMPLEMENTED,
+            "deployment_action_unsupported",
+        );
+    }
     if req.uri().query().is_some() {
         return fail(
             &id,
@@ -312,7 +389,16 @@ pub async fn post(
         "unload" => json!({"model":input.model,"prompt":"","stream":false,"keep_alive":0}),
         _ => unreachable!(),
     };
-    let result = timeout_at(deadline, exchange(g.client.post(url).json(&payload))).await;
+    let Ok(request) = target.authenticated(g.client.post(url).json(&payload)) else {
+        return fail(
+            &id,
+            &actor,
+            "deployment_modify",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deployment_credential_unavailable",
+        );
+    };
+    let result = timeout_at(deadline, exchange(request)).await;
     match result {
         Ok(Ok(value)) => {
             audit(&actor, "deployment_modify", "success", &id);
@@ -356,9 +442,11 @@ mod tests {
     fn validates_targets_and_prefix_paths() {
         let target = DeploymentTarget {
             base_url: "https://example.test/prefix".into(),
+            engine: Engine::Ollama,
+            key_env: None,
             managed_models: ["qwen2.5:7b".into()].into(),
         };
-        assert!(target.validate().is_ok());
+        assert!(target.validate(&|_| true).is_ok());
         assert_eq!(
             endpoint(&target, "models").unwrap().path(),
             "/prefix/api/tags"
@@ -376,8 +464,10 @@ mod tests {
             let invalid = DeploymentTarget {
                 base_url: url.into(),
                 managed_models: target.managed_models.clone(),
+                engine: Engine::Ollama,
+                key_env: None,
             };
-            assert!(invalid.validate().is_err());
+            assert!(invalid.validate(&|_| true).is_err());
         }
     }
 }

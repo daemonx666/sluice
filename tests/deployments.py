@@ -1,5 +1,6 @@
 """Local managed model deployment HTTP acceptance; no real model service."""
 import json
+import os
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +28,14 @@ class ModelServer(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.endswith("/health"):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         result = {"models": [{"name": "gemma4"}]} if self.command == "GET" else {"status": "success"}
+        if self.path.endswith("/v1/models"):
+            result = {"object": "list", "data": [{"id": "gemma4", "object": "model"}]}
         data = json.dumps(result).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -76,9 +84,25 @@ allow_http = true
 base_url = "http://127.0.0.1:{self.model_server.server_address[1]}"
 managed_models = ["gemma4"]
 '''
+            if self._testMethodName == "test_serving_engines_models_health_and_no_mutations":
+                for engine in ("vllm", "sglang"):
+                    config += f'''
+[deployments.{engine}]
+engine = "{engine}"
+base_url = "http://127.0.0.1:{self.model_server.server_address[1]}/{engine}"
+key_env = "TEST_DEPLOYMENT_ENGINE_KEY"
+'''
             self.path.write_text(config)
             self.deployments_configured = True
-        fixture.AdminAPI.start_process(self)
+        original = os.environ.get("TEST_DEPLOYMENT_ENGINE_KEY")
+        os.environ["TEST_DEPLOYMENT_ENGINE_KEY"] = "dedicated-deployment-key"
+        try:
+            fixture.AdminAPI.start_process(self)
+        finally:
+            if original is None:
+                os.environ.pop("TEST_DEPLOYMENT_ENGINE_KEY", None)
+            else:
+                os.environ["TEST_DEPLOYMENT_ENGINE_KEY"] = original
 
     def calls(self):
         with self.model_server.lock:
@@ -102,6 +126,29 @@ managed_models = ["gemma4"]
             self.assertEqual(self.calls()[-1][:2], ("GET", path))
         self.assertEqual(self.request("GET", f"{BASE}/missing/models", key=VIEWER)[0], 404)
         self.assertEqual(len(self.calls()), 2)
+
+    def test_serving_engines_models_health_and_no_mutations(self):
+        status, _, raw = self.request("GET", BASE, key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual({row.get("engine") for row in json.loads(raw)["data"]}, {None, "vllm", "sglang"})
+        for engine in ("vllm", "sglang"):
+            for action in ("pull", "load", "unload"):
+                self.assertEqual(self.action(action, deployment=engine)[0], 501)
+            self.assertEqual(self.request("GET", f"{BASE}/{engine}/models", key=CALLER)[0], 401)
+        self.assertEqual(self.calls(), [])
+        for engine in ("vllm", "sglang"):
+            status, _, raw = self.request("GET", f"{BASE}/{engine}/models", key=VIEWER)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw)["result"]["data"][0]["id"], "gemma4")
+            status, _, raw = self.request("GET", f"{BASE}/{engine}/health", key=VIEWER)
+            self.assertEqual(status, 200, raw)
+            self.assertTrue(json.loads(raw)["result"]["healthy"])
+        self.assertEqual([call[:2] for call in self.calls()],
+                         [("GET", "/vllm/v1/models"), ("GET", "/vllm/health"),
+                          ("GET", "/sglang/v1/models"), ("GET", "/sglang/health")])
+        for _, _, headers, _ in self.calls():
+            received = {name.lower(): value for name, value in headers.items()}
+            self.assertEqual(received["authorization"], "Bearer dedicated-deployment-key")
 
     def test_operator_pull_load_unload_and_no_credential_forwarding(self):
         expected = [("pull", "/api/pull", {"model": "gemma4", "stream": False}),

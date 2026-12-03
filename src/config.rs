@@ -18,6 +18,8 @@ pub struct Config {
     pub oidc: Option<crate::oidc::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
     #[serde(default)]
+    pub chat_request_policy: BTreeMap<String, crate::chat_request_policy::Policy>,
+    #[serde(default)]
     pub provider_bill_feeds: BTreeMap<String, crate::provider_bill_feeds::FeedSpec>,
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
@@ -103,6 +105,7 @@ impl Config {
             && self.management == other.management
             && self.oidc == other.oidc
             && self.usage == other.usage
+            && self.chat_request_policy == other.chat_request_policy
             && self.provider_bill_feeds == other.provider_bill_feeds
             && self.response_store == other.response_store
             && self.media_jobs == other.media_jobs
@@ -152,6 +155,12 @@ impl Config {
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
         self.traffic.validate(self)?;
+        for (alias, policy) in &self.chat_request_policy {
+            if !self.models.contains_key(alias) {
+                return Err("chat request policy requires a known alias".into());
+            }
+            policy.validate()?;
+        }
         if let Some(distributed) = &self.distributed_traffic {
             distributed.validate()?;
             if !has_secret(&distributed.url_env) {
@@ -181,7 +190,7 @@ impl Config {
                     return Err("invalid model deployment identifier".into());
                 }
                 target
-                    .validate()
+                    .validate(&has_secret)
                     .map_err(|error| format!("model deployment {id}: {error}"))?;
                 egress
                     .check_url(&target.base_url()?)

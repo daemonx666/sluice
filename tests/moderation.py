@@ -37,6 +37,10 @@ class ModerationUpstream(BaseHTTPRequestHandler):
         if malformed:
             results = [{"flagged": "yes", "categories": {}}]
         response = {"id": "mod-local", "model": body["model"], "results": results}
+        if self.path == "/v1/chat/completions":
+            response = {"id": "chat-local", "model": body["model"], "object": "chat.completion",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ack"},
+                                     "finish_reason": "stop"}]}
         data = json.dumps(response).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -65,6 +69,7 @@ omni-moderation-latest = [{{ upstream = "provider", model = "omni-real" }}]
 text = [{{ upstream = "provider", model = "text-real" }}]
 vision = [{{ upstream = "provider", model = "text-real" }}, {{ upstream = "provider", model = "omni-real" }}]
 limited = [{{ upstream = "provider", model = "omni-real" }}]
+chat = [{{ upstream = "provider", model = "chat-real" }}]
 [upstreams.provider]
 base_url = "http://127.0.0.1:{upstream}/v1"
 [upstreams.provider.accounts]
@@ -79,9 +84,12 @@ protocols = ["moderations"]
 inputs = ["text"]
 tools = false
 streaming = false
+[upstreams.provider.models.chat-real]
+protocols = ["chat_completions"]
+inputs = ["text"]
 [callers.full]
 key_env = "MODERATION_CALLER"
-models = ["omni-moderation-latest", "text", "vision", "limited"]
+models = ["omni-moderation-latest", "text", "vision", "limited", "chat"]
 [callers.unique]
 key_env = "MODERATION_UNIQUE"
 models = ["text"]
@@ -90,6 +98,9 @@ key_env = "MODERATION_AMBIGUOUS"
 models = ["text", "vision"]
 [traffic.models.limited]
 requests_per_minute = 1
+[chat_request_policy.chat]
+blocked_literals = ["blocked-example"]
+redacted_literals = ["private-prefix", "prefix-42"]
 ''')
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
@@ -156,6 +167,32 @@ requests_per_minute = 1
                 return matches[0], text
             time.sleep(0.02)
         self.fail("moderation summary missing")
+
+    def test_chat_policy_rejects_without_dispatch_and_redacts_only_prompt_text(self):
+        body = {"model": "chat", "messages": [{"role": "user", "content": "contains blocked-example"}]}
+        path = "/v1/chat/completions"
+        self.assertEqual(self.request("POST", path, body, key=UNIQUE)[0], 404)
+        self.assertEqual(self.request("POST", path, body)[0], 403)
+        body["messages"][0]["content"] = "a" * 65537
+        self.assertEqual(self.request("POST", path, body)[0], 413)
+        self.assertEqual(self.calls(), [])
+        body["messages"] = [{"role": "user", "content": [
+            {"type": "text", "text": "a private-prefix-42 b"},
+            {"type": "text", "text": "c private-prefix d"}]}]
+        status, headers, raw = self.request("POST", path, body)
+        self.assertEqual(status, 200, raw)
+        forwarded = self.calls()[0][2]
+        self.assertEqual(forwarded["model"], "chat-real")
+        self.assertEqual(forwarded["messages"][0]["content"],
+                         [{"type": "text", "text": "a [REDACTED] b"},
+                          {"type": "text", "text": "c [REDACTED] d"}])
+        self.log.flush()
+        self.log.seek(0)
+        text = self.log.read()
+        self.assertIn("chat_policy_redacted", text)
+        self.assertIn(headers["x-request-id"], text)
+        self.assertNotIn("private-prefix", text)
+        self.assertNotIn("blocked-example", text)
 
     def test_default_alias_and_unique_fallback_preserve_response_and_redact_audit(self):
         body = {"input": [PROMPT, "another input"]}

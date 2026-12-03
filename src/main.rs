@@ -8,6 +8,7 @@ mod bedrock_stream;
 mod bridge;
 mod budget_http;
 mod capabilities;
+mod chat_request_policy;
 mod cluster;
 mod config;
 mod credential;

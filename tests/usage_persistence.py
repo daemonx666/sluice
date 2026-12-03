@@ -197,6 +197,24 @@ models = ["chat"]
             time.sleep(0.02)
         self.fail("usage not persisted: " + request_id)
 
+    def test_billing_circuit_blocks_dispatch_until_configuration_is_restored(self):
+        self.stop_process()
+        original = self.path.read_text()
+        self.path.write_text(original.replace("[usage]", "[usage]\npause_billable = true", 1))
+        self.start_process()
+        self.assertEqual(self.request("GET", "/v1/models", key=CALLER_A)[0], 200)
+        status, _, raw = self.chat()
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "billing_circuit_open")
+        with self.server.lock:
+            self.assertEqual(self.server.calls, [])
+        self.stop_process()
+        self.path.write_text(original)
+        self.start_process()
+        self.assertEqual(self.chat()[0], 200)
+        with self.server.lock:
+            self.assertEqual(len(self.server.calls), 1)
+
     def test_failover_records_one_request_two_attempts_and_survives_restart(self):
         self.server.fail_first = True
         status, headers, raw = self.chat()

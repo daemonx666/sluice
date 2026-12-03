@@ -50,6 +50,8 @@ pub struct UsageConfig {
     #[serde(default)]
     pub shared_local: bool,
     #[serde(default)]
+    pub pause_billable: bool,
+    #[serde(default)]
     pub pricing: Option<crate::pricing::Pricing>,
     #[serde(default)]
     pub budget: Option<BudgetConfig>,

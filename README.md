@@ -523,6 +523,10 @@ Operator 向 `PUT /admin/v1/identity/teams/{team}/members/{member}/role` 发送 
 
 配置用量 SQLite 后，显示名称、默认对话模型、流式偏好和主题可按调用方持久保存。自动化客户端可以通过 `GET /v1/marketplace` 获取目录，通过 `GET` 或 `PUT /v1/settings` 读取和保存设置。
 
+### 计费暂停
+
+用量存储配置支持 `[usage]` 下的 `pause_billable = true`。激活配置后，新的计费请求在出站前返回 503 和 `billing_circuit_open`，仍可使用模型目录和管理接口。恢复接单时激活 `pause_billable = false`。变更沿用配置预览、版本控制及重启流程。
+
 ## 内容审核
 
 `POST /v1/moderations` 支持单条文本、文本批次以及文本和图片的组合。调用方需有审核模型权限，网关按声明的输入能力选择账号并执行三层流控。省略 `model` 时优先使用有权访问的 `omni-moderation-latest`，否则选择唯一有权访问的审核别名。多个候选时传入明确别名。[完整配置](examples/moderation.toml) · [OpenAI 审核接口](https://developers.openai.com/api/reference/resources/moderations/methods/create)
@@ -536,6 +540,18 @@ curl --fail-with-body --silent --show-error \
 ```
 
 返回上游的类别、分数和命中标记。结构化日志 `moderation_summary` 通过 `request_id` 关联请求，只含调用方、公开别名、审核数量和命中数量。审核请求作为独立接口运行，沿用流控，并按 OpenAI 审核接口规则免收推理费。
+
+### Chat 文本审核与脱敏
+
+可按公开模型别名为 `POST /v1/chat/completions` 启用本地规则。
+
+```toml
+[chat_request_policy.public-chat]
+blocked_literals = ["内部保密标识"]
+redacted_literals = ["固定敏感字段"]
+```
+
+规则匹配消息的字符串内容和多模态 `text` 块，区分大小写。命中阻断规则返回 403。命中脱敏规则的原文在出站前替换为 `[REDACTED]`，审计记录请求 ID、别名和替换计数。规则逐段匹配文本，请求文本累计上限为 64 KiB。
 
 ## HTTP 扩展
 
@@ -589,7 +605,11 @@ client_secret_env = "SLUICE_MCP_INTROSPECTION_SECRET"
 
 `mcp:access` 用于连接与发现。各工具还分别要求 `mcp:gateway:read`、`mcp:cluster:read`、`mcp:usage:read` 或 `mcp:extensions:read`。`mcp:usage:read` 是管理权限，可以按任意调用方查询用量。OAuth 令牌只能用于 MCP。Viewer 和 Operator Key 沿用现有管理权限。[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) · [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)
 
-## Ollama 模型部署管理
+## 模型部署管理
+
+vLLM 和 SGLang 可沿用管理 API 查询模型目录和存活状态。配置 `engine = "vllm"` 或 `engine = "sglang"`，将 `base_url` 指向实例根路径。可选 `key_env` 用于模型服务的专用 Bearer 凭证。通过 `GET /admin/v1/model-deployments/{id}/models` 和 `GET /admin/v1/model-deployments/{id}/health` 查询。两种引擎的拉取、加载和卸载请求返回 501。[vLLM 管理接口](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/) · [SGLang HTTP 服务](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py)
+
+### Ollama
 
 将受管实例和可操作模型配置在 `[deployments]`。Viewer 可以查询已安装及运行中的模型。Operator 可以拉取、加载或卸载白名单内的模型。管理请求与推理共用出网策略，拉取等待时间最多五分钟。[完整配置](examples/model-deployments.toml) · [Ollama 拉取接口](https://docs.ollama.com/api/pull)
 
