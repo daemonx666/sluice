@@ -349,7 +349,7 @@ fn tagged(mut response: Response, id: &str) -> Response {
     response
 }
 
-fn reject(audit: &mut Audit, status: StatusCode, code: &'static str) -> Response {
+pub(crate) fn reject(audit: &mut Audit, status: StatusCode, code: &'static str) -> Response {
     audit.finish(status.as_u16(), code);
     let kind = if status.is_client_error() {
         "invalid_request_error"
@@ -376,6 +376,7 @@ fn error_body(protocol: Protocol, status: StatusCode, code: &str, kind: &str) ->
         Protocol::Messages => {
             let error_type = match status {
                 S::UNAUTHORIZED => "authentication_error",
+                S::FORBIDDEN => "permission_error",
                 S::NOT_FOUND => "not_found_error",
                 S::TOO_MANY_REQUESTS => "rate_limit_error",
                 S::SERVICE_UNAVAILABLE => "overloaded_error",
@@ -387,6 +388,7 @@ fn error_body(protocol: Protocol, status: StatusCode, code: &str, kind: &str) ->
         Protocol::Gemini => {
             let status_name = match status {
                 S::UNAUTHORIZED => "UNAUTHENTICATED",
+                S::FORBIDDEN => "PERMISSION_DENIED",
                 S::NOT_FOUND => "NOT_FOUND",
                 S::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
                 S::SERVICE_UNAVAILABLE => "UNAVAILABLE",
@@ -422,6 +424,7 @@ fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
         "rate_limit_error",
     );
     body["error"]["scope"] = json!(limit.scope);
+    body["error"]["kind"] = json!(limit.kind);
     let error = Json(body);
     let mut response = tagged(
         (StatusCode::TOO_MANY_REQUESTS, error).into_response(),

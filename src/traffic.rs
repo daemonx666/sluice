@@ -2,7 +2,7 @@ use serde::Deserialize;
 mod policy;
 mod tokens;
 pub use policy::{Identity, Rule};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{
     Arc,
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 #[serde(default, deny_unknown_fields)]
 pub struct TrafficConfig {
     pub websocket_events: bool,
+    pub ip: Option<Limits>,
     pub rules: Vec<Rule>,
     pub callers: BTreeMap<String, Limits>,
     pub models: BTreeMap<String, Limits>,
@@ -35,6 +36,9 @@ impl Limits {
 
 impl TrafficConfig {
     pub fn validate(&self, cfg: &crate::config::Config) -> Result<(), String> {
+        if self.ip.as_ref().is_some_and(Limits::empty) {
+            return Err("empty IP traffic policy".into());
+        }
         self.validate_rules(cfg)?;
         for (name, limits) in &self.callers {
             if !cfg.callers.contains_key(name) || limits.empty() {
@@ -73,6 +77,7 @@ struct Entry {
     limits: Limits,
     requests: VecDeque<Instant>,
     active: Arc<AtomicU32>,
+    ip_expiry: Option<Instant>,
 }
 
 impl Entry {
@@ -82,6 +87,7 @@ impl Entry {
             limits: limits.clone(),
             requests: VecDeque::new(),
             active: Arc::new(AtomicU32::new(0)),
+            ip_expiry: None,
         }
     }
 
@@ -147,6 +153,7 @@ pub struct Admission {
     upstream_rules: Vec<Permit>,
     request_charged: bool,
     caller: Option<Permit>,
+    ip: Option<Permit>,
     model: Option<Permit>,
     account: Option<Permit>,
 }
@@ -172,7 +179,9 @@ pub struct Limited {
 
 impl Limited {
     pub fn code(self) -> &'static str {
-        if self.kind == "token" {
+        if self.kind == "capacity" {
+            "local_ip_capacity"
+        } else if self.kind == "token" {
             "local_token_limit"
         } else if self.kind == "rate" {
             "local_rate_limit"
@@ -184,6 +193,9 @@ impl Limited {
 
 #[derive(Default)]
 pub struct Traffic {
+    ip_limits: Option<Limits>,
+    ips: BTreeMap<std::net::IpAddr, Entry>,
+    ip_expirations: BTreeSet<(Instant, std::net::IpAddr)>,
     rules: Vec<(Rule, Entry)>,
     callers: BTreeMap<String, Entry>,
     models: BTreeMap<String, Entry>,
@@ -196,6 +208,10 @@ pub struct Transaction<'a> {
 }
 
 impl Traffic {
+    #[cfg(test)]
+    pub(crate) fn ip_counts(&self) -> (usize, usize) {
+        (self.ips.len(), self.ip_expirations.len())
+    }
     pub fn new(config: &TrafficConfig) -> Self {
         let entries = |items: &BTreeMap<String, Limits>| {
             items
@@ -204,6 +220,9 @@ impl Traffic {
                 .collect()
         };
         Self {
+            ip_limits: config.ip.clone(),
+            ips: BTreeMap::new(),
+            ip_expirations: BTreeSet::new(),
             rules: config
                 .rules
                 .iter()
@@ -227,6 +246,48 @@ impl Traffic {
 }
 
 impl Transaction<'_> {
+    fn reclaim_ips(&mut self) {
+        // Bound work under the routing lock even when all entries are active.
+        for _ in 0..64 {
+            let Some((expiry, ip)) = self.state.ip_expirations.first().copied() else {
+                break;
+            };
+            if expiry > self.now {
+                break;
+            }
+            self.state.ip_expirations.remove(&(expiry, ip));
+            let entry = self
+                .state
+                .ips
+                .get_mut(&ip)
+                .expect("IP expiry index invariant");
+            while entry
+                .requests
+                .front()
+                .is_some_and(|at| self.now.duration_since(*at) >= Duration::from_secs(60))
+            {
+                entry.requests.pop_front();
+            }
+            if entry.requests.is_empty() && entry.active.load(Ordering::Acquire) == 0 {
+                self.state.ips.remove(&ip);
+            } else {
+                let next = self.now + Duration::from_secs(1);
+                entry.ip_expiry = Some(next);
+                self.state.ip_expirations.insert((next, ip));
+            }
+        }
+    }
+
+    fn touch_ip(&mut self, ip: std::net::IpAddr) {
+        let entry = self.state.ips.get_mut(&ip).expect("tracked IP");
+        if let Some(old) = entry.ip_expiry {
+            self.state.ip_expirations.remove(&(old, ip));
+        }
+        let expiry = self.now + Duration::from_secs(60);
+        entry.ip_expiry = Some(expiry);
+        self.state.ip_expirations.insert((expiry, ip));
+    }
+
     pub fn check_request(
         &mut self,
         caller: &str,
@@ -235,6 +296,30 @@ impl Transaction<'_> {
     ) -> Result<(), Limited> {
         if admission.request_charged {
             return self.check_rules(caller, alias, None, admission);
+        }
+        if self.state.ip_limits.is_some() {
+            let ip = admission.identity.ip.ok_or(Limited {
+                scope: "ip",
+                kind: "capacity",
+                retry_after: None,
+            })?;
+            if !self.state.ips.contains_key(&ip) {
+                self.reclaim_ips();
+                if self.state.ips.len() >= 65536 {
+                    crate::metrics::traffic_hit("ip", "capacity", false);
+                    return Err(Limited {
+                        scope: "ip",
+                        kind: "capacity",
+                        retry_after: None,
+                    });
+                }
+            }
+            if let Some(entry) = self.state.ips.get_mut(&ip)
+                && let Err(limit) = entry.check(self.now, "ip")
+            {
+                crate::metrics::traffic_hit("ip", limit.kind, false);
+                return Err(limit);
+            }
         }
         if let Some(entry) = self.state.callers.get_mut(caller) {
             entry.check(self.now, "caller")?;
@@ -314,6 +399,23 @@ impl Transaction<'_> {
             }
         }
         if !admission.request_charged {
+            if let (Some(ip), Some(limits)) = (admission.identity.ip, self.state.ip_limits.as_ref())
+            {
+                self.state
+                    .ips
+                    .entry(ip)
+                    .or_insert_with(|| Entry::new(limits));
+            }
+            admission.ip = admission
+                .identity
+                .ip
+                .and_then(|ip| self.state.ips.get_mut(&ip))
+                .and_then(|entry| entry.commit(self.now));
+            if let Some(ip) = admission.identity.ip
+                && self.state.ips.contains_key(&ip)
+            {
+                self.touch_ip(ip);
+            }
             for (rule, entry) in &mut self.state.rules {
                 if rule.upstream.is_none()
                     && rule.matches(caller, alias, None, &admission.identity)
@@ -365,6 +467,7 @@ mod tests {
     fn traffic() -> Traffic {
         Traffic::new(&TrafficConfig {
             websocket_events: false,
+            ip: None,
             rules: Vec::new(),
             callers: [("c".into(), limit(Some(2), Some(1)))].into(),
             models: [("m".into(), limit(Some(2), None))].into(),
@@ -395,6 +498,130 @@ mod tests {
             entry.check(start + Duration::from_secs(60), "caller"),
             Ok(())
         );
+    }
+
+    #[test]
+    fn ip_limit_is_shared_across_callers_and_released() {
+        let cfg: TrafficConfig = toml::from_str("[ip]\nmax_concurrent=1\n").unwrap();
+        let mut traffic = Traffic::new(&cfg);
+        let mut first = Admission::default();
+        first.identity.ip = Some("192.0.2.1".parse().unwrap());
+        let mut tx = traffic.transaction();
+        tx.check_request("a", "m", &first).unwrap();
+        tx.commit("a", "m", "u", "x", &mut first);
+        let mut same = Admission::default();
+        same.identity.ip = first.identity.ip;
+        assert_eq!(
+            traffic
+                .transaction()
+                .check_request("b", "m", &same)
+                .unwrap_err()
+                .scope,
+            "ip"
+        );
+        let mut other = Admission::default();
+        other.identity.ip = Some("192.0.2.2".parse().unwrap());
+        assert!(
+            traffic
+                .transaction()
+                .check_request("b", "m", &other)
+                .is_ok()
+        );
+        drop(first);
+        assert!(traffic.transaction().check_request("b", "m", &same).is_ok());
+    }
+    #[test]
+    fn ip_capacity_recovers_only_expired_or_inactive_entries() {
+        let limits = limit(Some(1), Some(1));
+        let mut traffic = Traffic {
+            ip_limits: Some(limits.clone()),
+            ..Traffic::default()
+        };
+        let now = Instant::now();
+        for i in 0..65536_u32 {
+            let mut entry = Entry::new(&limits);
+            entry.requests.push_back(now);
+            let ip = std::net::IpAddr::V4(i.into());
+            entry.ip_expiry = Some(now + Duration::from_secs(60));
+            traffic.ips.insert(ip, entry);
+            traffic
+                .ip_expirations
+                .insert((now + Duration::from_secs(60), ip));
+        }
+        let mut incoming = Admission::default();
+        incoming.identity.ip = Some("203.0.113.1".parse().unwrap());
+        assert_eq!(
+            traffic
+                .transaction()
+                .check_request("a", "m", &incoming)
+                .unwrap_err()
+                .kind,
+            "capacity"
+        );
+        for entry in traffic.ips.values_mut() {
+            entry.requests.clear();
+        }
+        let active = traffic.ips.values_mut().next().unwrap();
+        let permit = active.commit(now).unwrap();
+        active.requests.clear();
+        traffic.ip_expirations.clear();
+        for (ip, entry) in &mut traffic.ips {
+            entry.ip_expiry = Some(now - Duration::from_secs(1));
+            traffic
+                .ip_expirations
+                .insert((now - Duration::from_secs(1), *ip));
+        }
+        assert!(
+            traffic
+                .transaction()
+                .check_request("a", "m", &incoming)
+                .is_ok()
+        );
+        assert_eq!(traffic.ips.len(), 65536 - 63);
+        assert_eq!(traffic.ip_expirations.len(), traffic.ips.len());
+        drop(permit);
+    }
+
+    #[test]
+    fn rejected_other_scopes_do_not_allocate_or_extend_ip_entries() {
+        for (policy, caller, model, expected) in [
+            ("[callers.a]\nmax_concurrent=1", "a", "other", "caller"),
+            ("[models.m]\nmax_concurrent=1", "other", "m", "model"),
+            (
+                "[[rules]]\nid='global'\nlimits={max_concurrent=1}",
+                "other",
+                "other",
+                "global",
+            ),
+            (
+                "[accounts.u.x]\nmax_concurrent=1",
+                "other",
+                "other",
+                "account",
+            ),
+        ] {
+            let cfg: TrafficConfig =
+                toml::from_str(&format!("[ip]\nmax_concurrent=2\n{policy}")).unwrap();
+            let mut traffic = Traffic::new(&cfg);
+            let mut first = Admission::default();
+            first.identity.ip = Some("192.0.2.1".parse().unwrap());
+            let mut tx = traffic.transaction();
+            tx.check_request("a", "m", &first).unwrap();
+            tx.check_account("u", "x").unwrap();
+            tx.commit("a", "m", "u", "x", &mut first);
+            let original = traffic.ip_expirations.clone();
+            for address in ["192.0.2.2", "192.0.2.1"] {
+                let mut next = Admission::default();
+                next.identity.ip = Some(address.parse().unwrap());
+                let mut tx = traffic.transaction();
+                let rejected = tx
+                    .check_request(caller, model, &next)
+                    .and_then(|()| tx.check_account("u", "x"));
+                assert_eq!(rejected.unwrap_err().scope, expected);
+                assert_eq!(traffic.ip_counts(), (1, 1));
+                assert_eq!(traffic.ip_expirations, original);
+            }
+        }
     }
     #[test]
     fn rejection_does_not_charge_other_scopes() {

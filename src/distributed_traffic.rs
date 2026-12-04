@@ -93,8 +93,23 @@ for i=1,count do
     end
   end
 end
+local ir,ic,registry=KEYS[#KEYS-2],KEYS[#KEYS-1],KEYS[#KEYS]
+local ia=11+count*9
+local iprate,ipconcurrent=tonumber(ARGV[ia]),tonumber(ARGV[ia+1])
+local ipmember=ARGV[ia+2]
+if not charged and (iprate>0 or ipconcurrent>0) then
+  redis.call('ZREMRANGEBYSCORE',registry,'-inf',now)
+  if not redis.call('ZSCORE',registry,ipmember) and redis.call('ZCARD',registry)>=65536 then return {6,4,0} end
+  redis.call('ZREMRANGEBYSCORE',ir,'-inf',now-60000)
+  redis.call('ZREMRANGEBYSCORE',ic,'-inf',now)
+  if iprate>0 and redis.call('ZCARD',ir)>=iprate then
+    local first=redis.call('ZRANGE',ir,0,0,'WITHSCORES')
+    return {6,1,math.max(1,math.ceil((tonumber(first[2])+60000-now)/1000))}
+  end
+  if ipconcurrent>0 and redis.call('ZCARD',ic)>=ipconcurrent then return {6,2,0} end
+end
 if charged and KEYS[7] ~= KEYS[6] then redis.call('ZREM',KEYS[7],id) end
-for k=10+count*4,#KEYS do
+for k=10+count*4,#KEYS-3 do
   local keep=false
   for i=1,count do if KEYS[k]==KEYS[11+(i-1)*4] then keep=true end end
   if not keep then redis.call('ZREM',KEYS[k],id) end
@@ -124,6 +139,11 @@ for i=1,count do
     redis.call('ZADD',KEYS[k+2],now+ttl,attempt)
     redis.call('PEXPIRE',KEYS[k+2],ttl+60000); redis.call('PEXPIRE',KEYS[k+3],ttl+60000)
   end
+end
+if not charged and (iprate>0 or ipconcurrent>0) then
+  redis.call('ZADD',registry,now+ttl+60000,ipmember); redis.call('PEXPIRE',registry,ttl+60000)
+  if iprate>0 then redis.call('ZADD',ir,now,attempt); redis.call('PEXPIRE',ir,61000) end
+  if ipconcurrent>0 then redis.call('ZADD',ic,now+ttl,id); redis.call('PEXPIRE',ic,ttl+60000) end
 end
 local result={0,0,0}
 for _,v in ipairs(hits) do table.insert(result,v) end
@@ -410,6 +430,7 @@ pub struct SharedAdmission {
     alias: String,
     caller_key: String,
     model_key: String,
+    ip_key: String,
     account_key: String,
     attempts: u64,
     charged: bool,
@@ -898,6 +919,13 @@ impl DistributedTraffic {
         let model_c = self.key("model", &[ticket.alias], "concurrency");
         let account_r = self.key("account", &[ticket.upstream, ticket.account], "rate");
         let account_c = self.key("account", &[ticket.upstream, ticket.account], "concurrency");
+        let ip = match (config.ip.as_ref(), ticket.identity.ip) {
+            (Some(_), None) => return Err(SharedError::Unavailable),
+            (_, ip) => ip.map(|ip| ip.to_string()).unwrap_or_default(),
+        };
+        let ip_r = self.key("ip", &[&ip], "rate");
+        let ip_c = self.key("ip", &[&ip], "concurrency");
+        let ip_registry = self.key("ip", &[], "registry");
         let upstream_cooldown = self.key("upstream", &[ticket.upstream], "cooldown");
         let account_cooldown = self.key("account", &[ticket.upstream, ticket.account], "cooldown");
         let old = if held.charged {
@@ -963,6 +991,7 @@ impl DistributedTraffic {
         for key in &held.extra_keys {
             invoke.key(key);
         }
+        invoke.key(&ip_r).key(&ip_c).key(&ip_registry);
         invoke
             .arg(&id)
             .arg(&attempt)
@@ -991,6 +1020,8 @@ impl DistributedTraffic {
                 .arg(maximums[1])
                 .arg(maximums[2]);
         }
+        let (ir, ic) = limits(config.ip.as_ref());
+        invoke.arg(ir).arg(ic).arg(hashed(&[&ip]));
         let mut pending_keys: Vec<_> = rule_keys
             .iter()
             .enumerate()
@@ -999,7 +1030,7 @@ impl DistributedTraffic {
             .collect();
         pending_keys.push(account_c.clone());
         if !held.charged {
-            pending_keys.extend([caller_c.clone(), model_c.clone()]);
+            pending_keys.extend([caller_c.clone(), model_c.clone(), ip_c.clone()]);
         }
         let mut pending = PendingRelease {
             manager: manager.clone(),
@@ -1048,6 +1079,20 @@ impl DistributedTraffic {
                 1 => "caller",
                 2 => "model",
                 3 => "account",
+                6 => {
+                    crate::metrics::traffic_hit(
+                        "ip",
+                        if kind == 1 {
+                            "rate"
+                        } else if kind == 2 {
+                            "concurrency"
+                        } else {
+                            "capacity"
+                        },
+                        false,
+                    );
+                    "ip"
+                }
                 value if value >= 7 => {
                     let rule = rules
                         .get((value - 7) as usize)
@@ -1072,6 +1117,7 @@ impl DistributedTraffic {
                 1 => ("rate", Some(seconds)),
                 2 => ("concurrency", None),
                 3 => ("token", Some(seconds)),
+                4 => ("capacity", None),
                 _ => return Err(SharedError::Unavailable),
             };
             return Err(SharedError::Limited(Limited {
@@ -1087,6 +1133,7 @@ impl DistributedTraffic {
         held.alias = ticket.alias.into();
         held.caller_key = caller_c;
         held.model_key = model_c;
+        held.ip_key = ip_c;
         held.account_key = account_c;
         for (rule, (_, _, tokens, amounts)) in rules.iter().zip(&rule_keys) {
             if rule.tokens.is_some() {
@@ -1191,6 +1238,7 @@ impl Drop for SharedAdmission {
             let mut keys = vec![
                 self.caller_key.clone(),
                 self.model_key.clone(),
+                self.ip_key.clone(),
                 self.account_key.clone(),
             ];
             keys.append(&mut self.extra_keys);

@@ -121,6 +121,8 @@ redacted_literals = ["sensitive phrase"]
 [traffic.callers.a]
 requests_per_minute = 2
 '''
+            if self._testMethodName == "test_ip_limit_applies_to_hits":
+                config += '\n[traffic.ip]\nrequests_per_minute = 2\n'
             self.path.write_text(config)
             self.cache_configured = True
         wallet_fixture.PrepaidWallet.start_process(self)
@@ -192,6 +194,15 @@ requests_per_minute = 2
         self.assertEqual(self.send()[0], 200)
         self.assertEqual(self.send()[1]["x-sluice-response-cache"], "hit")
         self.assertEqual(self.send()[0], 429)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_ip_limit_applies_to_hits(self):
+        self.assertEqual(self.adjustment(delta=100)[0], 200)
+        self.assertEqual(self.send()[0], 200)
+        self.assertEqual(self.send()[1]["x-sluice-response-cache"], "hit")
+        status, _, raw = self.send()
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "ip")
         self.assertEqual(len(self.server.calls), 1)
 
     def test_unknown_vendor_fields_bypass_without_rejection(self):

@@ -93,6 +93,9 @@ reservation_micros = 5
         if self._testMethodName.startswith("test_event_mode_"):
             contents = path.read_text().replace('[traffic.models.voice]', '[traffic]\nwebsocket_events = true\n[traffic.models.voice]\nrequests_per_minute = 2')
             path.write_text(contents)
+        if self._testMethodName == "test_event_mode_ip_limit":
+            with path.open("a") as config:
+                config.write('\n[traffic.ip]\nrequests_per_minute = 1\n')
         if self._testMethodName.startswith("test_request_policy_"):
             with path.open("a") as config:
                 config.write('''
@@ -214,6 +217,19 @@ redacted_literals = ["secret-ws-example"]
         self.assertEqual(rejection["error"]["scope"], "model")
         self.assertEqual(rejection["error"]["kind"], "rate")
         self.assertIn("retry_after", rejection["error"])
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_ip_limit(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        await ws.send(json.dumps({"type": "response.create"}))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.done")
+        before = len(self.frames)
+        await ws.send(json.dumps({"type": "response.create"}))
+        error = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(error["error"]["scope"], "ip")
         self.assertEqual(len(self.frames), before)
 
     async def test_event_mode_cancel_keeps_response_permit(self):

@@ -112,7 +112,7 @@ Grok Imagine Video 也使用同一套任务入口。将上游 `video_provider` �
 
 客户端可用 `Idempotency-Key` 关联创建重试。与原请求体一致的重试返回同一作业 ID，同键不同请求返回 409。遇到出站后超时或供应商未确认时保留 `submission_unknown`，通过 `submission_request_id` 核查用量与账单。幂等键在配置保留期内有效。媒体预算预留由对账结算。
 
-### WebSocket 消息级限流（待验收）
+### WebSocket 消息级限流
 
 默认仍按连接计入限流。可在 `[traffic]` 中设置 `websocket_events = true`，使 Realtime 和 Responses WebSocket 的每次 `response.create` 使用现有调用方、模型、账号和规则限额；握手只选路，连接仍固定上游账号。RPM 按生成次数计算，并发占用到上游终态或断开；Token 按每次终态用量结算，缺失用量保留预留。
 
@@ -215,6 +215,32 @@ SLUICE_CONFIG=/etc/sluice/sluice.toml sluice oauth-authorize primary delegated
 ## 团队流量控制
 
 可分别为调用方、公开模型别名和上游账号设置 `requests_per_minute` 与 `max_concurrent`。两个参数都是可选的正整数，省略某项即不限该项。示例把调用方 automation 的并发限制为 4，即使有两个上游账号，累计也只能同时服务 4 个该调用方的请求。[完整配置](examples/team-traffic.toml)
+
+### Key 网络访问与 IP 限流
+
+以下配置片段追加到已有配置中。网络策略可按调用方、Key 或两者共同选择；所有匹配策略均生效，每条策略的 deny 优先，allow 为空时不限制来源。历史 Key 使用 `caller:<调用方>`，托管 Key 使用 Key 原文的 64 位小写 SHA-256 摘要。不要把 Key 原文写入配置。
+
+```toml
+[network]
+trusted_proxies = ["127.0.0.1/32", "10.20.0.0/16", "2001:db8:10::/48"]
+
+[[network.policies]]
+caller = "automation"
+allow = ["192.0.2.0/24", "2001:db8:20::/48"]
+deny = ["192.0.2.128/25"]
+
+[[network.policies]]
+key = "caller:automation"
+deny = ["192.0.2.10/32"]
+
+[traffic.ip]
+requests_per_minute = 120
+max_concurrent = 10
+```
+
+默认使用 TCP 连接的对端地址。仅当直接对端属于 `trusted_proxies` 时解析单个 `X-Forwarded-For`，从右向左剥离可信代理；不解析 `Forwarded`。代理必须清理或规范化外部传入的转发头，且只把实际可信的代理网段加入配置。IPv4 映射的 IPv6 地址按 IPv4 处理。受限请求没有对端地址、转发头重复、格式错误或超过 4096 字节、32 个地址时返回 403。未配置网络策略和 IP 限流时保持原行为。管理接口沿用独立权限。
+
+IP 限流跨调用方共享，同一地址在 60 秒窗口内累计请求，重试不重复计请求；并发占用到请求结束或取消。开启 WebSocket 逐事件模式后按事件计量。IP 超限返回 429，速率限制附带 `Retry-After`，IP 动态条目上限为 65536，容量耗尽返回 `local_ip_capacity`。本地条目通过到期索引分批回收，活跃并发不会被提前移除；低流量时已到期条目会在后续新 IP 到来时逐批回收。日志和 `sluice_traffic_policy_hits_total` 以 `ip` 范围记录原因，不记录转发头或 Key。Redis 模式跨节点共享配额，异常退出的并发租约最长保留约 32 分钟；升级共享命名空间的全部节点后再启用 IP 配额。
 
 | 配置表 | 作用范围 | 计数单位 |
 | --- | --- | --- |

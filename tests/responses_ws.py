@@ -74,6 +74,9 @@ max_concurrent = 1
             if self._testMethodName == "test_event_mode_out_of_order_lanes":
                 contents = contents.replace("requests_per_minute = 2\nmax_concurrent = 1", "requests_per_minute = 4\nmax_concurrent = 2")
             path.write_text(contents)
+        if self._testMethodName == "test_event_mode_ip_limit":
+            with path.open("a") as config:
+                config.write('\n[traffic.ip]\nrequests_per_minute = 1\n')
         if self._testMethodName.startswith("test_request_policy_"):
             with path.open("a") as config:
                 config.write('''
@@ -268,6 +271,17 @@ redacted_literals = ["secret-ws-example"]
         before = len(self.frames)
         await ws.send(json.dumps(self.frame("c")))
         self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "error")
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_ip_limit(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        await self.result(ws)
+        before = len(self.frames)
+        await ws.send(json.dumps(self.frame("b")))
+        error = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(error["error"]["scope"], "ip")
         self.assertEqual(len(self.frames), before)
 
     async def test_event_mode_concurrency_rejection_preserves_active_lane(self):

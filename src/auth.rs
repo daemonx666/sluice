@@ -58,6 +58,7 @@ impl Auth {
             None => format!("caller:{caller}"),
         };
         Ok(crate::traffic::Identity {
+            ip: crate::network::client_ip(),
             team: owner.as_ref().map(|owner| owner.team.clone()),
             member: owner.map(|owner| owner.member),
             key,
@@ -103,6 +104,15 @@ impl Auth {
 
     pub fn configured_bearer(&self, headers: &HeaderMap) -> Option<&str> {
         self.identify_key(Self::header_key(headers, None)?)
+    }
+
+    pub(crate) fn recognizable_caller_key(
+        &self,
+        headers: &HeaderMap,
+        native: Option<&'static str>,
+    ) -> bool {
+        Self::header_key(headers, native)
+            .is_some_and(|key| self.contains_key(key) || issued_digest(key).is_some())
     }
 
     pub fn contains_key(&self, key: &str) -> bool {

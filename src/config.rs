@@ -40,6 +40,8 @@ pub struct Config {
     #[serde(default)]
     pub traffic: TrafficConfig,
     #[serde(default)]
+    pub network: crate::network::NetworkConfig,
+    #[serde(default)]
     pub probe_templates: BTreeMap<String, ProbeConfig>,
     pub models: BTreeMap<String, Vec<Target>>,
     pub upstreams: BTreeMap<String, Upstream>,
@@ -151,6 +153,7 @@ impl Config {
             && self.deployment_jobs == other.deployment_jobs
             && self.stripe == other.stripe
             && self.traffic == other.traffic
+            && self.network == other.network
             && self.probe_templates == other.probe_templates
             && self.callers == other.callers
             && self.upstreams.len() == other.upstreams.len()
@@ -190,6 +193,7 @@ impl Config {
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
         self.traffic.validate(self)?;
+        self.network.validate(self)?;
         crate::portal_http::Announcement::validate_all(&self.portal_announcements, |caller| {
             self.callers.contains_key(caller)
         })?;

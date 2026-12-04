@@ -433,6 +433,23 @@ redirect_uri = "http://127.0.0.1:{self.port}/v1/auth/oidc/callback"
         self.assertEqual(self.chat(sibling)[0], 200)
         self.assertEqual(self.server.calls[-1][2]["model"], "real-model")
 
+    def test_managed_key_network_policy_and_revocation(self):
+        session, _ = self.complete()
+        self.bind_caller("alpha", "alice", "a")
+        first, first_record = self.issue_key(session, label="first")
+        sibling, _ = self.issue_key(session, label="second")
+        self.stop_process()
+        digest = hashlib.sha256(first.encode()).hexdigest()
+        with self.path.open("a") as config:
+            config.write('\n[[network.policies]]\nkey = "' + digest + '"\ndeny = ["127.0.0.1/32"]\n')
+        self.start_process()
+        before = len(self.server.calls)
+        self.assertEqual(self.chat(first)[0], 403)
+        self.assertEqual(len(self.server.calls), before)
+        self.assertEqual(self.chat(sibling)[0], 200)
+        self.assertEqual(self.http("POST", "/v1/auth/keys/" + first_record["id"] + "/revoke", cookie=session)[0], 204)
+        self.assertEqual(self.chat(first)[0], 401)
+
     def test_self_service_key_bearer_native_independent_revoke_and_restart(self):
         self.stop_process()
         config = self.path.read_text().replace('protocols = ["chat_completions"]', 'protocols = ["chat_completions", "messages"]')

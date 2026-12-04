@@ -749,6 +749,7 @@ accounts = { c = "unused" }
             .unwrap();
             routing.state.lock().unwrap().traffic = Traffic::new(&config);
             let identity = crate::traffic::Identity {
+                ip: None,
                 team: Some("team-one".into()),
                 member: Some("member-one".into()),
                 key: "key-one".into(),
@@ -1075,6 +1076,35 @@ accounts = { c = "unused" }
                 .candidate,
             Err(NoRoute::ContextConflict)
         ));
+    }
+
+    #[test]
+    fn session_capacity_rejection_does_not_allocate_ip() {
+        let (routing, mut config) = fixture();
+        config.traffic = toml::from_str("[ip]\nmax_concurrent = 1\n").unwrap();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.traffic = Traffic::new(&config.traffic);
+            for i in 0..4096 {
+                state.sessions.bind(
+                    &SessionKey::new("team", "chat", &i.to_string()),
+                    0,
+                    "a",
+                    Instant::now(),
+                );
+            }
+        }
+        let mut route = plain(&config);
+        route.session = Some(SessionKey::new("team", "chat", "overflow"));
+        let mut admission = Admission::default();
+        admission.identity.ip = Some("192.0.2.1".parse().unwrap());
+        assert!(matches!(
+            routing
+                .next(&route, &HashSet::new(), &mut admission)
+                .candidate,
+            Err(NoRoute::SessionCapacity)
+        ));
+        assert_eq!(routing.state.lock().unwrap().traffic.ip_counts(), (0, 0));
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod media_jobs_store;
 mod media_upload;
 mod member_keys_http;
 mod metrics;
+mod network;
 mod oidc;
 mod oidc_http;
 mod portal_http;
@@ -323,19 +324,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ));
     }
     let app = app
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            network::middleware,
+        ))
         .layer(axum::middleware::from_fn(audit::trace_middleware))
         .with_state(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown().await;
-            realtime_shutdown.cancel();
-            shutdown_tasks.close();
-            probes.abort();
-            bill_feeds.abort();
-            #[cfg(unix)]
-            reload.abort();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown().await;
+        realtime_shutdown.cancel();
+        shutdown_tasks.close();
+        probes.abort();
+        bill_feeds.abort();
+        #[cfg(unix)]
+        reload.abort();
+    })
+    .await?;
     if let Some(worker) = deployment_jobs {
         worker.await?;
     }

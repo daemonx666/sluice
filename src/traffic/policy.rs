@@ -21,6 +21,7 @@ pub struct Rule {
 
 #[derive(Clone, Default)]
 pub struct Identity {
+    pub ip: Option<std::net::IpAddr>,
     pub team: Option<String>,
     pub member: Option<String>,
     /// Managed keys use their SHA-256 digest. Legacy keys use caller:<name>.
