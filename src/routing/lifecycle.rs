@@ -284,6 +284,15 @@ impl Routing {
 
     pub fn dispatchable(&self, c: &Candidate) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::dispatchable_in(&state, c)
+    }
+
+    pub fn dispatchable_at_revision(&self, c: &Candidate) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.revision == c.revision && Self::dispatchable_in(&state, c)
+    }
+
+    fn dispatchable_in(state: &super::State, c: &Candidate) -> bool {
         let pool = &state.upstreams[&c.upstream];
         let now = Instant::now();
         !pool.cooldown.is_some_and(|v| v.active(now))

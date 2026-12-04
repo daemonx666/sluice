@@ -143,6 +143,15 @@ models = ["chat"]
 ''')
         if self._testMethodName == "test_team_traffic_aggregates_members_across_nodes":
             path.write_text(path.read_text() + '\n[[traffic.rules]]\nid="team"\nteam="alpha"\nlimits={requests_per_minute=1}\n')
+        if self._testMethodName == "test_response_cache_settles_zero_cost_in_postgres":
+            path.write_text(path.read_text() + '''
+[response_cache]
+callers = ["a"]
+ttl_secs = 60
+max_entries = 10
+max_total_bytes = 20000
+max_entry_bytes = 10000
+''')
         log = open(self.root / f"pg-gateway-{port}.log", "w+")
         self.logs.append(log)
         if binary is None:
@@ -202,6 +211,27 @@ models = ["chat"]
         for path in (base, base + "/members/alice", base + "/members/alice/keys/a"):
             self.assertEqual(self.request(port, "PUT", path, key=OPERATOR)[0], 204)
         return base
+
+    def test_response_cache_settles_zero_cost_in_postgres(self):
+        first, second = self.ports
+        credit = {"caller": "a", "reference": "cache-credit", "delta_micros": 100}
+        self.assertEqual(self.request(first, "POST", "/admin/v1/wallet/adjustments", credit, OPERATOR)[0], 200)
+        self.assertEqual(self.chat(first)[0], 200)
+        balance = self.wallet(second)["balance_micros"]
+        status, headers, raw = self.chat(first)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers.get("x-sluice-response-cache"), "hit")
+        self.assertEqual(len(self.calls()), 1)
+        wallet = self.wallet(second)
+        self.assertEqual(wallet["balance_micros"], balance)
+        self.assertEqual(wallet["held_micros"], 0)
+        status, _, raw = self.request(second, "GET", "/v1/usage?request_id=" + headers["x-request-id"])
+        self.assertEqual(status, 200, raw)
+        row = json.loads(raw)["data"][0]
+        self.assertEqual(row["outcome"], "response_cache_hit")
+        self.assertEqual(row["charge"]["amount_micros"], 0)
+        self.assertEqual(row["upstream_cost_micros"], 0)
+        self.assertEqual(row["attempts"], [])
 
     def test_team_traffic_aggregates_members_across_nodes(self):
         first, second = self.ports

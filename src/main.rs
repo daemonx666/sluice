@@ -41,6 +41,7 @@ mod provider_bill_feeds;
 mod provider_bills_http;
 mod realtime_transport;
 mod referral_http;
+mod response_cache;
 mod response_context;
 mod response_store;
 mod responses_ws_transport;

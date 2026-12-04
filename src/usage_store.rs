@@ -202,6 +202,10 @@ pub struct UsagePermit {
 }
 
 impl UsagePermit {
+    pub fn require_durable(&mut self) {
+        self.durable = true;
+    }
+
     pub fn send(self, row: UsageRecord) -> Option<oneshot::Receiver<Result<(), ()>>> {
         let (sent, received) = if self.durable {
             let (sent, received) = oneshot::channel();

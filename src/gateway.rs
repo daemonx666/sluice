@@ -68,6 +68,7 @@ pub struct Gateway {
     pub(crate) deployment_jobs: Option<crate::deployment_jobs::JobStore>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
+    pub(crate) response_cache: Option<crate::response_cache::Cache>,
     media_jobs: Option<JobStore>,
     artifact_downloader: Option<media_jobs::ArtifactDownloader>,
     gemini_cache: Option<ResponseStore>,
@@ -206,6 +207,10 @@ impl Gateway {
             .transpose()?;
         let bill_feeds =
             crate::provider_bill_feeds::ProviderBillFeeds::load(&config.provider_bill_feeds)?;
+        let response_cache = config
+            .response_cache
+            .clone()
+            .map(crate::response_cache::Cache::new);
         Ok(Self {
             config,
             auth,
@@ -217,6 +222,7 @@ impl Gateway {
             deployment_jobs,
             pricing,
             response_store,
+            response_cache,
             media_jobs,
             artifact_downloader,
             gemini_cache,
@@ -698,6 +704,7 @@ async fn forward(
         Ok(value) => value.map(str::to_owned),
         Err(()) => return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_session_id"),
     };
+    let has_grok_header = req.headers().contains_key("x-grok-conv-id");
     let header_cache_key = PromptCacheKey::from_grok_header(operation, req.headers());
     if operation == Operation::JobContent && g.artifact_downloader.is_none() {
         return reject(
@@ -1109,6 +1116,19 @@ async fn forward(
                 protocol = operation.protocol().name(), redacted);
         }
     }
+    let exact_request = if operation == Operation::Chat
+        && !streaming
+        && session_id.is_none()
+        && !has_grok_header
+        && g.response_cache
+            .as_ref()
+            .is_some_and(|cache| cache.enabled(name))
+        && crate::response_cache::eligible_request(&input)
+    {
+        serde_json::to_vec(&input).ok()
+    } else {
+        None
+    };
     let cache_update_mask = if operation == Operation::GeminiCacheUpdate {
         let Some(mask) = gemini_cache::update_mask(query.as_deref(), &input) else {
             return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_cache_query");
@@ -1326,6 +1346,76 @@ async fn forward(
                 return *response;
             }
             reserved_budget = true;
+        }
+        let exact_key = exact_request
+            .as_ref()
+            .filter(|_| !candidate.converted && tried.is_empty())
+            .map(|body| {
+                crate::response_cache::Cache::key(&[
+                    name.as_bytes(),
+                    alias.as_bytes(),
+                    b"chat_completions",
+                    body,
+                    query.as_deref().unwrap_or("").as_bytes(),
+                    candidate.upstream.as_bytes(),
+                    candidate.account.as_bytes(),
+                    candidate.model.as_bytes(),
+                    candidate.revision.as_bytes(),
+                ])
+            });
+        if let (Some(cache), Some(key)) = (&g.response_cache, &exact_key)
+            && let Some(mut value) = cache.get(key)
+        {
+            if !dispatch.allows(name).await {
+                return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+            }
+            if g.routing.dispatchable_at_revision(&candidate) {
+                value["id"] = json!(format!("chatcmpl-{}", audit.id));
+                value["created"] = json!(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |v| v.as_secs())
+                );
+                if let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) {
+                    usage.remove("cache_read_input_tokens");
+                    usage.remove("cache_creation_input_tokens");
+                    usage.remove("cache_write_input_tokens");
+                    if let Some(details) = usage
+                        .get_mut("prompt_tokens_details")
+                        .and_then(Value::as_object_mut)
+                    {
+                        details.insert("cached_tokens".into(), json!(0));
+                    }
+                }
+                audit.upstream.clone_from(&candidate.upstream);
+                audit.account.clone_from(&candidate.account);
+                audit.model.clone_from(&candidate.model);
+                audit.route_revision.clone_from(&candidate.revision);
+                if let Some(usage) = operation.usage(&value) {
+                    audit.usage(&usage);
+                }
+                audit.response_cache_hit();
+                audit.first_byte();
+                audit.require_durable_usage();
+                if audit
+                    .finish_durable(200, "response_cache_hit")
+                    .await
+                    .is_err()
+                {
+                    return reject(
+                        &mut audit,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "usage_commit_unavailable",
+                    );
+                }
+                cache.served();
+                let mut response = tagged(Json(value).into_response(), &audit.id);
+                response.headers_mut().insert(
+                    "x-sluice-response-cache",
+                    header::HeaderValue::from_static("hit"),
+                );
+                return response;
+            }
         }
         start_attempt(&mut audit, &mut tried, &candidate);
         let upstream_operation = if candidate.converted {
@@ -1768,6 +1858,7 @@ async fn forward(
                         cache_reply,
                         system_answers,
                         include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
+                        exact_key,
                     },
                     g,
                 )
@@ -2225,6 +2316,7 @@ struct ReplyTiming<'a> {
     cache_reply: Option<(&'a ResponseStore, StoredResponse)>,
     system_answers: Option<crate::system_one::ExpectedAnswers>,
     include_usage: bool,
+    exact_key: Option<[u8; 32]>,
 }
 
 async fn retained_result(
@@ -2449,6 +2541,7 @@ async fn complete(
         cache_reply,
         system_answers,
         include_usage,
+        exact_key,
     } = timing;
     if matches!(
         operation,
@@ -2815,12 +2908,21 @@ async fn complete(
     {
         audit.usage(&usage);
     }
+    let cache_reply_eligible = exact_key.is_some() && crate::response_cache::eligible_reply(&value);
+    if cache_reply_eligible {
+        audit.require_durable_usage();
+    }
     if audit.finish_durable(200, "success").await.is_err() {
         return reject(
             &mut audit,
             StatusCode::SERVICE_UNAVAILABLE,
             "usage_commit_unavailable",
         );
+    }
+    if let (Some(cache), Some(key)) = (&gateway.response_cache, exact_key)
+        && cache_reply_eligible
+    {
+        cache.put(key, &value);
     }
     tagged(Json(value).into_response(), &audit.id)
 }

@@ -125,6 +125,7 @@ pub struct Audit {
     cached: Option<u64>,
     cache_write: Option<u64>,
     pricing: Option<Arc<Pricing>>,
+    response_cache_hit: bool,
     price_team: Option<String>,
     total: Option<u64>,
     finished: bool,
@@ -162,6 +163,7 @@ impl Audit {
             cached: None,
             cache_write: None,
             pricing: None,
+            response_cache_hit: false,
             price_team: None,
             total: None,
             finished: false,
@@ -183,6 +185,10 @@ impl Audit {
     pub fn first_byte(&mut self) {
         self.first_ms
             .get_or_insert_with(|| self.started.elapsed().as_millis() as u64);
+    }
+
+    pub fn response_cache_hit(&mut self) {
+        self.response_cache_hit = true;
     }
 
     pub fn usage(&mut self, usage: &Value) {
@@ -221,6 +227,12 @@ impl Audit {
 
     pub fn reserve_usage(&mut self, permit: UsagePermit) {
         self.usage_permit = Some(permit);
+    }
+
+    pub fn require_durable_usage(&mut self) {
+        if let Some(permit) = &mut self.usage_permit {
+            permit.require_durable();
+        }
     }
 
     pub fn begin_attempt(&mut self) {
@@ -358,7 +370,16 @@ impl Audit {
                         team: self.price_team.as_deref(),
                         upstream: (!self.upstream.is_empty()).then_some(self.upstream.as_str()),
                     },
-                    metered,
+                    if self.response_cache_hit {
+                        UsageTokens {
+                            prompt: Some(0),
+                            completion: Some(0),
+                            cached: Some(0),
+                            cache_write: Some(0),
+                        }
+                    } else {
+                        metered
+                    },
                 )
             } else {
                 None
@@ -384,7 +405,27 @@ impl Audit {
                 .filter(|amount| *amount <= i64::MAX as u64);
             (Some(pricing.currency.clone()), charge, cost)
         } else {
-            (None, None, None)
+            (None, None, self.response_cache_hit.then_some(0))
+        };
+        let charge = if self.response_cache_hit {
+            Some(
+                charge
+                    .filter(|quote| quote.amount_micros == Some(0))
+                    .unwrap_or(crate::pricing::Quote {
+                        version: "response-cache-v1".into(),
+                        amount_micros: Some(0),
+                        tier_min_input_tokens: None,
+                        input_micros_per_million: None,
+                        cached_input_micros_per_million: None,
+                        cache_write_input_micros_per_million: None,
+                        output_micros_per_million: None,
+                        reason: Some("response_cache_hit".into()),
+                        pricing_team: None,
+                        pricing_upstream: None,
+                    }),
+            )
+        } else {
+            charge
         };
         let completion = self.usage_permit.take().and_then(|permit| {
             permit.send(UsageRecord {

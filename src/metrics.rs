@@ -66,6 +66,7 @@ struct ProtocolMetrics {
 
 #[derive(Clone, Default)]
 struct Metrics {
+    response_cache: BTreeMap<&'static str, u64>,
     traffic_hits: BTreeMap<(&'static str, &'static str, bool), u64>,
     websocket_event_rejections: BTreeMap<(&'static str, &'static str), u64>,
     inflight: u64,
@@ -105,6 +106,13 @@ impl Metrics {
 
     fn render(&self) -> String {
         let mut out = String::new();
+        out.push_str("# HELP sluice_response_cache_events_total Exact response cache lookup and eviction events.\n# TYPE sluice_response_cache_events_total counter\n");
+        for (event, count) in &self.response_cache {
+            let _ = writeln!(
+                out,
+                "sluice_response_cache_events_total{{event=\"{event}\"}} {count}"
+            );
+        }
         out.push_str("# HELP sluice_traffic_policy_hits_total Traffic policy limit decisions.\n# TYPE sluice_traffic_policy_hits_total counter\n");
         for ((scope, kind, shadow), count) in &self.traffic_hits {
             let _ = writeln!(
@@ -155,6 +163,12 @@ impl Metrics {
 fn metrics() -> &'static Mutex<Metrics> {
     static METRICS: OnceLock<Mutex<Metrics>> = OnceLock::new();
     METRICS.get_or_init(|| Mutex::new(Metrics::default()))
+}
+
+pub fn response_cache_event(event: &'static str) {
+    let mut metrics = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = metrics.response_cache.entry(event).or_default();
+    *count = count.saturating_add(1);
 }
 
 pub fn websocket_event_rejected(scope: &'static str, kind: &'static str) {

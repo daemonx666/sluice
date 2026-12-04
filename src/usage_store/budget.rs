@@ -285,7 +285,22 @@ pub(super) fn finish(tx: &Transaction<'_>, row: &UsageRecord) -> Result<(), ()> 
     if state != "held" {
         return Err(());
     }
-    if !row.attempts.iter().any(|attempt| attempt.dispatched) {
+    if row.outcome == "response_cache_hit" {
+        if row.status != 200
+            || row.attempts.iter().any(|attempt| attempt.dispatched)
+            || row.currency.as_deref() != Some(currency.as_str())
+            || row.charge.as_ref().and_then(|quote| quote.amount_micros) != Some(0)
+        {
+            return Err(());
+        }
+        // This is a completed logical request, so it consumes a subscription
+        // request while releasing the monetary hold without a wallet posting.
+        tx.execute(
+            "UPDATE budget_reservations SET state='settled',actual_micros=0 WHERE request_id=?1 AND state='held'",
+            [&row.request_id],
+        )
+        .map_err(|_| ())?;
+    } else if !row.attempts.iter().any(|attempt| attempt.dispatched) {
         tx.execute(
             "UPDATE budget_reservations SET state='released' WHERE request_id=?1 AND state='held'",
             [&row.request_id],

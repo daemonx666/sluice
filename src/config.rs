@@ -26,6 +26,7 @@ pub struct Config {
     #[serde(default)]
     pub provider_bill_feeds: BTreeMap<String, crate::provider_bill_feeds::FeedSpec>,
     pub response_store: Option<crate::response_store::ResponseStoreConfig>,
+    pub response_cache: Option<crate::response_cache::Config>,
     pub media_jobs: Option<crate::media_jobs_store::JobConfig>,
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
@@ -140,6 +141,7 @@ impl Config {
             && self.chat_request_policy == other.chat_request_policy
             && self.provider_bill_feeds == other.provider_bill_feeds
             && self.response_store == other.response_store
+            && self.response_cache == other.response_cache
             && self.media_jobs == other.media_jobs
             && self.gemini_cache == other.gemini_cache
             && self.distributed_traffic == other.distributed_traffic
@@ -339,6 +341,9 @@ impl Config {
             egress
                 .check_url(&issuer)
                 .map_err(|_| "OIDC issuer denied by egress")?;
+        }
+        if let Some(cache) = &self.response_cache {
+            cache.validate(&self.callers)?;
         }
         if let Some(usage) = &self.usage {
             usage.validate()?;

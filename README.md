@@ -133,6 +133,25 @@ websocket_events = true
 
 配置 `[gemini_cache]` 后可使用 `/v1beta/cachedContents` 创建和分页列出缓存，再通过 `/v1beta/cachedContents/{id}` 查询、续期或删除。创建时以 `models/<别名>` 指定模型，在 Gemini 生成或计数请求中传入返回的 `cachedContent`。网关复用原创建账号校验权限。SQLite 保留公开标识和必要元数据，缓存正文保存在上游。访问受供应商到期时间和本地保留期控制。[完整配置](examples/gemini-cache.toml) · [Gemini 缓存 API](https://ai.google.dev/api/caching)
 
+### 精确响应缓存
+
+默认关闭。配置以下独立段并列出获准使用的调用方后，网关可复用相同请求的响应：
+
+```toml
+[response_cache]
+callers = ["automation"]
+ttl_secs = 60
+max_entries = 1000
+max_total_bytes = 16777216
+max_entry_bytes = 262144
+```
+
+首版适用于采用字符串 content 的无状态、非流式、原生纯文本 Chat Completions。会话、工具、媒体、存储和供应商缓存键请求使用现有转发流程。请求字段和响应用量字段采用缓存资格白名单，其余扩展请求继续正常转发。完整结束且用量完整的成功响应可写入缓存。相同调用方、模型、策略处理后的完整请求、选中上游账号及路由版本才可命中，随机生成的结果也会复用。模型权限、请求策略、限流、预算和钱包余额检查在命中前执行。命中返回 `x-sluice-response-cache: hit`，生成新请求和响应 ID。
+
+用量存储为可选项。启用时，实际写入缓存或交付命中前等待真实提交回执，用量记录 outcome 为 `response_cache_hit`，逻辑 Token 用于统计，上游派发、上游成本和销售费用为零。预留金额按零结算，命中计入套餐请求数。已配置价格时使用相应价格版本的零金额报价，其余情况使用 `response-cache-v1` 零费用报价，币种沿用配置。用量存储关闭时，缓存使用无持久账本模式，结构化日志和指标提供运行统计。
+
+缓存正文驻留当前进程内存，重启时清空。每个实例独立维护缓存，容量按响应 JSON 字节和条目数控制，另有索引元数据开销。路由选择或版本变化可能降低命中率。管理状态的 `response_cache` 显示配置、容量和命中统计。指标 `sluice_response_cache_events_total` 按 hit、miss 和 evict 计数。hit 表示实际交付的命中，启用用量存储时在提交成功后计数。miss 表示缓存查找未找到有效条目，evict 表示容量驱逐。供应商提示词缓存和 Gemini 显式缓存继续使用各自的接口与统计。
+
 ### 工具提示缓存键
 
 支持在 Chat Completions 和 Responses 请求中提供最多 64 字符的 `prompt_cache_key`。网关把键绑定到调用方、模型别名、供应商账号、出站协议及工具定义。相同作用域复用键，协议转换转发转换后作用域的键。供应商决定是否命中，并通过其 Token 用量返回实际命中结果。[OpenAI 提示词缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching)
