@@ -4,9 +4,9 @@
 
 WebSocket 可选消息级限流已验收交付，显式 response.create、受控 Realtime VAD 自动回复及 Responses steer 后续响应共用已有层级限额，默认模式按连接计量。音频确认、保守字节计数及独立转写边界见[专项计划与验收](2026-12-04-audio-steer-admission.md)。
 
-精确响应缓存首批已验收交付。调用方显式开启后，原生非流式纯文本 Chat 成功结果可缓存，命中经过鉴权、策略、流量与预算准入，记录零费用并计入套餐请求数。启用用量存储时等待真实提交回执。范围与配置见 README。
+四协议精确响应缓存已验收交付。调用方显式开启后，原生纯文本 Chat、显式无状态 Responses、Claude Messages 和无资源缓存引用的 Gemini 支持 JSON/SSE；流缓存限单消息、单文本块或单候选。命中复用鉴权、IP/Key/团队准入及预算，零费用结算并计入套餐请求数，并发持有到重放结束、取消或期限。启用用量存储时等待真实提交回执。账号凭据代次和调用 Key 隔离；容量含正在录制和重放的占用。未知扩展、工具、多模态及转换请求继续旁路。[范围与验收](2026-12-04-protocol-stream-cache.md)。
 
-本轮已交付 Key 网络准入、目录热更新、OTLP、本机自适应调度、[公开文本与工具协议转换](2026-12-04-public-protocol-conversion.md)及[音频与 steer 准入](2026-12-04-audio-steer-admission.md)。随后依次处理[无状态 JSON/SSE 缓存](2026-12-04-protocol-stream-cache.md)、[本地认证与权限](2026-12-04-local-authentication.md)、[操作入口](2026-12-04-operational-ui.md)、[业务 MCP](2026-12-04-business-mcp-proxy.md)及[其他桌面普通打包](2026-12-04-desktop-packaging.md)。后续计划不代表已交付；各批统一验收后更新下表。真实厂商语义、插件迁移、部署写操作、支付与签名发行分别保留其接入信息或授权条件，见路线图第 11–16 项。
+本轮已交付 Key 网络准入、目录热更新、OTLP、本机自适应调度、[公开文本与工具协议转换](2026-12-04-public-protocol-conversion.md)、[音频与 steer 准入](2026-12-04-audio-steer-admission.md)及[无状态 JSON/SSE 缓存](2026-12-04-protocol-stream-cache.md)。随后依次处理[本地认证与权限](2026-12-04-local-authentication.md)、[操作入口](2026-12-04-operational-ui.md)、[业务 MCP](2026-12-04-business-mcp-proxy.md)及[其他桌面普通打包](2026-12-04-desktop-packaging.md)。后续计划不代表已交付；各批统一验收后更新下表。真实厂商语义、插件迁移、部署写操作、支付与签名发行分别保留其接入信息或授权条件，见路线图第 11–16 项。
 
 | 统一能力 | New API 的入口或实现 | Sub2API 的入口或实现 | Sluice 已交付范围及边界 |
 | --- | --- | --- | --- |

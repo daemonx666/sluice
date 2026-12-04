@@ -70,7 +70,7 @@ pub struct Gateway {
     pub(crate) deployment_jobs: Option<crate::deployment_jobs::JobStore>,
     pricing: Option<Arc<crate::pricing::Pricing>>,
     response_store: Option<ResponseStore>,
-    pub(crate) response_cache: Option<crate::response_cache::Cache>,
+    pub(crate) response_cache: Option<Arc<crate::response_cache::Cache>>,
     media_jobs: Option<JobStore>,
     artifact_downloader: Option<media_jobs::ArtifactDownloader>,
     gemini_cache: Option<ResponseStore>,
@@ -311,7 +311,8 @@ impl Gateway {
         let response_cache = config
             .response_cache
             .clone()
-            .map(crate::response_cache::Cache::new);
+            .map(crate::response_cache::Cache::new)
+            .map(Arc::new);
         let initial_catalog = Arc::new(CatalogSnapshot {
             config: Arc::clone(&config),
             revision: String::new(),
@@ -1251,16 +1252,18 @@ async fn forward(
                 protocol = operation.protocol().name(), redacted);
         }
     }
-    let exact_request = if operation == Operation::Chat
-        && !streaming
-        && session_id.is_none()
+    let exact_request = if session_id.is_none()
         && !has_grok_header
+        && cache_ref.is_none()
+        && anthropic_headers
+            .as_ref()
+            .is_none_or(|(_, beta)| beta.is_empty())
         && g.response_cache
             .as_ref()
             .is_some_and(|cache| cache.enabled(name))
-        && crate::response_cache::eligible_request(&input)
+        && crate::response_cache::protocol::eligible_request(operation, &input)
     {
-        serde_json::to_vec(&input).ok()
+        crate::response_cache::Cache::request_hash(&input)
     } else {
         None
     };
@@ -1505,53 +1508,47 @@ async fn forward(
             .as_ref()
             .filter(|_| candidate.converted.is_none() && tried.is_empty())
             .map(|body| {
+                let identity = &audit.admission.identity;
+                let scope = serde_json::to_vec(&(&identity.key, &identity.team, &identity.member))
+                    .expect("identity scope serializes");
                 crate::response_cache::Cache::key(&[
                     name.as_bytes(),
+                    &scope,
                     alias.as_bytes(),
-                    b"chat_completions",
+                    operation.protocol().name().as_bytes(),
+                    if streaming { b"sse" } else { b"json" },
+                    anthropic_headers
+                        .as_ref()
+                        .and_then(|(version, _)| version.as_ref())
+                        .map_or(&[][..], |value| value.as_bytes()),
                     body,
                     query.as_deref().unwrap_or("").as_bytes(),
                     candidate.upstream.as_bytes(),
                     candidate.account.as_bytes(),
+                    &candidate.epoch.to_be_bytes(),
                     candidate.model.as_bytes(),
                     candidate.revision.as_bytes(),
                 ])
             });
-        if let (Some(cache), Some(key)) = (&g.response_cache, &exact_key)
-            && let Some(mut value) = cache.get(key)
+        if streaming
+            && let (Some(cache), Some(key)) = (&g.response_cache, &exact_key)
+            && let Some(data) = cache.get_stream_guarded(key)
+            && let Some(logical) = stream::cached_stream_usage(&data, operation, &alias)
         {
             if !dispatch.allows(name).await {
                 return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
             }
             if g.model_allowed(name, &alias) && g.routing.dispatchable(&candidate) {
-                value["id"] = json!(format!("chatcmpl-{}", audit.id));
-                value["created"] = json!(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |v| v.as_secs())
-                );
-                if let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) {
-                    usage.remove("cache_read_input_tokens");
-                    usage.remove("cache_creation_input_tokens");
-                    usage.remove("cache_write_input_tokens");
-                    if let Some(details) = usage
-                        .get_mut("prompt_tokens_details")
-                        .and_then(Value::as_object_mut)
-                    {
-                        details.insert("cached_tokens".into(), json!(0));
-                    }
-                }
                 audit.upstream.clone_from(&candidate.upstream);
                 audit.account.clone_from(&candidate.account);
                 audit.model.clone_from(&candidate.model);
                 audit.route_revision.clone_from(&candidate.revision);
-                if let Some(usage) = operation.usage(&value) {
-                    audit.usage(&usage);
-                }
+                audit.usage(&logical);
                 audit.response_cache_hit();
                 candidate.scheduler_guard.take();
                 audit.first_byte();
                 audit.require_durable_usage();
+                let replay_admissions = audit.take_replay_admissions();
                 if audit
                     .finish_durable(200, "response_cache_hit")
                     .await
@@ -1564,7 +1561,83 @@ async fn forward(
                     );
                 }
                 cache.served();
-                let mut response = tagged(Json(value).into_response(), &audit.id);
+                let body = stream::replay_cached_stream(stream::CachedReplay {
+                    data,
+                    operation,
+                    alias: alias.clone(),
+                    request_id: audit.id.clone(),
+                    logical,
+                    deadline,
+                    admissions: replay_admissions,
+                });
+                let mut response = tagged(
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/event-stream"),
+                            (header::CACHE_CONTROL, "no-cache"),
+                        ],
+                        body,
+                    )
+                        .into_response(),
+                    &audit.id,
+                );
+                response.headers_mut().insert(
+                    "x-sluice-response-cache",
+                    header::HeaderValue::from_static("hit"),
+                );
+                return response;
+            }
+        }
+        if !streaming
+            && let (Some(cache), Some(key)) = (&g.response_cache, &exact_key)
+            && let Some(mut value) = cache.get_guarded(key)
+        {
+            if !dispatch.allows(name).await {
+                return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+            }
+            if g.model_allowed(name, &alias) && g.routing.dispatchable(&candidate) {
+                crate::response_cache::protocol::refresh_json(operation, &mut value, &audit.id);
+                if operation == Operation::Chat {
+                    value["created"] = json!(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |v| v.as_secs())
+                    );
+                }
+                audit.upstream.clone_from(&candidate.upstream);
+                audit.account.clone_from(&candidate.account);
+                audit.model.clone_from(&candidate.model);
+                audit.route_revision.clone_from(&candidate.revision);
+                if let Some(usage) = operation.usage(&value) {
+                    audit.usage(&usage);
+                }
+                audit.response_cache_hit();
+                candidate.scheduler_guard.take();
+                audit.first_byte();
+                audit.require_durable_usage();
+                let replay_admissions = audit.take_replay_admissions();
+                if audit
+                    .finish_durable(200, "response_cache_hit")
+                    .await
+                    .is_err()
+                {
+                    return reject(
+                        &mut audit,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "usage_commit_unavailable",
+                    );
+                }
+                cache.served();
+                let replay_lease = value.lease();
+                let mut response = tagged(Json(&*value).into_response(), &audit.id);
+                let (parts, body) = response.into_parts();
+                let source = body
+                    .into_data_stream()
+                    .map(|chunk| chunk.map_err(std::io::Error::other));
+                response = Response::from_parts(
+                    parts,
+                    stream::bounded_replay(source, replay_lease, deadline, Some(replay_admissions)),
+                );
                 response.headers_mut().insert(
                     "x-sluice-response-cache",
                     header::HeaderValue::from_static("hit"),
@@ -2839,7 +2912,14 @@ async fn complete(
                 deadline,
                 first_deadline,
                 operation,
-                context,
+                stream::NativeRelayContext {
+                    response: context,
+                    cache: gateway
+                        .response_cache
+                        .as_ref()
+                        .zip(exact_key)
+                        .map(|(cache, key)| (Arc::clone(cache), key)),
+                },
             )
             .await
         } else {
@@ -3145,7 +3225,8 @@ async fn complete(
     {
         value["model"] = Value::String(alias);
     }
-    let cache_reply_eligible = exact_key.is_some() && crate::response_cache::eligible_reply(&value);
+    let cache_reply_eligible =
+        exact_key.is_some() && crate::response_cache::protocol::eligible_reply(operation, &value);
     if cache_reply_eligible {
         audit.require_durable_usage();
     }

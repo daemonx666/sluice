@@ -340,6 +340,11 @@ pub struct Audit {
     pub protocol: crate::capabilities::Protocol,
 }
 
+pub(crate) struct ReplayAdmissions {
+    _local: Admission,
+    _shared: SharedAdmission,
+}
+
 impl Audit {
     pub fn new() -> Self {
         crate::metrics::start();
@@ -442,6 +447,16 @@ impl Audit {
     pub fn require_durable_usage(&mut self) {
         if let Some(permit) = &mut self.usage_permit {
             permit.require_durable();
+        }
+    }
+
+    pub(crate) fn take_replay_admissions(&mut self) -> ReplayAdmissions {
+        self.admission.settle_tokens(self.prompt, self.completion);
+        self.shared_admission
+            .settle_tokens(self.prompt, self.completion);
+        ReplayAdmissions {
+            _local: std::mem::take(&mut self.admission),
+            _shared: std::mem::take(&mut self.shared_admission),
         }
     }
 

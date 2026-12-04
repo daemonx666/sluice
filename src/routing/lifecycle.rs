@@ -70,6 +70,7 @@ impl Account {
         Some(Candidate {
             upstream: upstream.into(),
             account: self.name.clone(),
+            epoch: self.epoch,
             model: model.into(),
             credential: Arc::clone(self.credential.as_ref()?),
             generation: self.generation.clone(),
@@ -383,5 +384,22 @@ impl Routing {
         }
         a.last_probe = Some(outcome);
         true
+    }
+}
+
+#[cfg(test)]
+mod cache_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn candidates_preserve_distinct_epochs_for_recreated_accounts() {
+        let credential = Arc::new(Credential::fixture_bearer());
+        let old = Account::new("same-account", Some(Arc::clone(&credential)));
+        let replacement = Account::new("same-account", Some(credential));
+        let old_candidate = old.candidate("upstream", "model").unwrap();
+        let new_candidate = replacement.candidate("upstream", "model").unwrap();
+        assert_eq!(old_candidate.epoch, old.epoch);
+        assert_eq!(new_candidate.epoch, replacement.epoch);
+        assert_ne!(old_candidate.epoch, new_candidate.epoch);
     }
 }

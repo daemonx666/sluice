@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub struct Candidate {
     pub upstream: String,
     pub account: String,
+    pub epoch: u64,
     pub model: String,
     pub credential: Arc<Credential>,
     pub generation: Option<String>,
