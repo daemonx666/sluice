@@ -94,7 +94,8 @@ pub async fn upgrade(
     let session = realtime_transport::Session {
         profile,
         alias,
-        upstream_model: candidate.model,
+        upstream_model: candidate.model.clone(),
+        candidate,
         policy,
     };
     let cancellation = g.realtime_cancel.clone();
@@ -107,7 +108,7 @@ pub async fn upgrade(
                 let _token = token;
                 tokio::select! {
                     _ = cancellation.cancelled() => {}
-                    _ = realtime_transport::relay(client, socket, audit, session, g.auth.dispatcher(issued)) => {}
+                    _ = realtime_transport::relay(client, socket, audit, session, &g, g.auth.dispatcher(issued)) => {}
                 }
             });
     tagged(response, &id)

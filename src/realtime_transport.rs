@@ -486,6 +486,7 @@ pub struct Session {
     pub profile: Profile,
     pub alias: String,
     pub upstream_model: String,
+    pub candidate: crate::routing::Candidate,
     pub policy: Option<Policy>,
 }
 
@@ -494,14 +495,24 @@ pub async fn relay(
     mut upstream: Upstream,
     mut audit: Audit,
     session: Session,
+    gateway: &crate::gateway::Gateway,
     dispatch: crate::auth::DispatchAuth<'_>,
 ) {
     let Session {
-        profile,
+        mut profile,
         alias,
         upstream_model,
+        candidate,
         policy,
     } = session;
+    let event_mode = gateway.config.traffic.websocket_events;
+    if event_mode {
+        profile.inputs.remove(&Input::Audio);
+        profile.binary_audio = false;
+    }
+    let mut event_pending: Option<crate::gateway::EventAdmission> = None;
+    let mut event_active: Option<(String, crate::gateway::EventAdmission)> = None;
+    let mut cancel_deadline: Option<Instant> = None;
     let mut calls = HashSet::<String>::new();
     let mut owned = HashSet::<String>::new();
     let mut usage = Usage::new();
@@ -510,6 +521,7 @@ pub async fn relay(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(end) => { outcome=(200,"realtime_timeout"); break; }
+            _ = async { if let Some(deadline) = cancel_deadline { tokio::time::sleep_until(deadline).await } }, if cancel_deadline.is_some() => { outcome=(502,"realtime_cancel_timeout"); break; }
             incoming = client.next() => {
                 let Some(Ok(message)) = incoming else { break; };
                 let send = match message {
@@ -526,7 +538,31 @@ pub async fn relay(
                             let _ = timeout(WRITE_TIMEOUT, client.send(ClientMessage::Text(message.into()))).await;
                             break;
                         }
-                        if value.get("type").and_then(Value::as_str) == Some("response.create") {
+                        let kind = value.get("type").and_then(Value::as_str);
+                        if event_mode && kind == Some("response.create") {
+                            if event_pending.is_some() || event_active.is_some() {
+                                let error = crate::gateway::EventRejection::busy("realtime_response_in_progress").frame(&audit, &candidate);
+                                if !matches!(timeout(WRITE_TIMEOUT, client.send(ClientMessage::Text(error.into()))).await, Ok(Ok(()))) { break; }
+                                continue;
+                            }
+                            match crate::gateway::admit_websocket_event(gateway, &audit, &candidate).await {
+                                Ok(permit) => event_pending = Some(permit),
+                                Err(rejection) => {
+                                    let error = rejection.frame(&audit, &candidate);
+                                    if !matches!(timeout(WRITE_TIMEOUT, client.send(ClientMessage::Text(error.into()))).await, Ok(Ok(()))) { break; }
+                                    continue;
+                                }
+                            }
+                        }
+                        if event_mode && kind == Some("response.cancel") {
+                            let id = value.get("response_id").filter(|v| !v.is_null());
+                            let matches = match &event_active {
+                                Some((active, _)) => id.is_none_or(|id| id.as_str() == Some(active.as_str())),
+                                None => event_pending.is_some() && id.is_none(),
+                            };
+                            if matches { cancel_deadline.get_or_insert(Instant::now() + WRITE_TIMEOUT); }
+                        }
+                        if kind == Some("response.create") {
                             if usage.pending >= MAX_IDS { outcome=(400,"realtime_limit"); break; }
                             usage.pending += 1;
                         }
@@ -554,6 +590,27 @@ pub async fn relay(
                         let arguments_done = kind == "response.function_call_arguments.done";
                         if !profile.tools && (kind.starts_with("response.function_call_") || contains_kind(&value,"function_call")) {
                             outcome=(502,"realtime_unexpected_tool"); break;
+                        }
+                        if event_mode {
+                            match kind {
+                                "response.created" => {
+                                    let Some(id) = value.pointer("/response/id").and_then(Value::as_str).filter(|v| !v.is_empty()) else { outcome=(502,"realtime_invalid_event"); break; };
+                                    let Some(permit) = event_pending.take() else { outcome=(502,"realtime_unexpected_response"); break; };
+                                    if event_active.is_some() { outcome=(502,"realtime_unexpected_response"); break; }
+                                    event_active = Some((id.to_owned(), permit));
+                                }
+                                "response.done" => {
+                                    let Some(id) = value.pointer("/response/id").and_then(Value::as_str) else { outcome=(502,"realtime_invalid_event"); break; };
+                                    if event_active.as_ref().is_none_or(|(active, _)| active != id) { outcome=(502,"realtime_unexpected_response"); break; }
+                                    let (_, mut permit) = event_active.take().expect("matched response");
+                                    let usage = value.pointer("/response/usage");
+                                    let valid = usage.is_some_and(|v| v.get("total_tokens").and_then(Value::as_u64).is_some());
+                                    if valid { permit.settle(usage.and_then(|v| v.get("input_tokens")).and_then(Value::as_u64), usage.and_then(|v| v.get("output_tokens")).and_then(Value::as_u64)); }
+                                    cancel_deadline = None;
+                                }
+                                "error" if event_pending.is_some() || event_active.is_some() => { outcome=(502,"realtime_upstream_error"); break; }
+                                _ => {}
+                            }
                         }
                         if usage.event(&value).is_err() { outcome=(502,"realtime_invalid_usage"); break; }
                         let dispatched_call = if arguments_done {

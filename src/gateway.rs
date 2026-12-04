@@ -1807,6 +1807,110 @@ async fn forward(
     )
 }
 
+pub(crate) struct EventAdmission {
+    local: crate::traffic::Admission,
+    shared: crate::distributed_traffic::SharedAdmission,
+}
+
+impl EventAdmission {
+    pub(crate) fn settle(&mut self, input: Option<u64>, output: Option<u64>) {
+        self.local.settle_tokens(input, output);
+        self.shared.settle_tokens(input, output);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EventRejection {
+    pub status: u16,
+    pub code: &'static str,
+    pub scope: &'static str,
+    pub kind: &'static str,
+    pub retry_after: Option<u64>,
+}
+
+impl EventRejection {
+    fn limited(limit: Limited) -> Self {
+        Self {
+            status: 429,
+            code: limit.code(),
+            scope: limit.scope,
+            kind: limit.kind,
+            retry_after: limit.retry_after,
+        }
+    }
+    pub(crate) fn busy(code: &'static str) -> Self {
+        Self {
+            status: 429,
+            code,
+            scope: "connection",
+            kind: "concurrency",
+            retry_after: None,
+        }
+    }
+    fn unavailable() -> Self {
+        Self {
+            status: 503,
+            code: "distributed_traffic_unavailable",
+            scope: "distributed",
+            kind: "unavailable",
+            retry_after: None,
+        }
+    }
+    pub(crate) fn frame(self, audit: &Audit, candidate: &Candidate) -> String {
+        tracing::info!(event="websocket_event_rejected", request_id=%audit.id, trace_id=%audit.trace.id,
+            route_revision=%candidate.revision, caller=%audit.caller, alias=%audit.alias,
+            upstream=%candidate.upstream, account=%candidate.account, scope=self.scope, kind=self.kind,
+            status=self.status, code=self.code, retry_after=self.retry_after);
+        crate::metrics::websocket_event_rejected(self.scope, self.kind);
+        let mut error = json!({"type":"error", "status":self.status, "request_id":audit.id,
+            "error":{"type":if self.status == 429 {"rate_limit_error"} else {"server_error"},
+                "code":self.code, "message":if self.status == 429 {"websocket event rate limited"} else {"websocket event admission unavailable"},
+                "scope":self.scope, "kind":self.kind}});
+        if let Some(seconds) = self.retry_after {
+            error["error"]["retry_after"] = json!(seconds);
+        }
+        error.to_string()
+    }
+}
+
+pub(crate) async fn admit_websocket_event(
+    g: &Gateway,
+    audit: &Audit,
+    candidate: &Candidate,
+) -> Result<EventAdmission, EventRejection> {
+    let mut local = crate::traffic::Admission::default();
+    local.identity = audit.admission.identity.clone();
+    g.routing
+        .admit_fixed(&audit.caller, &audit.alias, candidate, &mut local)
+        .map_err(EventRejection::limited)?;
+    let mut shared = crate::distributed_traffic::SharedAdmission::default();
+    if let Some(manager) = &g.distributed_traffic {
+        let id = uuid::Uuid::new_v4().to_string();
+        let ticket = Ticket {
+            identity: &local.identity,
+            id: &id,
+            caller: &audit.caller,
+            alias: &audit.alias,
+            upstream: &candidate.upstream,
+            account: &candidate.account,
+        };
+        match timeout(
+            FIRST,
+            manager.acquire(&g.config.traffic, ticket, &mut shared),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(SharedError::Limited(limit))) => return Err(EventRejection::limited(limit)),
+            _ => return Err(EventRejection::unavailable()),
+        }
+    }
+    tracing::info!(event="websocket_event_admitted", request_id=%audit.id, trace_id=%audit.trace.id,
+        route_revision=%candidate.revision, caller=%audit.caller, alias=%audit.alias,
+        upstream=%candidate.upstream, account=%candidate.account);
+    Ok(EventAdmission { local, shared })
+}
+
 async fn next_candidate(
     g: &Gateway,
     route: &RouteRequest<'_>,
@@ -1879,9 +1983,19 @@ async fn next_candidate(
             upstream: &candidate.upstream,
             account: &candidate.account,
         };
+        let unmetered = crate::traffic::TrafficConfig::default();
+        let traffic = if g.config.traffic.websocket_events
+            && matches!(
+                route.requirements.protocol(),
+                Protocol::Realtime | Protocol::ResponsesWebSocket
+            ) {
+            &unmetered
+        } else {
+            &g.config.traffic
+        };
         match timeout_at(
             deadline,
-            shared.acquire(&g.config.traffic, ticket, &mut audit.shared_admission),
+            shared.acquire(traffic, ticket, &mut audit.shared_admission),
         )
         .await
         {

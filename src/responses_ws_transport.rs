@@ -558,10 +558,14 @@ pub async fn relay(
     mut audit: Audit,
     mut scope: Scope,
     mut first: Value,
+    gateway: &crate::gateway::Gateway,
     dispatch: crate::auth::DispatchAuth<'_>,
 ) {
     let mut state = State::new();
     let mut leases = ActiveLeases::default();
+    let event_mode = gateway.config.traffic.websocket_events;
+    let mut event_pending = HashMap::<String, crate::gateway::EventAdmission>::new();
+    let mut event_active = HashMap::<String, crate::gateway::EventAdmission>::new();
     if let Some(previous) = scope.previous.clone() {
         if let Some(lease) = scope.lease.take() {
             leases.resources.insert(previous.public_id.clone(), lease);
@@ -608,6 +612,19 @@ pub async fn relay(
         audit.finish(401, "invalid_api_key");
         return;
     }
+    if event_mode {
+        match crate::gateway::admit_websocket_event(gateway, &audit, &scope.candidate).await {
+            Ok(permit) => {
+                event_pending.insert(lane(&first).unwrap_or_default(), permit);
+            }
+            Err(rejection) => {
+                let message = rejection.frame(&audit, &scope.candidate);
+                let _ = timeout(TIMEOUT, client.send(ClientMessage::Text(message.into()))).await;
+                audit.finish(rejection.status, rejection.code);
+                return;
+            }
+        }
+    }
     if !matches!(
         timeout(
             TIMEOUT,
@@ -649,10 +666,31 @@ pub async fn relay(
                             let _ = timeout(TIMEOUT, client.send(ClientMessage::Text(message.into()))).await;
                             break;
                         }
-                        if protect_parent(&scope,&state,&value,&mut leases,deadline.min(Instant::now()+TIMEOUT)).await.is_err() {
+                        if event_mode && value.get("type").and_then(Value::as_str) == Some("response.steer") { outcome=(400,"responses_ws_steer_unsupported"); break; }
+                        let create_lane = if event_mode && value.get("type").and_then(Value::as_str) == Some("response.create") { lane(&value).ok() } else { None };
+                        if let Some(ref lane) = create_lane
+                            && state.pending.contains_key(lane)
+                        {
+                            let error = crate::gateway::EventRejection::busy("responses_ws_lane_pending").frame(&audit, &scope.candidate);
+                            if !matches!(timeout(TIMEOUT, client.send(ClientMessage::Text(error.into()))).await, Ok(Ok(()))) { break; }
+                            continue;
+                        }
+                        let parent_request = value.clone();
+                        if prepare(&mut value,&mut state,&scope,&audit.caller).is_err() { outcome=(400,"responses_ws_invalid_event"); break; }
+                        if let Some(ref lane) = create_lane {
+                            match crate::gateway::admit_websocket_event(gateway, &audit, &scope.candidate).await {
+                                Ok(permit) => { event_pending.insert(lane.clone(), permit); }
+                                Err(rejection) => {
+                                    state.pending.remove(lane);
+                                    let error = rejection.frame(&audit, &scope.candidate);
+                                    if !matches!(timeout(TIMEOUT,client.send(ClientMessage::Text(error.into()))).await,Ok(Ok(()))) { break; }
+                                    continue;
+                                }
+                            }
+                        }
+                        if protect_parent(&scope,&state,&parent_request,&mut leases,deadline.min(Instant::now()+TIMEOUT)).await.is_err() {
                             outcome=(503,"resource_lease_unavailable");break;
                         }
-                        if prepare(&mut value,&mut state,&scope,&audit.caller).is_err() { outcome=(400,"responses_ws_invalid_event"); break; }
                         Message::Text(value.to_string().into())
                     }
                     ClientMessage::Ping(v)=>Message::Ping(v), ClientMessage::Pong(v)=>Message::Pong(v), ClientMessage::Close(_)=>break,
@@ -668,7 +706,43 @@ pub async fn relay(
                     Some(Ok(Message::Text(text))) => {
                         if text.len()>MAX_FRAME_BYTES {outcome=(502,"responses_ws_upstream_error");break;}
                         let Ok(mut value)=serde_json::from_str::<Value>(&text) else {outcome=(502,"responses_ws_upstream_error");break;};
+                        let kind = value.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let raw = value.pointer("/response/id").and_then(Value::as_str).map(str::to_owned);
+                        let event_lane = lane(&value).ok();
+                        let event_usage = Operation::Responses.usage(&value);
+                        if event_mode && kind == "error" { outcome=(502,"responses_ws_upstream_error"); break; }
+                        if event_mode && kind == "response.created" {
+                            let valid = event_lane.as_ref().zip(raw.as_ref()).is_some_and(|(lane, raw)| {
+                                valid_id(raw) && state.pending.contains_key(lane) && event_pending.contains_key(lane)
+                                    && !state.by_raw.contains_key(raw) && !event_active.contains_key(raw)
+                            });
+                            if !valid { outcome=(502,"responses_ws_unexpected_response"); break; }
+                        }
+                        if event_mode && matches!(kind.as_str(),"response.completed" | "response.incomplete" | "response.failed") {
+                            let valid = raw.as_ref().is_some_and(|raw| {
+                                event_active.contains_key(raw) && state.by_raw.get(raw).is_some_and(|entry| {
+                                    !entry.done && match value.get("stream_id") {
+                                        None => true,
+                                        Some(_) => event_lane.as_ref() == Some(&entry.lane),
+                                    }
+                                })
+                            });
+                            if !valid { outcome=(502,"responses_ws_unexpected_response"); break; }
+                        }
                         if server_event(&mut value,&mut state,&scope,&audit.caller,&mut usage).await.is_err() {outcome=(502,"responses_ws_upstream_error");break;}
+                        if event_mode && kind == "response.created" {
+                            let Some(lane) = event_lane else {outcome=(502,"responses_ws_upstream_error");break;};
+                            let Some(raw) = raw.clone() else {outcome=(502,"responses_ws_upstream_error");break;};
+                            let Some(permit) = event_pending.remove(&lane) else {outcome=(502,"responses_ws_unexpected_response");break;};
+                            if event_active.insert(raw,permit).is_some() {outcome=(502,"responses_ws_unexpected_response");break;}
+                        }
+                        if event_mode && matches!(kind.as_str(),"response.completed" | "response.incomplete" | "response.failed") {
+                            let Some(raw) = raw else {outcome=(502,"responses_ws_upstream_error");break;};
+                            let Some(mut permit) = event_active.remove(&raw) else {outcome=(502,"responses_ws_unexpected_response");break;};
+                            if event_usage.as_ref().is_some_and(|v|v.get("total_tokens").and_then(Value::as_u64).is_some()) {
+                                permit.settle(event_usage.as_ref().and_then(|v|v.get("prompt_tokens")).and_then(Value::as_u64), event_usage.as_ref().and_then(|v|v.get("completion_tokens")).and_then(Value::as_u64));
+                            }
+                        }
                         if !leases.live() { outcome=(503,"resource_lease_unavailable"); break; }
                         released_lane = match value.get("type").and_then(Value::as_str) {
                             Some("response.completed" | "response.incomplete" | "response.failed") => value

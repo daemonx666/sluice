@@ -67,6 +67,7 @@ struct ProtocolMetrics {
 #[derive(Clone, Default)]
 struct Metrics {
     traffic_hits: BTreeMap<(&'static str, &'static str, bool), u64>,
+    websocket_event_rejections: BTreeMap<(&'static str, &'static str), u64>,
     inflight: u64,
     protocols: BTreeMap<&'static str, ProtocolMetrics>,
 }
@@ -111,6 +112,13 @@ impl Metrics {
                 "sluice_traffic_policy_hits_total{{scope=\"{scope}\",kind=\"{kind}\",shadow=\"{shadow}\"}} {count}"
             );
         }
+        out.push_str("# HELP sluice_websocket_event_rejections_total WebSocket event admission rejections.\n# TYPE sluice_websocket_event_rejections_total counter\n");
+        for ((scope, kind), count) in &self.websocket_event_rejections {
+            let _ = writeln!(
+                out,
+                "sluice_websocket_event_rejections_total{{scope=\"{scope}\",kind=\"{kind}\"}} {count}"
+            );
+        }
         out.push_str("# HELP sluice_requests_in_flight Requests currently being handled.\n# TYPE sluice_requests_in_flight gauge\n");
         let _ = writeln!(out, "sluice_requests_in_flight {}", self.inflight);
         out.push_str("# HELP sluice_requests_total Completed requests by protocol and HTTP status.\n# TYPE sluice_requests_total counter\n");
@@ -147,6 +155,15 @@ impl Metrics {
 fn metrics() -> &'static Mutex<Metrics> {
     static METRICS: OnceLock<Mutex<Metrics>> = OnceLock::new();
     METRICS.get_or_init(|| Mutex::new(Metrics::default()))
+}
+
+pub fn websocket_event_rejected(scope: &'static str, kind: &'static str) {
+    let mut metrics = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = metrics
+        .websocket_event_rejections
+        .entry((scope, kind))
+        .or_default();
+    *count = count.saturating_add(1);
 }
 
 pub fn traffic_hit(scope: &'static str, kind: &'static str, shadow: bool) {

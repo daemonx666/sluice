@@ -299,6 +299,7 @@ async fn open(
         audit,
         scope,
         first,
+        &g,
         g.auth.dispatcher(issued),
     )
     .await;

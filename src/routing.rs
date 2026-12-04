@@ -272,7 +272,18 @@ impl Routing {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
         let revision = state.revision.clone();
-        let mut traffic = state.traffic.transaction();
+        let mut unmetered = Traffic::default();
+        let websocket_events = request.config.traffic.websocket_events
+            && matches!(
+                request.requirements.protocol(),
+                crate::capabilities::Protocol::Realtime
+                    | crate::capabilities::Protocol::ResponsesWebSocket
+            );
+        let mut traffic = if websocket_events {
+            unmetered.transaction()
+        } else {
+            state.traffic.transaction()
+        };
         if let Err(limit) = traffic.check_request(request.caller, request.alias, admission) {
             return Decision {
                 candidate: Err(NoRoute::Traffic(limit)),
@@ -535,6 +546,28 @@ impl Routing {
         }
     }
 
+    pub fn admit_fixed(
+        &self,
+        caller: &str,
+        alias: &str,
+        candidate: &Candidate,
+        admission: &mut Admission,
+    ) -> Result<(), Limited> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut traffic = state.traffic.transaction();
+        traffic.check_request(caller, alias, admission)?;
+        traffic.check_upstream(caller, alias, &candidate.upstream, admission)?;
+        traffic.check_account(&candidate.upstream, &candidate.account)?;
+        traffic.commit(
+            caller,
+            alias,
+            &candidate.upstream,
+            &candidate.account,
+            admission,
+        );
+        Ok(())
+    }
+
     pub fn confirm_session(&self, candidate: &Candidate) -> Result<(), NoRoute> {
         let Some(pending) = &candidate.pending_session else {
             return Ok(());
@@ -661,6 +694,87 @@ accounts = { c = "unused" }
             pinned: None,
             converted_requirements: None,
         }
+    }
+
+    #[test]
+    fn fixed_admission_enforces_concurrency_and_releases_on_drop() {
+        let (routing, mut config) = fixture();
+        config.traffic = toml::from_str("[models.chat]\nmax_concurrent = 1\n").unwrap();
+        routing.state.lock().unwrap().traffic = Traffic::new(&config.traffic);
+        let candidate = routing
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        let mut first = Admission::default();
+        routing
+            .admit_fixed("team", "chat", &candidate, &mut first)
+            .unwrap();
+        let mut second = Admission::default();
+        assert_eq!(
+            routing
+                .admit_fixed("team", "chat", &candidate, &mut second)
+                .unwrap_err()
+                .kind,
+            "concurrency"
+        );
+        drop(first);
+        assert!(
+            routing
+                .admit_fixed("team", "chat", &candidate, &mut second)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn fixed_admission_applies_all_identity_rule_scopes() {
+        let (routing, config) = fixture();
+        let candidate = routing
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        let selectors = [
+            ("global", String::new()),
+            ("team", "team='team-one'\n".into()),
+            ("member", "team='team-one'\nmember='member-one'\n".into()),
+            ("key", "key='key-one'\n".into()),
+            ("caller_model", "caller='team'\nmodel='chat'\n".into()),
+            ("key_model", "key='key-one'\nmodel='chat'\n".into()),
+            ("model", "model='chat'\n".into()),
+            ("upstream", format!("upstream='{}'\n", candidate.upstream)),
+        ];
+        for (scope, selector) in selectors {
+            let config: crate::traffic::TrafficConfig = toml::from_str(&format!(
+                "[[rules]]\nid='limit'\n{selector}limits={{max_concurrent=1}}\n"
+            ))
+            .unwrap();
+            routing.state.lock().unwrap().traffic = Traffic::new(&config);
+            let identity = crate::traffic::Identity {
+                team: Some("team-one".into()),
+                member: Some("member-one".into()),
+                key: "key-one".into(),
+            };
+            let mut first = Admission::default();
+            first.identity = identity.clone();
+            routing
+                .admit_fixed("team", "chat", &candidate, &mut first)
+                .unwrap();
+            let mut second = Admission::default();
+            second.identity = identity;
+            let limit = routing
+                .admit_fixed("team", "chat", &candidate, &mut second)
+                .unwrap_err();
+            assert_eq!((limit.scope, limit.kind), (scope, "concurrency"));
+            drop(first);
+        }
+    }
+
+    #[test]
+    fn websocket_event_mode_is_opt_in() {
+        let defaults: crate::traffic::TrafficConfig = toml::from_str("").unwrap();
+        let enabled: crate::traffic::TrafficConfig =
+            toml::from_str("websocket_events = true").unwrap();
+        assert!(!defaults.websocket_events);
+        assert!(enabled.websocket_events);
     }
 
     #[test]

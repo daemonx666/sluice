@@ -112,6 +112,19 @@ Grok Imagine Video 也使用同一套任务入口。将上游 `video_provider` �
 
 客户端可用 `Idempotency-Key` 关联创建重试。与原请求体一致的重试返回同一作业 ID，同键不同请求返回 409。遇到出站后超时或供应商未确认时保留 `submission_unknown`，通过 `submission_request_id` 核查用量与账单。幂等键在配置保留期内有效。媒体预算预留由对账结算。
 
+### WebSocket 消息级限流（待验收）
+
+默认仍按连接计入限流。可在 `[traffic]` 中设置 `websocket_events = true`，使 Realtime 和 Responses WebSocket 的每次 `response.create` 使用现有调用方、模型、账号和规则限额；握手只选路，连接仍固定上游账号。RPM 按生成次数计算，并发占用到上游终态或断开；Token 按每次终态用量结算，缺失用量保留预留。
+
+此模式下 Realtime 支持手动发起的文本、图片和工具生成，同一连接最多一个待绑定或活动响应。音频、二进制音频和自动语音检测使用连接级模式。Responses WebSocket 的生成入口为 `response.create`，`response.steer` 适用于连接级模式。限流拒绝帧在网关终止，Realtime 取消等待上游终态，首次取消五秒未确认时连接关闭。
+
+Redis 准入失败或结果未知时沿用既有保守计数语义。已经写入的 RPM 记录保留到原滑动窗口结束，未确认的 Token 预留最长保留原有 31 分钟租期，并发租约通过既有异步清理及到期回收。连接中断时，已确认和未知用量继续沿用原连接账本的汇总与预留规则。
+
+```toml
+[traffic]
+websocket_events = true
+```
+
 ### 实时 WebSocket
 
 `GET /v1/realtime?model=<别名>` 使用调用方 Bearer Key 握手。上游模型声明 `realtime` 与 `streaming = true`。音频、图片和函数工具受该模型的能力限制。每条连接固定到同一个上游账号并占用并发名额，单帧或消息最大 1 MiB，会话最长 30 分钟，关闭后释放。完整的 `response.done` 累计为一条会话用量；媒体费率通过预算对账。[完整配置](examples/realtime-routing.toml) · [Realtime 事件协议](https://developers.openai.com/api/reference/python/resources/realtime/methods/connect)

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,16 +11,19 @@ import unittest
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from gateway_e2e import BINARY, ROOT, free_port
+from distributed_traffic import LocalRedis
 
 CALLER = "responses-ws-private-caller"
 OTHER = "responses-ws-private-other"
 ACCOUNT = "responses-ws-private-account"
 
 
-class ResponsesWS(unittest.IsolatedAsyncioTestCase):
+class ResponsesWS(LocalRedis, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        if self._testMethodName.startswith("test_event_mode_redis_"):
+            self.start_redis()
         self.handshakes = []
         self.traceparents = []
         self.frames = []
@@ -28,6 +32,10 @@ class ResponsesWS(unittest.IsolatedAsyncioTestCase):
         self.received = asyncio.Queue()
         self.disconnected = asyncio.Queue()
         self.sequence = 0
+        self.token_usage = None
+        self.bad_terminal = False
+        self.wrong_lane = False
+        self.unsolicited = False
         self.held_lane = None
         self.release_held = asyncio.Event()
         self.ws_server = await websockets.serve(self.provider, "127.0.0.1", 0, compression=None)
@@ -61,6 +69,11 @@ models = ["hidden"]
 [traffic.models.voice]
 max_concurrent = 1
 ''')
+        if self._testMethodName.startswith("test_event_mode_"):
+            contents = path.read_text().replace('[traffic.models.voice]', '[traffic]\nwebsocket_events = true\n[traffic.models.voice]\nrequests_per_minute = 2')
+            if self._testMethodName == "test_event_mode_out_of_order_lanes":
+                contents = contents.replace("requests_per_minute = 2\nmax_concurrent = 1", "requests_per_minute = 4\nmax_concurrent = 2")
+            path.write_text(contents)
         if self._testMethodName.startswith("test_request_policy_"):
             with path.open("a") as config:
                 config.write('''
@@ -69,10 +82,21 @@ protocols = ["responses_websocket"]
 blocked_literals = ["blocked-ws-example"]
 redacted_literals = ["secret-ws-example"]
 ''')
+        if self._testMethodName == "test_event_mode_tokens_settle":
+            self.token_usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            with path.open("a") as config:
+                config.write('\n[[traffic.rules]]\nid = "event-tokens"\ntokens = { input_per_minute = 5, reserve_input = 4, reserve_output = 1 }\n')
+        if self._testMethodName.startswith("test_event_mode_redis_"):
+            with path.open("a") as config:
+                config.write('\n[distributed_traffic]\nurl_env = "TEST_WS_REDIS"\nnamespace = "ws-events"\n')
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), RESPONSES_WS_ACCOUNT=ACCOUNT,
                    RESPONSES_WS_CALLER=CALLER, RESPONSES_WS_OTHER=OTHER)
+        if self._testMethodName.startswith("test_event_mode_redis_"):
+            env["TEST_WS_REDIS"] = f"redis://127.0.0.1:{self.redis_port}/0"
+        self.gateway_env = env
+        self.gateway_config = path
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
         self.addCleanup(self.stop_process)
         async def wait_ready():
@@ -171,9 +195,15 @@ redacted_literals = ["secret-ws-example"]
                     {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": "{}"},
                     {"type": "response.completed", "response": {**response, "status": "completed"}},
                 ]
+                if self.token_usage is not None:
+                    events[-1]["response"]["usage"] = self.token_usage
+                if self.bad_terminal:
+                    events[-1]["response"]["id"] = "unknown-response"
                 for event in events:
                     if lane is not None:
                         event["stream_id"] = lane
+                if self.wrong_lane:
+                    events[-1]["stream_id"] = "wrong-lane"
                 if lane == self.held_lane:
                     await ws.send(json.dumps(events[0]))
                     async def finish_held(remaining):
@@ -187,6 +217,10 @@ redacted_literals = ["secret-ws-example"]
                 else:
                     for event in events:
                         await ws.send(json.dumps(event))
+                    if self.unsolicited:
+                        extra = {"type": "response.created", "stream_id": lane,
+                                 "response": {**response, "id": "unsolicited", "previous_response_id": upstream_id}}
+                        await ws.send(json.dumps(extra))
         except ConnectionClosed:
             pass
         finally:
@@ -224,6 +258,194 @@ redacted_literals = ["secret-ws-example"]
             pass
         self.assertEqual((len(self.handshakes), len(self.frames)), before)
         await ws.close()
+
+    async def test_event_mode_each_response_consumes_rate(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        for lane in ("a", "b"):
+            await ws.send(json.dumps(self.frame(lane)))
+            await self.result(ws)
+        before = len(self.frames)
+        await ws.send(json.dumps(self.frame("c")))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "error")
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_concurrency_rejection_preserves_active_lane(self):
+        self.held_lane = "a"
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        before = len(self.frames)
+        await ws.send(json.dumps(self.frame("b")))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "error")
+        self.assertEqual(len(self.frames), before)
+        self.release_held.set()
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.function_call_arguments.delta")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.completed")
+        await ws.send(json.dumps(self.frame("b")))
+        await self.result(ws)
+
+    async def test_event_mode_tokens_settle(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        for lane in ("a", "b"):
+            await ws.send(json.dumps(self.frame(lane)))
+            await self.result(ws)
+        self.assertEqual(len(self.frames), 2)
+
+    async def test_event_mode_unknown_terminal_closes_and_releases(self):
+        self.bad_terminal = True
+        ws = await self.connect()
+        await ws.send(json.dumps(self.frame("a")))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.function_call_arguments.delta")
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+        await ws.close()
+        self.bad_terminal = False
+        replacement = await self.connect()
+        self.addAsyncCleanup(replacement.close)
+        await replacement.send(json.dumps(self.frame("b")))
+        await self.result(replacement)
+
+    async def test_event_mode_unsolicited_response_never_persists(self):
+        self.unsolicited = True
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        frame = self.frame("a")
+        frame["store"] = True
+        await ws.send(json.dumps(frame))
+        await self.result(ws)
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+        with sqlite3.connect(Path(self.temp.name) / "responses.sqlite") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM responses").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM responses WHERE upstream_id = ?", ("unsolicited",)).fetchone()[0], 0)
+
+    async def test_event_mode_conflicting_terminal_lane_closes(self):
+        self.wrong_lane = True
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.function_call_arguments.delta")
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+
+    async def test_event_mode_out_of_order_lanes(self):
+        self.held_lane = "a"
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+        await ws.send(json.dumps(self.frame("b")))
+        await self.result(ws)
+        await ws.send(json.dumps(self.frame("c")))
+        await self.result(ws)
+        self.release_held.set()
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.function_call_arguments.delta")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.completed")
+
+    async def test_event_mode_redis_unavailable_blocks_event(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        await self.result(ws)
+        self.stop_redis()
+        before = len(self.frames)
+        await ws.send(json.dumps(self.frame("b")))
+        error = json.loads(await asyncio.wait_for(ws.recv(), 8))
+        self.assertEqual(error["status"], 503)
+        self.assertEqual(error["error"]["type"], "server_error")
+        self.assertEqual(error["error"]["code"], "distributed_traffic_unavailable")
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_redis_two_nodes_share_event_limit(self):
+        port = free_port()
+        config = Path(self.temp.name) / "node2.toml"
+        config.write_text(self.gateway_config.read_text().replace(
+            f'listen = "127.0.0.1:{self.port}"', f'listen = "127.0.0.1:{port}"', 1))
+        log = open(Path(self.temp.name) / "gateway2.log", "w+")
+        self.addCleanup(log.close)
+        env = dict(self.gateway_env, SLUICE_CONFIG=str(config))
+        node = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=log, stderr=log)
+        def stop_node():
+            if node.poll() is None:
+                node.terminate()
+                node.wait(timeout=3)
+        self.addCleanup(stop_node)
+        async def wait_ready():
+            while True:
+                if node.poll() is not None:
+                    log.flush()
+                    log.seek(0)
+                    self.fail("second gateway exited: " + log.read())
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.write(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    reply = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    if b" 200 " in reply.split(b"\r\n", 1)[0]:
+                        return
+                except OSError:
+                    pass
+                await asyncio.sleep(0.05)
+        await asyncio.wait_for(wait_ready(), 10)
+        self.held_lane = "a"
+        first = await self.connect()
+        self.addAsyncCleanup(first.close)
+        await first.send(json.dumps(self.frame("a")))
+        self.assertEqual(json.loads(await asyncio.wait_for(first.recv(), 3))["type"], "response.created")
+        second = await websockets.connect(f"ws://127.0.0.1:{port}/v1/responses",
+            additional_headers={"Authorization": "Bearer " + CALLER}, proxy=None)
+        self.addAsyncCleanup(second.close)
+        await second.send(json.dumps(self.frame("b")))
+        error = json.loads(await asyncio.wait_for(second.recv(), 3))
+        self.assertEqual(error["error"]["scope"], "model")
+        self.assertEqual(error["error"]["kind"], "concurrency")
+        self.assertEqual(len(self.frames), 1)
+        self.release_held.set()
+
+    async def test_event_mode_redis_concurrency_released_on_terminal(self):
+        self.held_lane = "a"
+        first = await self.connect()
+        self.addAsyncCleanup(first.close)
+        await first.send(json.dumps(self.frame("a")))
+        self.assertEqual(json.loads(await asyncio.wait_for(first.recv(), 3))["type"], "response.created")
+        second = await self.connect()
+        self.addAsyncCleanup(second.close)
+        await second.send(json.dumps(self.frame("b")))
+        self.assertEqual(json.loads(await asyncio.wait_for(second.recv(), 3))["type"], "error")
+        self.assertEqual(len(self.frames), 1)
+        self.release_held.set()
+        for _ in range(2):
+            await asyncio.wait_for(first.recv(), 3)
+        # Redis release is asynchronous; retry on fresh connections until observed.
+        async def retry():
+            while True:
+                ws = await self.connect()
+                await ws.send(json.dumps(self.frame("b")))
+                value = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                if value["type"] == "response.created":
+                    await ws.close()
+                    return
+                await ws.close()
+                await asyncio.sleep(0.05)
+        await asyncio.wait_for(retry(), 3)
+
+    async def test_event_mode_steer_is_not_forwarded(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        response_id, _ = await self.result(ws)
+        before = len(self.frames)
+        await ws.send(json.dumps({"type": "response.steer", "previous_response_id": response_id, "input": "next"}))
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+        self.assertEqual(len(self.frames), before)
 
     async def test_traceparent_propagates_to_upstream(self):
         trace_id = "12345678901234567890123456789012"

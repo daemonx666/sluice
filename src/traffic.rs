@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrafficConfig {
+    pub websocket_events: bool,
     pub rules: Vec<Rule>,
     pub callers: BTreeMap<String, Limits>,
     pub models: BTreeMap<String, Limits>,
@@ -363,6 +364,7 @@ mod tests {
     }
     fn traffic() -> Traffic {
         Traffic::new(&TrafficConfig {
+            websocket_events: false,
             rules: Vec::new(),
             callers: [("c".into(), limit(Some(2), Some(1)))].into(),
             models: [("m".into(), limit(Some(2), None))].into(),

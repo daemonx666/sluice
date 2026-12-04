@@ -30,6 +30,7 @@ class RealtimeWS(unittest.IsolatedAsyncioTestCase):
         self.received = asyncio.Queue()
         self.disconnected = asyncio.Queue()
         self.abort_on_response = False
+        self.hold_response = False
         self.server = await websockets.serve(self.upstream, "127.0.0.1", 0, compression=None)
         self.addAsyncCleanup(self.stop_server)
         upstream = self.server.sockets[0].getsockname()[1]
@@ -89,6 +90,9 @@ tiers = [{{ min_input_tokens = 0, input_micros_per_million = 1, output_micros_pe
 daily_limit_micros = 5
 reservation_micros = 5
 ''')
+        if self._testMethodName.startswith("test_event_mode_"):
+            contents = path.read_text().replace('[traffic.models.voice]', '[traffic]\nwebsocket_events = true\n[traffic.models.voice]\nrequests_per_minute = 2')
+            path.write_text(contents)
         if self._testMethodName.startswith("test_request_policy_"):
             with path.open("a") as config:
                 config.write('''
@@ -168,6 +172,8 @@ redacted_literals = ["secret-ws-example"]
                     turn += 1
                     await ws.send(json.dumps({"type": "response.created", "event_id": "evt_3", "response":
                                               {"id": f"resp_local_{turn}", "object": "realtime.response", "status": "in_progress", "model": model, "output": []}}))
+                    if self.hold_response:
+                        continue
                     if model == "grok-voice-latest":
                         await ws.send(json.dumps({"type": "response.function_call_arguments.done",
                                                   "call_id": "grok-call-local", "name": "lookup", "arguments": "{}"}))
@@ -190,6 +196,83 @@ redacted_literals = ["secret-ws-example"]
         event = json.loads(await asyncio.wait_for(ws.recv(), 3))
         self.assertEqual(event["type"], "session.created")
         self.assertEqual(event["session"]["model"], alias)
+
+    async def test_event_mode_each_response_consumes_rate_and_handshake_is_free(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        for _ in range(2):
+            await ws.send(json.dumps({"type": "response.create"}))
+            self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.created")
+            self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "response.done")
+        before = len(self.frames)
+        await ws.send(json.dumps({"type": "response.create"}))
+        rejection = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(rejection["type"], "error")
+        self.assertEqual(rejection["status"], 429)
+        self.assertEqual(rejection["error"]["type"], "rate_limit_error")
+        self.assertEqual(rejection["error"]["scope"], "model")
+        self.assertEqual(rejection["error"]["kind"], "rate")
+        self.assertIn("retry_after", rejection["error"])
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_cancel_keeps_response_permit(self):
+        self.hold_response = True
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        await ws.send(json.dumps({"type": "response.create"}))
+        created = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        await ws.send(json.dumps({"type": "response.cancel", "response_id": created["response"]["id"]}))
+        self.assertEqual((await asyncio.wait_for(self.received.get(), 3))["type"], "response.create")
+        self.assertEqual((await asyncio.wait_for(self.received.get(), 3))["type"], "response.cancel")
+        before = len(self.frames)
+        await ws.send(json.dumps({"type": "response.create"}))
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "error")
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_repeated_cancel_does_not_extend_deadline(self):
+        self.hold_response = True
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        await ws.send(json.dumps({"type": "response.create"}))
+        created = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        cancel = json.dumps({"type": "response.cancel", "response_id": created["response"]["id"]})
+        await ws.send(cancel)
+        await asyncio.sleep(2)
+        await ws.send(cancel)
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 4)
+
+    async def test_event_mode_old_response_cancel_does_not_start_timeout(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        await ws.send(json.dumps({"type": "response.create"}))
+        first = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        await asyncio.wait_for(ws.recv(), 3)
+        self.hold_response = True
+        await ws.send(json.dumps({"type": "response.create"}))
+        await asyncio.wait_for(ws.recv(), 3)
+        await ws.send(json.dumps({"type": "response.cancel", "response_id": first["response"]["id"]}))
+        await asyncio.sleep(5.3)
+        await ws.send(json.dumps({"type": "response.create"}))
+        error = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(error["error"]["code"], "realtime_response_in_progress")
+
+    async def test_event_mode_rejects_audio_and_vad_before_upstream(self):
+        await self.check_blocked_frame("model=voice", {"type": "response.create", "response": {"input": [{"type": "message", "role": "user", "content": [{"type": "input_audio", "audio": "AQID"}]}]}}, "voice")
+        await self.check_blocked_frame("model=voice", {"type": "input_audio_buffer.append", "audio": "AQID"}, "voice")
+        await self.check_blocked_frame("model=voice", {"type": "session.update", "session": {"turn_detection": {"type": "server_vad"}}}, "voice")
+        ws = await self.connect("model=grok")
+        await self.initial(ws, "grok")
+        before = len(self.frames)
+        await ws.send(b"audio")
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
+        self.assertEqual(len(self.frames), before)
+        await ws.close()
 
     async def test_traceparent_propagates_to_upstream(self):
         trace_id = "12345678901234567890123456789012"
