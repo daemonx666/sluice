@@ -3,6 +3,7 @@ import asyncio
 import http.client
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -217,6 +218,39 @@ redacted_literals = ["secret-ws-example"]
         self.assertEqual(rejection["error"]["scope"], "model")
         self.assertEqual(rejection["error"]["kind"], "rate")
         self.assertIn("retry_after", rejection["error"])
+        self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_catalog_reload_rechecks_model_permission(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        self.assertIn("voice-real", self.handshakes[0][0])
+        path = Path(self.temp.name) / "config.toml"
+        source = path.read_text().replace('model = "voice-real" }', 'model = "text-real" }', 1)
+        source = source.replace('models = ["voice", "grok", "text-only", "no-realtime"]',
+                                'models = ["grok", "text-only", "no-realtime"]')
+        path.write_text(source)
+        os.kill(self.proc.pid, signal.SIGHUP)
+
+        def model_list():
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+            try:
+                conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + CALLER})
+                return json.loads(conn.getresponse().read())
+            finally:
+                conn.close()
+
+        async def revoked():
+            while True:
+                data = await asyncio.to_thread(model_list)
+                if "voice" not in [entry["id"] for entry in data["data"]]:
+                    return
+                await asyncio.sleep(0.05)
+        await asyncio.wait_for(revoked(), 5)
+        before = len(self.frames)
+        await ws.send(json.dumps({"type": "response.create"}))
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 3)
         self.assertEqual(len(self.frames), before)
 
     async def test_event_mode_ip_limit(self):

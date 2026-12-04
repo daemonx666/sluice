@@ -26,6 +26,7 @@ pub async fn get(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
+    let catalog = g.catalog();
     let id = uuid::Uuid::new_v4().to_string();
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
@@ -33,7 +34,7 @@ pub async fn get(
     if uri.query().is_some() {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_settings_query");
     }
-    let Some(allowed) = g.config.callers.get(caller) else {
+    let Some(allowed) = catalog.config.callers.get(caller) else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     let Some(store) = &g.usage else {
@@ -54,6 +55,7 @@ pub async fn get(
 }
 
 pub async fn put(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    let catalog = g.catalog();
     let id = uuid::Uuid::new_v4().to_string();
     let Some(caller) = g.auth.identify(req.headers()).await.map(str::to_owned) else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
@@ -61,7 +63,7 @@ pub async fn put(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     if req.uri().query().is_some() {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_settings_query");
     }
-    let Some(allowed) = g.config.callers.get(&caller) else {
+    let Some(allowed) = catalog.config.callers.get(&caller) else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     let body = match tokio::time::timeout(BODY_TIMEOUT, to_bytes(req.into_body(), MAX_BODY)).await {

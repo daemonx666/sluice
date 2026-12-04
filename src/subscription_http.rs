@@ -41,6 +41,7 @@ pub async fn list(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
+    let catalog = g.catalog();
     let id = uuid::Uuid::new_v4().to_string();
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
@@ -57,9 +58,11 @@ pub async fn list(
     if !subscriptions.required_callers.contains(caller) {
         return error(&id, StatusCode::NOT_FOUND, "subscriptions_not_found");
     }
-    let (Some(store), Some(pricing), Some(caller_config)) =
-        (&g.usage, &config.pricing, g.config.callers.get(caller))
-    else {
+    let (Some(store), Some(pricing), Some(caller_config)) = (
+        &g.usage,
+        &config.pricing,
+        catalog.config.callers.get(caller),
+    ) else {
         return error(
             &id,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -106,6 +109,7 @@ struct Purchase {
 }
 
 pub async fn purchase(State(g): State<Arc<Gateway>>, req: Request) -> Response {
+    let catalog = g.catalog();
     let id = uuid::Uuid::new_v4().to_string();
     let Some(caller) = g.auth.identify(req.headers()).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
@@ -122,9 +126,11 @@ pub async fn purchase(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let Some(key) = idempotency_key(req.headers()) else {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_idempotency_key");
     };
-    let (Some(store), Some(pricing), Some(caller_config)) =
-        (&g.usage, &config.pricing, g.config.callers.get(caller))
-    else {
+    let (Some(store), Some(pricing), Some(caller_config)) = (
+        &g.usage,
+        &config.pricing,
+        catalog.config.callers.get(caller),
+    ) else {
         return error(
             &id,
             StatusCode::SERVICE_UNAVAILABLE,

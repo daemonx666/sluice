@@ -304,11 +304,11 @@ byId("config-apply").addEventListener("click", () => {
   if (staging) {
     confirm("stage", body, "保存待生效配置？", "网关继续使用当前配置，重启后加载这个版本。");
   } else {
-    confirm("apply", body, "应用账号配置？", "保存后立即更新运行中的账号池。");
+    confirm("apply", body, "应用配置？", "保存后立即更新账号和模型路由目录。");
   }
 });
 byId("config-rollback").addEventListener("click", () => {
-  if (!running) confirm("rollback", { revision: snapshot.revision, allow_stage: true }, "回滚配置？", "上一版将写回配置文件。涉及模型和路由的回滚在重启时生效。");
+  if (!running) confirm("rollback", { revision: snapshot.revision, allow_stage: true }, "回滚配置？", "恢复上一版账号和模型路由目录，后续请求继续检查当前权限。");
 });
 async function publishRevision(body) {
   const current = session;

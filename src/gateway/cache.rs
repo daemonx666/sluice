@@ -60,8 +60,9 @@ pub async fn list(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
+    let catalog = g.catalog();
     let mut audit = Audit::with_headers(&headers);
-    audit.route_revision = g.routing.current_revision();
+    audit.route_revision.clone_from(&catalog.revision);
     audit.protocol = Protocol::Gemini;
     let Some(caller) = g
         .auth
@@ -94,7 +95,11 @@ pub async fn list(
     let next = has_next.then(|| rows.last().expect("nonempty page").0.public_id.clone());
     let visible: Vec<Value> = rows
         .into_iter()
-        .filter(|(binding, _)| g.config.callers[caller].models.contains(&binding.alias))
+        .filter(|(binding, _)| {
+            catalog.config.callers[caller]
+                .models
+                .contains(&binding.alias)
+        })
         .map(|(_, metadata)| metadata)
         .collect();
     let mut body = json!({"cachedContents":visible});

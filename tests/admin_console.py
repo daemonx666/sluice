@@ -112,7 +112,7 @@ class AdminConsole(unittest.TestCase):
         self.assert_no_saved_secret(page, OPERATOR)
         self.assertEqual(errors, [])
 
-    def test_operator_stages_route_with_separate_active_revision(self):
+    def test_operator_applies_route_and_refreshes_active_revision(self):
         page, errors = self.browser()
         self.login(page, OPERATOR)
         original = self.path.read_text()
@@ -123,18 +123,18 @@ class AdminConsole(unittest.TestCase):
         page.locator("#config-toml").fill(staged)
         with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/preview")):
             page.locator("#config-preview").click()
-        stage = page.get_by_role("button", name="保存待生效配置", exact=True)
-        expect(stage).to_be_enabled()
-        stage.click()
+        apply = page.get_by_role("button", name="应用", exact=True)
+        expect(apply).to_be_enabled()
+        apply.click()
         dialog = page.locator("#confirm")
         expect(dialog).to_be_visible()
-        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/stage")) as pending:
+        with page.expect_response(lambda r: r.url.endswith("/admin/v1/config/apply")) as pending:
             dialog.get_by_role("button", name="确认").click()
         self.assertEqual(pending.value.status, 200)
-        expect(page.locator("#config-result")).to_have_text("已保存，等待重启生效。")
-        expect(page.locator("#revision")).to_have_text(active)
-        expect(page.locator("#staged-revision")).to_have_text(pending.value.json()["revision"])
-        expect(page.locator("#models")).to_contain_text("real-model")
+        expect(page.locator("#config-result")).to_have_text("配置已应用。")
+        expect(page.locator("#revision")).to_have_text(pending.value.json()["revision"])
+        expect(page.locator("#revision")).not_to_have_text(active)
+        expect(page.locator("#models")).to_contain_text("changed-model")
         self.assertEqual(self.path.read_text(), staged)
         self.assertEqual(errors, [])
 

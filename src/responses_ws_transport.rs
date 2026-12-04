@@ -612,6 +612,10 @@ pub async fn relay(
         audit.finish(401, "invalid_api_key");
         return;
     }
+    if !gateway.model_allowed(&audit.caller, &scope.alias) {
+        audit.finish(404, "model_not_found");
+        return;
+    }
     if event_mode {
         match crate::gateway::admit_websocket_event(gateway, &audit, &scope.candidate).await {
             Ok(permit) => {
@@ -624,6 +628,11 @@ pub async fn relay(
                 return;
             }
         }
+    }
+    if !gateway.model_allowed(&audit.caller, &scope.alias) {
+        event_pending.clear();
+        audit.finish(404, "model_not_found");
+        return;
     }
     if !matches!(
         timeout(
@@ -655,6 +664,7 @@ pub async fn relay(
                 let output=match message {
                     ClientMessage::Text(text) => {
                         if !dispatch.allows(&audit.caller).await { outcome=(401,"invalid_api_key"); break; }
+                        if !gateway.model_allowed(&audit.caller, &scope.alias) { outcome=(404,"model_not_found"); break; }
                         if text.len()>MAX_FRAME_BYTES { outcome=(400,"responses_ws_invalid_event"); break; }
                         let Ok(mut value)=serde_json::from_str::<Value>(&text) else { outcome=(400,"responses_ws_invalid_event"); break; };
                         if let Some(policy) = &scope.policy
@@ -690,6 +700,10 @@ pub async fn relay(
                         }
                         if protect_parent(&scope,&state,&parent_request,&mut leases,deadline.min(Instant::now()+TIMEOUT)).await.is_err() {
                             outcome=(503,"resource_lease_unavailable");break;
+                        }
+                        if parent_request.get("type").and_then(Value::as_str) == Some("response.create") && !gateway.model_allowed(&audit.caller, &scope.alias) {
+                            if let Some(lane) = &create_lane { event_pending.remove(lane); }
+                            outcome=(404,"model_not_found"); break;
                         }
                         Message::Text(value.to_string().into())
                     }

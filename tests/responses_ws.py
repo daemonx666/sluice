@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -73,6 +74,8 @@ max_concurrent = 1
             contents = path.read_text().replace('[traffic.models.voice]', '[traffic]\nwebsocket_events = true\n[traffic.models.voice]\nrequests_per_minute = 2')
             if self._testMethodName == "test_event_mode_out_of_order_lanes":
                 contents = contents.replace("requests_per_minute = 2\nmax_concurrent = 1", "requests_per_minute = 4\nmax_concurrent = 2")
+            if self._testMethodName == "test_event_mode_redis_revoke_during_pending_admission":
+                contents = contents.replace("requests_per_minute = 2\n", "")
             path.write_text(contents)
         if self._testMethodName == "test_event_mode_ip_limit":
             with path.open("a") as config:
@@ -374,6 +377,70 @@ redacted_literals = ["secret-ws-example"]
         self.assertEqual(error["error"]["type"], "server_error")
         self.assertEqual(error["error"]["code"], "distributed_traffic_unavailable")
         self.assertEqual(len(self.frames), before)
+
+    async def test_event_mode_redis_revoke_during_pending_admission(self):
+        ws = await self.connect()
+        self.addAsyncCleanup(ws.close)
+        await ws.send(json.dumps(self.frame("a")))
+        await self.result(ws)
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.redis_port)
+        writer.write(b"*4\r\n$6\r\nCLIENT\r\n$5\r\nPAUSE\r\n$4\r\n5000\r\n$5\r\nWRITE\r\n")
+        await writer.drain()
+        self.assertEqual(await reader.readline(), b"+OK\r\n")
+        writer.close()
+        await writer.wait_closed()
+        admission_deadline = asyncio.get_running_loop().time() + 1.5
+        before = len(self.frames)
+        await ws.send(json.dumps(self.frame("b")))
+
+        log_path = Path(self.temp.name) / "gateway.log"
+        async def wait_log(event, count):
+            while log_path.read_text().count(event) < count:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(wait_log("websocket_event_admission_started", 2),
+                               admission_deadline - asyncio.get_running_loop().time())
+        original = self.gateway_config.read_text()
+        source = original.replace('models = ["voice"]', 'models = ["hidden"]', 1)
+        self.gateway_config.write_text(source)
+        os.kill(self.proc.pid, signal.SIGHUP)
+
+        async def wait_models(expected, excluded):
+            while True:
+                reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+                request = ("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                           + CALLER + "\r\nConnection: close\r\n\r\n")
+                writer.write(request.encode())
+                await writer.drain()
+                result = await reader.read()
+                writer.close()
+                await writer.wait_closed()
+                if expected in result and excluded not in result:
+                    return
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(wait_models(b'"hidden"', b'"voice"'),
+                               admission_deadline - asyncio.get_running_loop().time())
+        async def unpause_redis():
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.redis_port)
+            try:
+                writer.write(b"*2\r\n$6\r\nCLIENT\r\n$7\r\nUNPAUSE\r\n")
+                await writer.drain()
+                self.assertEqual(await reader.readline(), b"+OK\r\n")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        await asyncio.wait_for(unpause_redis(), admission_deadline - asyncio.get_running_loop().time())
+        await asyncio.wait_for(wait_log('"event":"websocket_event_admitted"', 2), 2)
+        with self.assertRaises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 8)
+        self.assertEqual(len(self.frames), before)
+        self.gateway_config.write_text(original)
+        os.kill(self.proc.pid, signal.SIGHUP)
+        await asyncio.wait_for(wait_models(b'"voice"', b'"hidden"'), 5)
+        replacement = await self.connect()
+        self.addAsyncCleanup(replacement.close)
+        await replacement.send(json.dumps(self.frame("c")))
+        await self.result(replacement)
 
     async def test_event_mode_redis_two_nodes_share_event_limit(self):
         port = free_port()

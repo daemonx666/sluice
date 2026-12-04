@@ -163,6 +163,8 @@ pub struct AttemptRecord {
     pub reason: String,
     pub status: Option<u16>,
     pub dispatched: bool,
+    #[serde(skip)]
+    pub(crate) confirmed_not_dispatched: bool,
     pub cost: Option<crate::pricing::Quote>,
 }
 
@@ -631,6 +633,7 @@ impl Store {
                     reason: r.get(4)?,
                     status: r.get(5)?,
                     dispatched: r.get(6)?,
+                    confirmed_not_dispatched: false,
                     cost: read_quote(r, 7)?,
                 })).map_err(|_| ())?;
                 record.attempts = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ())?;
@@ -727,6 +730,13 @@ fn write_record(conn: &mut Connection, record: &mut UsageRecord) -> Result<(), (
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| ())?;
+    if record
+        .attempts
+        .iter()
+        .any(|attempt| attempt.confirmed_not_dispatched && attempt.dispatched)
+    {
+        return Err(());
+    }
     if tx.is_postgres() {
         let mut statement = tx
             .prepare("SELECT attempt_index FROM sluice_dispatch WHERE request_id=?1")
@@ -741,7 +751,7 @@ fn write_record(conn: &mut Connection, record: &mut UsageRecord) -> Result<(), (
                 .iter_mut()
                 .find(|attempt| attempt.index == index)
                 .ok_or(())?;
-            if !attempt.dispatched {
+            if !attempt.dispatched && !attempt.confirmed_not_dispatched {
                 attempt.dispatched = true;
                 record.upstream_cost_micros = None;
             }

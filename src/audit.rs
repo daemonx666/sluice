@@ -100,6 +100,7 @@ pub async fn trace_middleware(
 }
 
 pub struct Audit {
+    pub(crate) catalog: Option<Arc<crate::gateway::CatalogSnapshot>>,
     pub id: String,
     pub trace: Trace,
     pub route_revision: String,
@@ -111,6 +112,7 @@ pub struct Audit {
     pub account: String,
     pub model: String,
     pub attempts: usize,
+    dispatch_intent_acknowledged: bool,
     dispatched_count: usize,
     pub admission: Admission,
     pub shared_admission: SharedAdmission,
@@ -136,6 +138,7 @@ impl Audit {
     pub fn new() -> Self {
         crate::metrics::start();
         Self {
+            catalog: None,
             id: Uuid::new_v4().to_string(),
             trace: Trace::from_headers(&axum::http::HeaderMap::new()),
             route_revision: String::new(),
@@ -147,6 +150,7 @@ impl Audit {
             account: String::new(),
             model: String::new(),
             attempts: 0,
+            dispatch_intent_acknowledged: false,
             dispatched_count: 0,
             admission: Admission::default(),
             shared_admission: SharedAdmission::default(),
@@ -236,6 +240,7 @@ impl Audit {
     }
 
     pub fn begin_attempt(&mut self) {
+        self.dispatch_intent_acknowledged = false;
         self.attempt_span = Some(new_span());
         self.attempt_started = Some(Instant::now());
         tracing::info!(event="trace_attempt_started", trace_id=%self.trace.id, span_id=self.attempt_span.as_deref(),
@@ -250,6 +255,7 @@ impl Audit {
                 reason: "cancelled".into(),
                 status: None,
                 dispatched: false,
+                confirmed_not_dispatched: false,
                 cost: None,
             });
         }
@@ -275,12 +281,25 @@ impl Audit {
             model: attempt.model.clone(),
             issued,
         };
-        tokio::time::timeout_at(deadline, store.record_dispatch(intent))
+        let result = tokio::time::timeout_at(deadline, store.record_dispatch(intent))
             .await
-            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        self.dispatch_intent_acknowledged = matches!(result, Ok(true));
+        result
+    }
+
+    pub(crate) fn confirm_not_dispatched(&mut self) {
+        if self.dispatch_intent_acknowledged
+            && let Some(attempt) = self.attempt_rows.last_mut()
+            && !attempt.dispatched
+        {
+            attempt.confirmed_not_dispatched = true;
+        }
+        self.dispatch_intent_acknowledged = false;
     }
 
     pub fn dispatch_attempt(&mut self) {
+        self.dispatch_intent_acknowledged = false;
         self.dispatched_count = self.dispatched_count.saturating_add(1);
         if let Some(attempt) = self.attempt_rows.last_mut() {
             attempt.dispatched = true;

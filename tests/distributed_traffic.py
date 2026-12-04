@@ -406,9 +406,8 @@ streaming = true
         candidate = config_path.read_text().replace(
             'upstream = "normal", model = "real"', 'upstream = "normal", model = "v2"'
         ).replace("[upstreams.normal.models.real]", "[upstreams.normal.models.v2]")
-        body = {"revision": stored["revision"], "toml": candidate}
-        status, _, raw = self.request(second, "POST", "/admin/v1/config/stage", body, key=OPERATOR)
-        self.assertEqual(status, 200, raw)
+        self.assertNotEqual(candidate, config_path.read_text())
+        config_path.write_text(candidate)
         status, _, raw = self.request(second, "GET", status_path, key=VIEWER)
         self.assertEqual(status, 200, raw)
         staged = json.loads(raw)
@@ -446,6 +445,46 @@ streaming = true
         self.assertIn(winner["revision"], ("b" * 64, "c" * 64))
         self.wait_cluster(first, lambda value: value["desired"] == winner)
         self.assertEqual(self.cluster(isolated)["desired"], {"generation": 0, "revision": None})
+        status, _, raw = self.request(first, "POST", endpoint,
+                                      {"expected_generation": 4, "revision": None}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), {"generation": 5, "revision": None})
+        self.wait_cluster(second, lambda value: value["desired"] == {"generation": 5, "revision": None}
+                          and value["nodes_pending_revision"] == 0 and not value["config_drift"])
+
+        status, _, raw = self.request(second, "POST", "/admin/v1/config/apply",
+                                      {"revision": staged["revision"], "toml": candidate}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertFalse(json.loads(raw)["restart_required"])
+        self.wait_cluster(first, lambda value: value["desired"] == {"generation": 5, "revision": None}
+                          and value["nodes_pending_revision"] == 0 and value["config_drift"]
+                          and {node["revision"] for node in value["nodes"]} == {actual, mismatch})
+        status, _, raw = self.chat(second, "caller-model")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self.calls()[-1][2]["model"], "v2")
+        status, _, raw = self.chat(first, "caller-model")
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self.calls()[-1][2]["model"], "real")
+
+        status, _, raw = self.request(first, "GET", status_path, key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        first_status = json.loads(raw)
+        first_path = Path(self.temp.name) / f"gateway-{first}.toml"
+        first_candidate = first_path.read_text().replace(
+            'upstream = "normal", model = "real"', 'upstream = "normal", model = "v2"'
+        ).replace("[upstreams.normal.models.real]", "[upstreams.normal.models.v2]")
+        self.assertNotEqual(first_candidate, first_path.read_text())
+        status, _, raw = self.request(first, "POST", "/admin/v1/config/apply",
+                                      {"revision": first_status["revision"], "toml": first_candidate}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertFalse(json.loads(raw)["restart_required"])
+        self.wait_cluster(second, lambda value: value["desired"] == {"generation": 5, "revision": None}
+                          and value["nodes_pending_revision"] == 0 and not value["config_drift"]
+                          and {node["revision"] for node in value["nodes"]} == {mismatch})
+        for port in (first, second):
+            status, _, raw = self.chat(port, "caller-model")
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(self.calls()[-1][2]["model"], "v2")
         standalone = self.start_gateway("unused", distributed=False)
         status, _, raw = self.request(standalone, "POST", endpoint,
                                       {"expected_generation": 0, "revision": None}, key=OPERATOR)

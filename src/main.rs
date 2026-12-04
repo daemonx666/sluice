@@ -103,6 +103,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     gateway
         .routing
         .set_initial_revision(admin_state::revision(source.as_bytes()));
+    gateway.set_initial_catalog_revision(admin_state::revision(source.as_bytes()));
     gateway.cluster = node;
     if gateway.management.is_some() {
         gateway.admin_state = Some(admin_state::AdminState::new(path.clone(), &source));
@@ -511,12 +512,26 @@ fn start_reload(
                     return state.reload(&g);
                 }
                 let source = read_config_source(&path)?;
+                let _guard = g
+                    .catalog_publish_lock
+                    .lock()
+                    .map_err(|_| "catalog lock unavailable".to_string())?;
                 let config = parse_config(&source)?;
-                if !g.config.same_non_account_config(&config) {
+                if !g
+                    .catalog()
+                    .config
+                    .same_outside_accounts_and_catalog(&config)
+                {
                     return Err("non-account configuration changed; restart required".to_string());
                 }
-                g.routing
-                    .reload_accounts(&config, admin_state::revision(source.as_bytes()))?;
+                let revision = admin_state::revision(source.as_bytes());
+                let prepared = g
+                    .routing
+                    .prepare_accounts(&config)?
+                    .revision(revision.clone());
+                let catalog = g.prepare_catalog(config, revision)?;
+                g.routing.apply_accounts(prepared);
+                g.publish_catalog(catalog);
                 if let Some(cluster) = &g.cluster {
                     cluster.applied(&source);
                 }

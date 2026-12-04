@@ -292,6 +292,10 @@ fn state_error(id: &str, actor: &str, action: &'static str, err: AdminError) -> 
         AdminError::Conflict => (StatusCode::CONFLICT, "revision_conflict"),
         AdminError::RestartRequired => (StatusCode::CONFLICT, "restart_required"),
         AdminError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "management_unavailable"),
+        AdminError::CatalogCapacity => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "catalog_generation_capacity",
+        ),
     };
     audit(actor, action, code, id);
     error(id, status, code)
@@ -381,6 +385,7 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
 }
 
 pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role: Role) -> Response {
+    let (catalog, live_generations, max_generations) = g.catalog_status();
     let worker = Arc::clone(&g);
     let revisions = match tokio::time::timeout(
         TIMEOUT,
@@ -398,20 +403,31 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
         Ok(Ok(Err(err))) => return state_error(&id, &actor, "status", err),
         _ => return state_error(&id, &actor, "status", AdminError::Unavailable),
     };
-    let models: Vec<_> = g.config.models.iter().map(|(alias, targets)| {
+    let models: Vec<_> = catalog.config.models.iter().map(|(alias, targets)| {
         let targets: Vec<_> = targets.iter().map(|target| json!({"upstream":target.upstream,"model":target.model,
-            "profile":g.config.upstreams.get(&target.upstream).and_then(|u| u.models.get(&target.model))})).collect();
+            "profile":catalog.config.upstreams.get(&target.upstream).and_then(|u| u.models.get(&target.model))})).collect();
         json!({"alias":alias,"targets":targets})
     }).collect();
-    let callers: Vec<_> = g
+    let callers: Vec<_> = catalog
         .config
         .callers
         .iter()
         .map(|(id, caller)| json!({"id":id,"models":caller.models}))
         .collect();
     let accounts = g.routing.account_status();
-    let (routing_revision, canaries) = g.routing.canary_status();
-    let discovery = model_discovery(&g.config, &accounts);
+    let routing_revision = &catalog.revision;
+    let canaries: std::collections::BTreeMap<_, Vec<_>> = catalog
+        .config
+        .models
+        .iter()
+        .map(|(alias, targets)| {
+            (
+                alias.clone(),
+                targets.iter().map(|target| target.canary.clone()).collect(),
+            )
+        })
+        .collect();
+    let discovery = model_discovery(&catalog.config, &accounts);
     let mut admin = json!({"id":actor,"role":role});
     if role == Role::Operator
         && let Some(scopes) = g
@@ -427,7 +443,7 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some(),"response_cache":g.response_cache.as_ref().map(|cache| cache.status())}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"catalog_revision":routing_revision,"catalog_live_generations":live_generations,"catalog_max_generations":max_generations,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some(),"response_cache":g.response_cache.as_ref().map(|cache| cache.status())}),
     )
 }
 

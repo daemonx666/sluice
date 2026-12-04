@@ -114,11 +114,12 @@ fn model(config: &Config, alias: &str, team: Option<&str>) -> Option<Value> {
 }
 
 pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let catalog = g.catalog();
     let id = uuid::Uuid::new_v4().to_string();
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
-    let Some(caller_config) = g.config.callers.get(caller) else {
+    let Some(caller_config) = catalog.config.callers.get(caller) else {
         return error(
             &id,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -138,7 +139,7 @@ pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response
     let aliases: BTreeSet<_> = caller_config.models.iter().collect();
     let models: Vec<_> = aliases
         .into_iter()
-        .filter_map(|alias| model(&g.config, alias, team.as_deref()))
+        .filter_map(|alias| model(&catalog.config, alias, team.as_deref()))
         .collect();
     response(
         &id,

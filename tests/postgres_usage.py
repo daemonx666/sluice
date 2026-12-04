@@ -8,6 +8,7 @@ import hmac
 import http.client
 import json
 import os
+import signal
 from pathlib import Path
 import shutil
 import sqlite3
@@ -329,6 +330,77 @@ max_entry_bytes = 10000
         self.assertEqual(self.request(second, "POST", "/admin/v1/wallet/adjustments", credit, OPERATOR)[0], 200)
         wallet = self.wallet(second)
         self.assertEqual((wallet["balance_micros"], wallet["held_micros"]), (20, 20))
+
+    def test_revoked_account_after_dispatch_intent_releases_hold(self):
+        first, second = self.ports
+        credit = {"caller": "a", "reference": "intent-abort-credit", "delta_micros": 20}
+        self.assertEqual(self.request(first, "POST", "/admin/v1/wallet/adjustments", credit, OPERATOR)[0], 200)
+        psql = shutil.which("psql")
+        locker = subprocess.Popen([psql, self.pg_dsn, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, bufsize=1)
+        def stop_locker():
+            if locker.poll() is None:
+                locker.terminate()
+                locker.wait(timeout=5)
+            for pipe in (locker.stdin, locker.stdout, locker.stderr):
+                pipe.close()
+        self.addCleanup(stop_locker)
+        locker.stdin.write("BEGIN; LOCK TABLE sluice_dispatch IN SHARE MODE; SELECT 'lock_ready';\n")
+        locker.stdin.flush()
+        self.assertEqual(locker.stdout.readline().strip(), "lock_ready")
+        result = []
+        thread = threading.Thread(target=lambda: result.append(self.chat(first)), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        query = "SELECT count(*) FROM pg_locks WHERE relation='sluice_dispatch'::regclass AND mode='RowExclusiveLock' AND NOT granted"
+        while time.monotonic() < deadline:
+            check = subprocess.run([psql, self.pg_dsn, "-XAt", "-c", query], capture_output=True, text=True, timeout=3)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            if int(check.stdout.strip()) > 0:
+                break
+            time.sleep(0.03)
+        else:
+            self.fail("dispatch intent did not wait for PostgreSQL lock")
+
+        path = self.root / f"pg-config-{first}.toml"
+        original = path.read_text()
+        changed = original.replace('a = "LOCAL_SHARED_ACCOUNT"', 'a = { enabled = false, key_env = "LOCAL_SHARED_ACCOUNT" }', 1)
+        self.assertNotEqual(changed, original)
+        path.write_text(changed)
+        os.kill(self.procs[0].pid, signal.SIGHUP)
+        deadline = time.monotonic() + 3
+        log_path = self.root / f"pg-gateway-{first}.log"
+        while time.monotonic() < deadline:
+            if '"event":"accounts_reloaded"' in log_path.read_text():
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("account reload did not complete while intent was blocked")
+        locker.stdin.write("COMMIT; SELECT 'lock_released';\n")
+        locker.stdin.flush()
+        self.assertEqual(locker.stdout.readline().strip(), "lock_released")
+        thread.join(timeout=8)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result[0][0], 503, result)
+        request_id = result[0][1]["x-request-id"]
+        self.assertEqual(len(self.calls()), 0)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status, _, raw = self.request(second, "GET", "/v1/usage?request_id=" + request_id)
+            rows = json.loads(raw)["data"] if status == 200 else []
+            if rows:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("aborted usage did not persist")
+        self.assertFalse(rows[0]["attempts"][0]["dispatched"])
+        self.assertNotIn("confirmed_not_dispatched", rows[0]["attempts"][0])
+        self.assertEqual(self.wallet(second)["held_micros"], 0)
+        status, _, raw = self.request(second, "GET", "/admin/v1/usage/pending?caller=a", key=VIEWER)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["data"], [])
 
     def test_other_schema_cannot_join_same_namespace(self):
         schema = "sluice_test_" + uuid.uuid4().hex

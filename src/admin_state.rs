@@ -15,6 +15,7 @@ pub enum AdminError {
     Invalid,
     Conflict,
     Unavailable,
+    CatalogCapacity,
     RestartRequired,
 }
 
@@ -155,8 +156,10 @@ impl AdminState {
             return Err(AdminError::Invalid);
         }
         let config = crate::parse_config(source).map_err(|_| AdminError::Invalid)?;
-        let restart_required = !g.config.same_non_account_config(&config);
-        let can_stage = restart_required && g.config.same_outside_accounts_and_models(&config);
+        let current = g.catalog();
+        let restart_required = !current.config.same_outside_accounts_and_catalog(&config);
+        let can_stage =
+            restart_required && current.config.same_outside_accounts_and_models(&config);
         Ok((
             config,
             Preview {
@@ -195,6 +198,10 @@ impl AdminState {
         mode: InstallMode,
         active_revision: &mut String,
     ) -> Result<Preview, AdminError> {
+        let _catalog_guard = g
+            .catalog_publish_lock
+            .lock()
+            .map_err(|_| AdminError::Unavailable)?;
         let previous = self.checked(expected)?;
         let (config, preview) = self.parse(g, source)?;
         if mode == InstallMode::Stage && !preview.restart_required {
@@ -207,6 +214,14 @@ impl AdminState {
             .routing
             .prepare_accounts(&config)
             .map_err(|_| AdminError::Invalid)?;
+        let catalog = if preview.restart_required {
+            None
+        } else {
+            Some(
+                g.prepare_catalog(config, preview.revision.clone())
+                    .map_err(|_| AdminError::CatalogCapacity)?,
+            )
+        };
         // Recheck after loading secrets to catch external changes during validation.
         self.checked(expected)?;
         let mut installed = previous == source.as_bytes();
@@ -220,6 +235,7 @@ impl AdminState {
         if installed && !preview.restart_required {
             g.routing
                 .apply_accounts(prepared.revision(preview.revision.clone()));
+            g.publish_catalog(catalog.expect("prepared catalog"));
             active_revision.clone_from(&preview.revision);
             if let Some(cluster) = &g.cluster {
                 cluster.applied(source);
@@ -273,16 +289,30 @@ impl AdminState {
             .active_revision
             .lock()
             .map_err(|_| "admin lock unavailable".to_string())?;
+        let _catalog_guard = g
+            .catalog_publish_lock
+            .lock()
+            .map_err(|_| "catalog lock unavailable".to_string())?;
         let source = read(&self.path).map_err(|_| "could not read config".to_string())?;
         let source =
             std::str::from_utf8(&source).map_err(|_| "invalid config encoding".to_string())?;
         let config = crate::parse_config(source)?;
-        if !g.config.same_non_account_config(&config) {
+        if !g
+            .catalog()
+            .config
+            .same_outside_accounts_and_catalog(&config)
+        {
             return Err("non-account configuration changed; restart required".into());
         }
-        g.routing
-            .reload_accounts(&config, revision(source.as_bytes()))?;
-        *active = revision(source.as_bytes());
+        let next_revision = revision(source.as_bytes());
+        let prepared = g
+            .routing
+            .prepare_accounts(&config)?
+            .revision(next_revision.clone());
+        let catalog = g.prepare_catalog(config, next_revision.clone())?;
+        g.routing.apply_accounts(prepared);
+        g.publish_catalog(catalog);
+        *active = next_revision;
         if let Some(cluster) = &g.cluster {
             cluster.applied(source);
         }

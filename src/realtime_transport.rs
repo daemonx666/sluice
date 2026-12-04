@@ -539,6 +539,7 @@ pub async fn relay(
                             break;
                         }
                         let kind = value.get("type").and_then(Value::as_str);
+                        if kind == Some("response.create") && !gateway.model_allowed(&audit.caller, &alias) { outcome=(404,"model_not_found"); break; }
                         if event_mode && kind == Some("response.create") {
                             if event_pending.is_some() || event_active.is_some() {
                                 let error = crate::gateway::EventRejection::busy("realtime_response_in_progress").frame(&audit, &candidate);
@@ -563,6 +564,7 @@ pub async fn relay(
                             if matches { cancel_deadline.get_or_insert(Instant::now() + WRITE_TIMEOUT); }
                         }
                         if kind == Some("response.create") {
+                            if !gateway.model_allowed(&audit.caller, &alias) { drop(event_pending.take()); outcome=(404,"model_not_found"); break; }
                             if usage.pending >= MAX_IDS { outcome=(400,"realtime_limit"); break; }
                             usage.pending += 1;
                         }

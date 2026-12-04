@@ -26,7 +26,8 @@ pub struct Candidate {
 struct PendingSessionBinding {
     key: SessionKey,
     target: usize,
-    previous: Option<(usize, String)>,
+    previous: Option<crate::routing_policy::Binding>,
+    catalog: Option<Arc<crate::gateway::CatalogSnapshot>>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -97,6 +98,7 @@ pub struct Routing {
 
 pub struct RouteRequest<'a> {
     pub config: &'a Config,
+    pub catalog: Option<&'a Arc<crate::gateway::CatalogSnapshot>>,
     pub alias: &'a str,
     pub caller: &'a str,
     pub requirements: Requirements,
@@ -212,6 +214,28 @@ impl Upstream {
 }
 
 impl Routing {
+    pub(crate) fn sweep_catalogs(&self, live_revisions: Option<&HashSet<String>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sessions.sweep(Instant::now());
+        if let Some(live) = live_revisions {
+            state.credits.retain(|key, _| {
+                key.split_once('\0')
+                    .is_some_and(|(revision, _)| live.contains(revision))
+            });
+        }
+    }
+
+    pub(crate) fn session_catalog(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<Arc<crate::gateway::CatalogSnapshot>>, ()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(state
+            .sessions
+            .lookup(key, Instant::now())?
+            .and_then(|binding| binding.catalog))
+    }
+
     pub fn with_oauth_client(
         config: &Config,
         oauth_client: Option<reqwest::Client>,
@@ -271,7 +295,10 @@ impl Routing {
         admission.release_account();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
-        let revision = state.revision.clone();
+        let revision = request.catalog.map_or_else(
+            || state.revision.clone(),
+            |catalog| catalog.revision.clone(),
+        );
         let mut unmetered = Traffic::default();
         let websocket_events = request.config.traffic.websocket_events
             && matches!(
@@ -294,6 +321,14 @@ impl Routing {
         let mut account_limit = None;
         let now = Instant::now();
         let targets = &request.config.models[request.alias];
+        let canaries = if request.catalog.is_some() {
+            targets
+                .iter()
+                .map(|target| target.canary.clone())
+                .collect::<Vec<_>>()
+        } else {
+            state.canaries[request.alias].clone()
+        };
         let mut denied = Vec::new();
         let binding = match request
             .session
@@ -310,6 +345,22 @@ impl Routing {
                 };
             }
         };
+
+        if binding
+            .as_ref()
+            .and_then(|binding| binding.catalog.as_ref())
+            .is_some_and(|bound| {
+                request
+                    .catalog
+                    .is_none_or(|catalog| !Arc::ptr_eq(bound, catalog))
+            })
+        {
+            return Decision {
+                candidate: Err(NoRoute::ContextConflict),
+                excluded: denied,
+                revision,
+            };
+        }
 
         if let Some(pin) = request.pinned {
             if pin.caller != request.caller || pin.alias != request.alias {
@@ -349,7 +400,7 @@ impl Routing {
         for (index, target) in targets.iter().enumerate() {
             if binding.is_none()
                 && request.pinned.is_none()
-                && let Some(canary) = &state.canaries[request.alias][index]
+                && let Some(canary) = &canaries[index]
             {
                 let identity = &admission.identity;
                 let audience = (canary.teams.is_empty() && canary.keys.is_empty())
@@ -492,16 +543,16 @@ impl Routing {
                 && request.pinned.is_none()
                 && choices
                     .iter()
-                    .any(|choice| state.canaries[request.alias][choice.target].is_some())
+                    .any(|choice| canaries[choice.target].is_some())
             {
-                choices.retain(|choice| state.canaries[request.alias][choice.target].is_some());
+                choices.retain(|choice| canaries[choice.target].is_some());
             }
             if choices.iter().any(|choice| !conversions[choice.target]) {
                 choices.retain(|choice| !conversions[choice.target]);
             }
             let credits = state
                 .credits
-                .entry(request.alias.to_owned())
+                .entry(format!("{revision}\0{}", request.alias))
                 .or_insert_with(|| vec![0; targets.len()]);
             weighted(&choices, credits)
         });
@@ -518,7 +569,7 @@ impl Routing {
             .candidate(&target.upstream, &target.model)
             .expect("eligible account has credentials");
         candidate.converted = conversions[selected.target];
-        candidate.revision.clone_from(&state.revision);
+        candidate.revision.clone_from(&revision);
         traffic.commit(
             request.caller,
             request.alias,
@@ -531,12 +582,17 @@ impl Routing {
                 candidate.pending_session = Some(PendingSessionBinding {
                     key: key.clone(),
                     target: selected.target,
-                    previous: binding.as_ref().map(|b| (b.target, b.account.clone())),
+                    previous: binding.clone(),
+                    catalog: request.catalog.cloned(),
                 });
             } else {
-                state
-                    .sessions
-                    .bind(key, selected.target, &candidate.account, now);
+                state.sessions.bind_catalog(
+                    key,
+                    selected.target,
+                    &candidate.account,
+                    now,
+                    request.catalog.cloned(),
+                );
             }
         }
         Decision {
@@ -578,18 +634,37 @@ impl Routing {
             .sessions
             .lookup(&pending.key, now)
             .map_err(|_| NoRoute::SessionCapacity)?;
-        let current = current.as_ref().map(|b| (b.target, b.account.as_str()));
-        let previous = pending
-            .previous
-            .as_ref()
-            .map(|(target, account)| (*target, account.as_str()));
-        let selected = Some((pending.target, candidate.account.as_str()));
-        if current != previous && current != selected {
+        let same_catalog =
+            |a: Option<&Arc<crate::gateway::CatalogSnapshot>>,
+             b: Option<&Arc<crate::gateway::CatalogSnapshot>>| match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        let previous_matches = match (&current, &pending.previous) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.target == b.target
+                    && a.account == b.account
+                    && same_catalog(a.catalog.as_ref(), b.catalog.as_ref())
+            }
+            _ => false,
+        };
+        let selected_matches = current.as_ref().is_some_and(|binding| {
+            binding.target == pending.target
+                && binding.account == candidate.account
+                && same_catalog(binding.catalog.as_ref(), pending.catalog.as_ref())
+        });
+        if !previous_matches && !selected_matches {
             return Err(NoRoute::ContextConflict);
         }
-        state
-            .sessions
-            .bind(&pending.key, pending.target, &candidate.account, now);
+        state.sessions.bind_catalog(
+            &pending.key,
+            pending.target,
+            &candidate.account,
+            now,
+            pending.catalog.clone(),
+        );
         Ok(())
     }
 
@@ -687,6 +762,7 @@ accounts = { c = "unused" }
     fn plain(config: &Config) -> RouteRequest<'_> {
         RouteRequest {
             config,
+            catalog: None,
             alias: "chat",
             caller: "team",
             requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
@@ -1074,6 +1150,42 @@ accounts = { c = "unused" }
             routing
                 .next(&route, &HashSet::new(), &mut Admission::default())
                 .candidate,
+            Err(NoRoute::ContextConflict)
+        ));
+    }
+
+    #[test]
+    fn pending_session_cannot_overwrite_another_catalog_with_same_target_and_account() {
+        let (routing, config) = fixture();
+        let config = Arc::new(config);
+        let old = Arc::new(crate::gateway::CatalogSnapshot {
+            config: Arc::clone(&config),
+            revision: "old".into(),
+        });
+        let new = Arc::new(crate::gateway::CatalogSnapshot {
+            config: Arc::clone(&config),
+            revision: "new".into(),
+        });
+        let key = SessionKey::new("team", "chat", "same");
+        let mut candidate = routing
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        candidate.pending_session = Some(PendingSessionBinding {
+            key: key.clone(),
+            target: 0,
+            previous: None,
+            catalog: Some(old),
+        });
+        routing.state.lock().unwrap().sessions.bind_catalog(
+            &key,
+            0,
+            &candidate.account,
+            Instant::now(),
+            Some(new),
+        );
+        assert!(matches!(
+            routing.confirm_session(&candidate),
             Err(NoRoute::ContextConflict)
         ));
     }

@@ -115,12 +115,6 @@ pub(super) fn load_accounts(
 }
 
 impl Routing {
-    pub fn reload_accounts(&self, config: &Config, revision: String) -> Result<(), String> {
-        let loaded = self.prepare_accounts(config)?.revision(revision);
-        self.apply_accounts(loaded);
-        Ok(())
-    }
-
     pub(crate) fn prepare_accounts(&self, config: &Config) -> Result<PreparedAccounts, String> {
         let mut loaded = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
@@ -217,6 +211,7 @@ impl Routing {
             .revision = revision;
     }
 
+    #[cfg(test)]
     pub fn canary_status(&self) -> (String, BTreeMap<String, Vec<Option<crate::config::Canary>>>) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.revision.clone(), state.canaries.clone())
@@ -285,11 +280,6 @@ impl Routing {
     pub fn dispatchable(&self, c: &Candidate) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::dispatchable_in(&state, c)
-    }
-
-    pub fn dispatchable_at_revision(&self, c: &Candidate) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.revision == c.revision && Self::dispatchable_in(&state, c)
     }
 
     fn dispatchable_in(state: &super::State, c: &Candidate) -> bool {

@@ -168,9 +168,9 @@ max_entry_bytes = 262144
 - 每个上游内部在可用账号间轮询。Bearer 或签名凭证被上游明确以 401 拒绝时暂停该账号；更换凭证并重载即可恢复。OAuth 的首次 401 失效当前缓存令牌，后续请求重新刷新。429 携带上游明确约定的 `X-RateLimit-Scope: account` 时只冷却该账号，其他 429 冷却整个上游。遵循 `Retry-After` 秒数或 HTTP 日期，缺失或无效时默认 30 秒。
 - 建连失败暂时避开该上游 5 秒。每个请求最多尝试 4 个不同的上游账号，按能力、会话约束和优先级选择备用目标。超时、其他结果不明的传输失败、5xx 和已经开始的流都终止当前请求。
 - 单请求总时限 90 秒，每次尝试首包时限 10 秒，SSE 空闲时限 10 秒。请求上限 8 MiB，普通响应上限 16 MiB，单个 SSE 事件上限 1 MiB。
-- 账号清单、密钥及既有目标的灰度规则支持 Unix SIGHUP 重载；路由目标目录、调用方权限及探测计划变更后重启生效。轮询与冷却由进程内的并发请求共享，重启后重新初始化。使用 SIGTERM 或 Ctrl-C 停止接收新请求并等待已有连接收尾。
+- 账号清单、密钥、模型目录、能力、路由目标和调用方模型权限支持配置管理或 Unix SIGHUP 热更新；上游地址、身份、价格、流控和探测计划等全局配置变更仍需重启。轮询与冷却由进程内的并发请求共享，重启后重新初始化。使用 SIGTERM 或 Ctrl-C 停止接收新请求并等待已有连接收尾。
 
-灰度可给现有目标配置 `canary = { percent = 10, teams = ["team-a"], keys = ["caller:legacy"] }`。百分比为 0–100；team 和 key 取并集，均省略时匹配所有调用方。托管 Key 使用其小写 SHA-256 摘要，旧配置 Key 使用 `caller:<调用方名称>`，不填明文 Key。以身份、别名和可选会话标识计算稳定分桶；命中后优先可用灰度目标，再按现有规则回退普通目标。会话在首次选路时绑定，即使首次建连失败也保留绑定；要允许会话在灰度和普通目标之间回退，必须先确认其上下文互通，再为这些目标配置相同 `context_group`。未配置同组时不会跨目标回退。每个别名至少保留一个普通目标；原有会话绑定及 Responses 资源归属优先。调整灰度比例或受众可通过配置管理预览、应用和回滚或 SIGHUP 热更新，目标增删和顺序调整仍需重启。状态 API 的 `canaries` 按模型目标顺序显示当前生效规则，`routing_revision` 与该规则来自同一快照；`active_revision` 是配置管理的运行版本 SHA-256，若状态读取时发生并发更新，两者可能短暂不同。多节点应分别应用并检查版本一致。
+灰度可给现有目标配置 `canary = { percent = 10, teams = ["team-a"], keys = ["caller:legacy"] }`。百分比为 0–100；team 和 key 取并集，均省略时匹配所有调用方。托管 Key 使用其小写 SHA-256 摘要，旧配置 Key 使用 `caller:<调用方名称>`，不填明文 Key。以身份、别名和可选会话标识计算稳定分桶；命中后优先可用灰度目标，再按现有规则回退普通目标。会话在首次选路时绑定，即使首次建连失败也保留绑定；要允许会话在灰度和普通目标之间回退，必须先确认其上下文互通，再为这些目标配置相同 `context_group`。未配置同组时不会跨目标回退。每个别名至少保留一个普通目标；原有会话绑定及 Responses 资源归属优先。灰度规则、目标增删和顺序调整可通过配置管理或 SIGHUP 热更新。状态 API 的 `canaries` 按模型目标顺序显示当前生效规则，`routing_revision` 与该规则来自同一快照；`active_revision` 是配置管理的运行版本 SHA-256，若状态读取时发生并发更新，两者可能短暂不同。多节点应分别应用并检查版本一致。
 
 网关接受 W3C `traceparent` 版本 `00`，无效或重复的值会开启新链路。响应的 `X-Trace-Id` 可用于关联结构化日志。HTTP 和 WebSocket 上游请求传递各次尝试独立的 `traceparent`，日志记录准入、候选、尝试和完成的状态、耗时及路由版本。本批追踪输出为结构化日志，跨服务上下文使用 `traceparent`。流式及 WebSocket 的完整生命周期以请求完成事件为准，调用方和上游账号使用配置标识关联。
 
@@ -179,7 +179,7 @@ max_entry_bytes = 262144
 [完整配置示例](examples/account-lifecycle.toml)涵盖环境变量 Key、文件 Key、已授权 OAuth refresh token 及 AWS SigV4。保留现有的简写账号配置即可沿用原行为。
 
 - 在 `accounts` 增加或移除账号 ID，或用 `enabled = false` 暂停账号。停用的账号无需加载其秘密。账号 ID 表示同一身份；已有会话按 ID 保持绑定。修改挂载的 `key_file` 后发送 SIGHUP；进程环境变量的值随进程启动，重载可切换到另一个已注入的变量名。
-- Unix 部署通过进程管理器向 Sluice 主进程发送 SIGHUP。进程首先读取并验证整份配置和所有启用的凭证，再原子更新账号池。成功记录 `accounts_reloaded`，失败记录 `accounts_reload_failed` 并保留当前状态。更改监听地址、上游 URL、探测路径或调用方权限时需重启。Windows 可通过重启应用配置变更。
+- Unix 部署通过进程管理器向 Sluice 主进程发送 SIGHUP。进程先验证整份配置和启用的凭证，再发布账号与目录；成功记录 `accounts_reloaded`，失败记录 `accounts_reload_failed`。每个进程最多保留 16 代目录；在途请求和空闲不超过 30 分钟的会话可能保留旧目录，容量满时新发布会被拒绝，状态接口显示当前版本和存活代数。权限撤销在后续派发前生效。重启后不恢复旧目录或会话快照，持久化资源找不到原目标时安全失败。多节点各自应用配置，版本传播不提供跨节点事务保证。Windows 可通过重启应用配置变更。
 - OAuth 需要已授权的 refresh token。客户端密钥可选；配置 confidential client 时使用 HTTP Basic。访问令牌缓存在内存，同一账号的并发请求共用一次刷新。会轮换 refresh token 的供应商应使用 Unix 绝对路径 `refresh_token_file`，由单个实例独占可写目录，通过 0600 临时文件原子替换。环境变量方式 `refresh_token_env` 的轮换结果仅保存在进程内。如果授权服务已消费旧令牌但在网络中断后无法取回新令牌，需要重新授权。令牌端点必须使用 HTTPS，loopback 可用 HTTP 做本地验收。[OAuth 刷新协议](https://datatracker.ietf.org/doc/html/rfc6749#section-6)
 - SigV4 按配置的区域、服务、HTTP 方法、路径和请求体签名，支持临时 AWS session token。上游仍需提供兼容的 Chat Completions 接口；例如通过启用 IAM 的 API Gateway 暴露该接口。[AWS IAM 调用授权](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-access-control-iam.html)
 - 仅配置了 `probe` 的上游会发出探测。每个启用账号使用自己的凭证 GET 模型列表（默认相对路径 `models`，读取 `data[].id`）。配置 `quota_path` 时再读取同源接口的 `{"remaining": 10}`。嵌套响应可设置 `quota_remaining_pointer = "/account/remaining"` 提取非负数值，单位由供应商定义。余额为零时路由暂停选择该账号，继续探测，恢复正余额后重新可用。供应商无余额接口时可省略 `quota_path`。
@@ -432,13 +432,13 @@ write_scopes = ["deployment"]
 | `GET /admin/v1/cluster` | 查看活跃节点、最后心跳和已应用配置版本差异 |
 | `GET /admin/v1/metrics` | 读取 Prometheus 请求、在途、上游出站与延迟指标 |
 | `POST /admin/v1/config/preview` | 将当前 revision 和完整配置作为 `{"revision":"…","toml":"…" }` 提交验证 |
-| `POST /admin/v1/config/apply` | 使用同样的请求体应用上游账号变更 |
-| `POST /admin/v1/config/stage` | 使用同样的请求体保存模型和路由配置，重启时生效 |
-| `POST /admin/v1/config/rollback` | 提交当前 revision 恢复上次保存的配置；设置 `allow_stage = true` 可保存需要重启的模型和路由回滚 |
+| `POST /admin/v1/config/apply` | 使用同样的请求体应用上游账号和目录变更 |
+| `POST /admin/v1/config/stage` | 保留兼容入口；目录变更直接应用，基础设置变更不支持通过此入口暂存 |
+| `POST /admin/v1/config/rollback` | 提交当前 revision 恢复上次保存的配置 |
 
 启用跨实例流控后，各节点每 5 秒向同命名空间报送心跳和已应用配置指纹，30 秒无心跳的实例从活跃列表中失效。运维台会显示版本差异。指纹计算忽略本地监听地址、SQLite 路径和节点标识。Prometheus 可用 Viewer Key 抓取指标，请求指标的标签只含协议和状态。[Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)
 
-管理 API 在线应用上游账号配置及既有目标的灰度规则。模型别名、路由目标和能力资料在预览中返回 `restart_required` 与 `can_stage`，Operator 可将配置保存到磁盘，运行中的网关持续使用已加载版本。调用方、监听与其他基础设置仍通过配置文件变更。状态接口和运维台展示 `active_revision`、磁盘 `revision` 及 `config_pending`。保存、应用和回滚均拒绝过时的 revision，旧版保存在同目录的 `.sluice-admin-rollback` 文件。外部编辑和管理 API 写入需要协调。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 只返回配置版本和验证结果。
+管理 API 在线应用上游账号、模型目录及调用方模型权限。监听、上游地址、价格、流控和其他基础设置仍通过配置文件变更并重启。配置会进行完整校验：受价格、流控、订阅或请求策略引用的目录项不能直接删除；预算调用方新增模型前需要先配置价格并重启。状态接口和运维台展示 `active_revision`、磁盘 `revision` 及 `config_pending`。保存、应用和回滚均拒绝过时的 revision，旧版保存在同目录的 `.sluice-admin-rollback` 文件。外部编辑和管理 API 写入需要协调。管理操作按请求 ID、管理员标识、动作和结果记录审计；API 只返回配置版本和验证结果。
 
 ### 配置版本收敛
 

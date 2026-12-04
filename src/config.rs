@@ -111,29 +111,11 @@ fn valid_env_name(value: &str) -> bool {
 }
 
 impl Config {
-    pub fn same_non_account_config(&self, other: &Self) -> bool {
-        self.same_outside_accounts_and_models(other)
-            && self.models.len() == other.models.len()
-            && self.models.iter().all(|(alias, targets)| {
-                other.models.get(alias).is_some_and(|other| {
-                    targets.len() == other.len()
-                        && targets.iter().zip(other).all(|(a, b)| {
-                            a.upstream == b.upstream
-                                && a.model == b.model
-                                && a.priority == b.priority
-                                && a.weight == b.weight
-                                && a.context_group == b.context_group
-                                && a.convert_from == b.convert_from
-                        })
-                })
-            })
-            && self
-                .upstreams
-                .iter()
-                .all(|(name, upstream)| upstream.models == other.upstreams[name].models)
+    pub fn same_outside_accounts_and_models(&self, other: &Self) -> bool {
+        self.same_outside_accounts_and_catalog(other) && self.callers == other.callers
     }
 
-    pub fn same_outside_accounts_and_models(&self, other: &Self) -> bool {
+    pub fn same_outside_accounts_and_catalog(&self, other: &Self) -> bool {
         self.listen == other.listen
             && self.management == other.management
             && self.portal_announcements == other.portal_announcements
@@ -155,7 +137,13 @@ impl Config {
             && self.traffic == other.traffic
             && self.network == other.network
             && self.probe_templates == other.probe_templates
-            && self.callers == other.callers
+            && self.callers.len() == other.callers.len()
+            && self.callers.iter().all(|(name, caller)| {
+                other
+                    .callers
+                    .get(name)
+                    .is_some_and(|other| caller.key_env == other.key_env)
+            })
             && self.upstreams.len() == other.upstreams.len()
             && self.upstreams.iter().all(|(name, a)| {
                 other.upstreams.get(name).is_some_and(|b| {

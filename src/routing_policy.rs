@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -43,6 +44,7 @@ pub fn canary_bucket(identity_key: &str, alias: &str, session: Option<&str>) -> 
 pub struct Binding {
     pub target: usize,
     pub account: String,
+    pub catalog: Option<Arc<crate::gateway::CatalogSnapshot>>,
     seen: Instant,
 }
 
@@ -53,6 +55,12 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    pub(crate) fn sweep(&mut self, now: Instant) {
+        self.bindings
+            .retain(|_, binding| now.duration_since(binding.seen) < IDLE_TTL);
+        self.last_sweep = Some(now);
+    }
+
     pub fn lookup(&mut self, key: &SessionKey, now: Instant) -> Result<Option<Binding>, ()> {
         if let Some(binding) = self.bindings.get(key) {
             if now.duration_since(binding.seen) < IDLE_TTL {
@@ -75,12 +83,25 @@ impl Sessions {
         Ok(None)
     }
 
+    #[cfg(test)]
     pub fn bind(&mut self, key: &SessionKey, target: usize, account: &str, now: Instant) {
+        self.bind_catalog(key, target, account, now, None);
+    }
+
+    pub fn bind_catalog(
+        &mut self,
+        key: &SessionKey,
+        target: usize,
+        account: &str,
+        now: Instant,
+        catalog: Option<Arc<crate::gateway::CatalogSnapshot>>,
+    ) {
         self.bindings.insert(
             key.clone(),
             Binding {
                 target,
                 account: account.to_owned(),
+                catalog,
                 seen: now,
             },
         );
@@ -121,6 +142,16 @@ pub fn weighted(choices: &[Choice], credits: &mut [i64]) -> Choice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_expires_idle_bindings() {
+        let mut sessions = Sessions::default();
+        let key = SessionKey::new("team", "chat", "one");
+        let now = Instant::now();
+        sessions.bind(&key, 0, "account", now);
+        sessions.sweep(now + IDLE_TTL);
+        assert!(sessions.lookup(&key, now + IDLE_TTL).unwrap().is_none());
+    }
 
     #[test]
     fn bucket_is_stable_and_length_delimited() {

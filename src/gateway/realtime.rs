@@ -33,8 +33,10 @@ pub async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let catalog = g.catalog();
     let mut audit = Audit::with_headers(&headers);
-    audit.route_revision = g.routing.current_revision();
+    audit.route_revision.clone_from(&catalog.revision);
+    audit.catalog = Some(Arc::clone(&catalog));
     audit.protocol = Operation::Realtime.protocol();
     let deadline = Instant::now() + FIRST * 2;
     let Some(caller) = g.auth.identify(&headers).await else {
@@ -62,12 +64,13 @@ pub async fn upgrade(
             "invalid_realtime_query",
         );
     };
-    if !g.config.callers[caller].models.contains(&alias) {
+    if !catalog.config.callers[caller].models.contains(&alias) {
         return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
     }
     audit.alias.clone_from(&alias);
     let route = RouteRequest {
-        config: &g.config,
+        config: &catalog.config,
+        catalog: Some(&catalog),
         alias: &alias,
         caller,
         requirements: Requirements::native(audit.protocol, &Value::Null, true),
@@ -151,7 +154,7 @@ pub(super) async fn connect_upstream(
             reserved_budget = true;
         }
         start_attempt(&mut audit, &mut tried, &candidate);
-        let upstream = &g.config.upstreams[&candidate.upstream];
+        let upstream = &route.config.upstreams[&candidate.upstream];
         let Some(endpoint) = operation.path(&upstream.base_url, &candidate.model) else {
             return Err(Box::new(reject(
                 &mut audit,
@@ -212,6 +215,13 @@ pub(super) async fn connect_upstream(
                 "invalid_api_key",
             )));
         }
+        if !g.model_allowed(route.caller, route.alias) {
+            return Err(Box::new(reject(
+                &mut audit,
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+            )));
+        }
         if !g.routing.dispatchable(&candidate) {
             audit.attempt("account_changed_before_dispatch", 503, None);
             continue;
@@ -230,6 +240,19 @@ pub(super) async fn connect_upstream(
         };
         if let Some((status, code)) = dispatch_status {
             return Err(Box::new(reject(&mut audit, status, code)));
+        }
+        if !g.model_allowed(route.caller, route.alias) {
+            audit.confirm_not_dispatched();
+            return Err(Box::new(reject(
+                &mut audit,
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+            )));
+        }
+        if !g.routing.dispatchable(&candidate) {
+            audit.confirm_not_dispatched();
+            audit.attempt("account_changed_before_dispatch", 503, None);
+            continue;
         }
         audit.dispatch_attempt();
         let connect = realtime_transport::connect(request, first_deadline, g.egress.as_ref());

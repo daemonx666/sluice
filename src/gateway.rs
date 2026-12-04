@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     error::Error,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{Instant, timeout, timeout_at};
@@ -58,7 +58,9 @@ where
 }
 
 pub struct Gateway {
-    pub(crate) config: Config,
+    pub(crate) config: Arc<Config>,
+    catalog: Mutex<CatalogState>,
+    pub(crate) catalog_publish_lock: Mutex<()>,
     pub(crate) auth: Auth,
     pub(crate) usage: Option<crate::usage_store::Store>,
     pub(crate) bill_feeds: crate::provider_bill_feeds::ProviderBillFeeds,
@@ -85,8 +87,106 @@ pub struct Gateway {
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
 }
 
+const MAX_CATALOG_GENERATIONS: usize = 16;
+
+pub(crate) struct CatalogSnapshot {
+    pub config: Arc<Config>,
+    pub revision: String,
+}
+
+struct CatalogState {
+    active: Arc<CatalogSnapshot>,
+    generations: Vec<Weak<CatalogSnapshot>>,
+}
+
+impl Gateway {
+    pub(crate) fn catalog(&self) -> Arc<CatalogSnapshot> {
+        Arc::clone(
+            &self
+                .catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active,
+        )
+    }
+
+    pub(crate) fn model_allowed(&self, caller: &str, alias: &str) -> bool {
+        self.catalog()
+            .config
+            .callers
+            .get(caller)
+            .is_some_and(|caller| caller.models.iter().any(|model| model == alias))
+    }
+
+    pub(crate) fn catalog_status(&self) -> (Arc<CatalogSnapshot>, usize, usize) {
+        let state = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            Arc::clone(&state.active),
+            state
+                .generations
+                .iter()
+                .filter(|item| item.strong_count() > 0)
+                .count(),
+            MAX_CATALOG_GENERATIONS,
+        )
+    }
+
+    pub(crate) fn prepare_catalog(
+        &self,
+        config: Config,
+        revision: String,
+    ) -> Result<Arc<CatalogSnapshot>, String> {
+        self.routing.sweep_catalogs(None);
+        let mut state = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .generations
+            .retain(|generation| generation.strong_count() > 0);
+        if state.active.revision == revision {
+            return Ok(Arc::clone(&state.active));
+        }
+        if state.generations.len() >= MAX_CATALOG_GENERATIONS {
+            tracing::warn!(
+                event = "catalog_publish_rejected",
+                reason = "catalog_generation_capacity"
+            );
+            return Err("catalog generation capacity reached".into());
+        }
+        Ok(Arc::new(CatalogSnapshot {
+            config: Arc::new(config),
+            revision,
+        }))
+    }
+
+    pub(crate) fn publish_catalog(&self, snapshot: Arc<CatalogSnapshot>) {
+        let mut state = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&state.active, &snapshot) {
+            state.generations.push(Arc::downgrade(&snapshot));
+        }
+        state.active = snapshot;
+        let live = state
+            .generations
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|generation| generation.revision.clone())
+            .collect::<HashSet<_>>();
+        drop(state);
+        self.routing.sweep_catalogs(Some(&live));
+    }
+
+    pub(crate) fn set_initial_catalog_revision(&self, revision: String) {
+        let mut state = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        let initial = Arc::new(CatalogSnapshot {
+            config: Arc::clone(&self.config),
+            revision,
+        });
+        state.generations = vec![Arc::downgrade(&initial)];
+        state.active = initial;
+    }
+}
+
 impl Gateway {
     pub fn new(config: Config) -> Result<Self, Box<dyn Error>> {
+        let config = Arc::new(config);
         let usage = config
             .usage
             .as_ref()
@@ -211,8 +311,17 @@ impl Gateway {
             .response_cache
             .clone()
             .map(crate::response_cache::Cache::new);
+        let initial_catalog = Arc::new(CatalogSnapshot {
+            config: Arc::clone(&config),
+            revision: String::new(),
+        });
         Ok(Self {
             config,
+            catalog: Mutex::new(CatalogState {
+                active: Arc::clone(&initial_catalog),
+                generations: vec![Arc::downgrade(&initial_catalog)],
+            }),
+            catalog_publish_lock: Mutex::new(()),
             auth,
             usage,
             bill_feeds,
@@ -439,20 +548,21 @@ fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
 }
 
 pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let catalog = g.catalog();
     let mut audit = Audit::with_headers(&headers);
-    audit.route_revision = g.routing.current_revision();
+    audit.route_revision.clone_from(&catalog.revision);
     let Some(name) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = name.to_owned();
-    let rows: Vec<_> = g.config.callers[name]
+    let rows: Vec<_> = catalog.config.callers[name]
         .models
         .iter()
         .map(|alias| {
             let mut model = json!({"id":alias,"object":"model","created":0,"owned_by":"sluice"});
             let mut profiles = Vec::new();
-            for target in &g.config.models[alias] {
-                if let Some(profile) = g.config.upstreams[&target.upstream]
+            for target in &catalog.config.models[alias] {
+                if let Some(profile) = catalog.config.upstreams[&target.upstream]
                     .models
                     .get(&target.model)
                     && !profiles.contains(&profile)
@@ -654,8 +764,10 @@ async fn forward(
     operation: Operation,
     path_model: Option<&str>,
 ) -> Response {
+    let mut catalog = g.catalog();
     let mut audit = Audit::with_headers(req.headers());
-    audit.route_revision = g.routing.current_revision();
+    audit.route_revision.clone_from(&catalog.revision);
+    audit.catalog = Some(Arc::clone(&catalog));
     audit.protocol = operation.protocol();
     let (first_timeout, total_timeout) =
         if operation == Operation::ImageGenerate || operation.is_upload() {
@@ -950,7 +1062,7 @@ async fn forward(
                 );
             }
         };
-        if !g.config.callers[name]
+        if !catalog.config.callers[name]
             .models
             .contains(&record.binding.alias)
         {
@@ -1036,13 +1148,13 @@ async fn forward(
             .as_str()
             .and_then(|model| model.strip_prefix("models/"))
     } else if operation == Operation::Moderations && input.get("model").is_none_or(Value::is_null) {
-        default_moderation_model(&g.config, name)
+        default_moderation_model(&catalog.config, name)
     } else {
         path_model.or_else(|| input["model"].as_str())
     }) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "model_required");
     };
-    if !g.config.callers[name]
+    if !catalog.config.callers[name]
         .models
         .iter()
         .any(|allowed| allowed == alias)
@@ -1064,6 +1176,24 @@ async fn forward(
     }
     let alias = alias.to_owned();
     audit.alias = alias.clone();
+    let session = session_id
+        .as_deref()
+        .map(|id| SessionKey::new(name, &alias, id));
+    if let Some(key) = &session {
+        match g.routing.session_catalog(key) {
+            Ok(Some(bound)) => catalog = bound,
+            Ok(None) => {}
+            Err(()) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "session_capacity",
+                );
+            }
+        }
+    }
+    audit.route_revision.clone_from(&catalog.revision);
+    audit.catalog = Some(Arc::clone(&catalog));
     let Some(streaming) = operation.streaming(&input) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "invalid_stream_flag");
     };
@@ -1235,7 +1365,7 @@ async fn forward(
         cache_requirements.as_ref().unwrap_or(&input)
     };
     let mut bridge = if context.previous.is_none()
-        && g.config.models[&alias]
+        && catalog.config.models[&alias]
             .iter()
             .any(|target| target.convert_from == Some(operation.protocol()))
     {
@@ -1247,15 +1377,14 @@ async fn forward(
         .as_ref()
         .map(|bridge| Requirements::native(bridge.operation.protocol(), &bridge.body, streaming));
     let route = RouteRequest {
-        config: &g.config,
+        config: &catalog.config,
+        catalog: Some(&catalog),
         alias: &alias,
         caller: name,
         pinned: context.previous.as_ref().or(cached.as_ref()),
         converted_requirements,
         requirements: Requirements::native(operation.protocol(), requirements_body, streaming),
-        session: session_id
-            .as_deref()
-            .map(|id| SessionKey::new(name, &alias, id)),
+        session,
     };
     if let Some(store) = &g.usage {
         match timeout_at(deadline, store.reserve()).await {
@@ -1324,11 +1453,17 @@ async fn forward(
                     if !dispatch.allows(name).await {
                         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
                     }
+                    if !g.model_allowed(name, &alias) {
+                        return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
+                    }
                     if let Err((status, reason)) =
                         crate::media_artifacts::s3::confirm_lease(context.lease.as_ref(), deadline)
                             .await
                     {
                         return reject(&mut audit, status, reason);
+                    }
+                    if !g.model_allowed(name, &alias) {
+                        return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
                     }
                     return retained_result(
                         artifact,
@@ -1372,7 +1507,7 @@ async fn forward(
             if !dispatch.allows(name).await {
                 return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
             }
-            if g.routing.dispatchable_at_revision(&candidate) {
+            if g.model_allowed(name, &alias) && g.routing.dispatchable(&candidate) {
                 value["id"] = json!(format!("chatcmpl-{}", audit.id));
                 value["created"] = json!(
                     SystemTime::now()
@@ -1426,7 +1561,7 @@ async fn forward(
         } else {
             operation
         };
-        let upstream = &g.config.upstreams[&candidate.upstream];
+        let upstream = &catalog.config.upstreams[&candidate.upstream];
         let base_url = &upstream.base_url;
         let job_provider = operation
             .is_job()
@@ -1599,6 +1734,9 @@ async fn forward(
         if !dispatch.allows(name).await {
             return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
         }
+        if !g.model_allowed(name, &alias) {
+            return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
+        }
         if !g.routing.dispatchable(&candidate) {
             audit.attempt("account_changed_before_dispatch", 503, None);
             continue;
@@ -1650,6 +1788,10 @@ async fn forward(
                 let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
                 return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
             }
+            if !g.model_allowed(name, &alias) {
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+                return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
+            }
             if !g.routing.dispatchable(&candidate) {
                 audit.attempt("account_changed_before_dispatch", 503, None);
                 let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
@@ -1688,6 +1830,26 @@ async fn forward(
                 let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
             }
             return reject(&mut audit, status, code);
+        }
+        if !g.model_allowed(name, &alias) {
+            audit.confirm_not_dispatched();
+            if let (Some(binding), Some(store)) = (submitted.as_ref(), job_store) {
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+            }
+            return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
+        }
+        if !g.routing.dispatchable(&candidate) {
+            audit.confirm_not_dispatched();
+            audit.attempt("account_changed_before_dispatch", 503, None);
+            if let (Some(binding), Some(store)) = (submitted.as_ref(), job_store) {
+                let _ = timeout_at(deadline, store.reject(name, &binding.public_id)).await;
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "account_changed_before_dispatch",
+                );
+            }
+            continue;
         }
         audit.dispatch_attempt();
         let sent_auth = request.headers().get(header::AUTHORIZATION).cloned();
@@ -1977,6 +2139,8 @@ pub(crate) async fn admit_websocket_event(
     g.routing
         .admit_fixed(&audit.caller, &audit.alias, candidate, &mut local)
         .map_err(EventRejection::limited)?;
+    tracing::info!(event="websocket_event_admission_started", request_id=%audit.id, route_revision=%candidate.revision,
+        caller=%audit.caller, alias=%audit.alias);
     let mut shared = crate::distributed_traffic::SharedAdmission::default();
     if let Some(manager) = &g.distributed_traffic {
         let id = uuid::Uuid::new_v4().to_string();
@@ -2042,7 +2206,7 @@ async fn next_candidate(
         };
         audit.route_revision.clone_from(&decision.revision);
         for (index, reason) in decision.excluded {
-            let target = &g.config.models[route.alias][index];
+            let target = &route.config.models[route.alias][index];
             tracing::info!(event="route_excluded", trace_id=%audit.trace.id, span_id=%audit.trace.span, request_id=%audit.id, caller=route.caller, alias=route.alias,
                 route_revision=%audit.route_revision, upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
         }
@@ -2126,7 +2290,7 @@ async fn next_candidate(
                     .backoff(&candidate, scope, Some(Duration::from_millis(remaining_ms)));
                 if upstream {
                     excluded_accounts.extend(
-                        g.config.upstreams[&candidate.upstream]
+                        route.config.upstreams[&candidate.upstream]
                             .accounts
                             .keys()
                             .map(|account| (candidate.upstream.clone(), account.clone())),
@@ -2196,6 +2360,17 @@ async fn reserve_caller_budget(
     else {
         return Ok(());
     };
+    if !g
+        .pricing
+        .as_ref()
+        .is_some_and(|pricing| pricing.sales.contains_key(&audit.alias))
+    {
+        return Err(Box::new(reject(
+            audit,
+            StatusCode::PAYMENT_REQUIRED,
+            "model_unpriced",
+        )));
+    }
     let options = crate::usage_store::ReserveOptions {
         wallet_enabled: usage
             .wallet

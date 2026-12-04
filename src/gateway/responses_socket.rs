@@ -27,8 +27,10 @@ pub async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let catalog = g.catalog();
     let mut audit = Audit::with_headers(&headers);
-    audit.route_revision = g.routing.current_revision();
+    audit.route_revision.clone_from(&catalog.revision);
+    audit.catalog = Some(Arc::clone(&catalog));
     audit.protocol = Protocol::ResponsesWebSocket;
     let identity_deadline = Instant::now() + FIRST * 2;
     let Some(caller) = g.auth.identify(&headers).await else {
@@ -71,7 +73,7 @@ pub async fn upgrade(
             let _token = token;
             tokio::select! {
                 _ = cancellation.cancelled() => {}
-                _ = open(client, g, audit, issued) => {}
+                _ = open(client, g, catalog, audit, issued) => {}
             }
         });
     tagged(response, &id)
@@ -102,6 +104,7 @@ async fn send_error(socket: &mut WebSocket, rejection: Response) {
 async fn open(
     mut client: WebSocket,
     g: Arc<Gateway>,
+    catalog: Arc<super::CatalogSnapshot>,
     mut audit: Audit,
     issued: Option<crate::auth::IssuedKeyDigest>,
 ) {
@@ -134,7 +137,7 @@ async fn open(
         send_error(&mut client, err).await;
         return;
     };
-    if !g.config.callers[&caller]
+    if !catalog.config.callers[&caller]
         .models
         .iter()
         .any(|allowed| allowed == &alias)
@@ -243,7 +246,8 @@ async fn open(
             Requirements::responses_websocket(&first)
         };
     let route = RouteRequest {
-        config: &g.config,
+        config: &catalog.config,
+        catalog: Some(&catalog),
         alias: &alias,
         caller: &caller,
         requirements,
@@ -282,7 +286,9 @@ async fn open(
         profile,
         alias,
         policy: policy.cloned(),
-        base_url: g.config.upstreams[&candidate.upstream].base_url.clone(),
+        base_url: catalog.config.upstreams[&candidate.upstream]
+            .base_url
+            .clone(),
         candidate,
         shared_resources: g.distributed_traffic.clone().filter(|_| {
             g.response_store
