@@ -31,6 +31,66 @@
 
     <section id="team-access" class="team-access paper" aria-labelledby="team-title" hidden>
       <h2 id="team-title">团队账号</h2>
+      <div id="recovery-codes" class="secret-panel" hidden>
+        <p>请立即保存恢复码。每个恢复码只能使用一次，离开后无法再次查看。</p>
+        <pre id="recovery-code-values" tabindex="0"></pre>
+        <button id="recovery-hide" type="button">我已保存</button>
+      </div>
+      <div id="local-access" hidden>
+        <form id="local-login" aria-labelledby="local-login-title">
+          <h3 id="local-login-title">本地账号登录</h3>
+          <label for="local-team">团队 ID</label>
+          <input id="local-team" name="team" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <label for="local-member">成员 ID</label>
+          <input id="local-member" name="username" required maxlength="128" autocomplete="username" autocapitalize="none" spellcheck="false">
+          <label for="local-password">密码</label>
+          <input id="local-password" name="password" type="password" required maxlength="1024" autocomplete="current-password" enterkeyhint="done">
+          <div class="actions"><button class="primary" type="submit">登录</button><button id="passkey-login" type="button">使用 Passkey 登录</button></div>
+          <p id="passkey-login-hint" class="muted">使用 Passkey 登录时只需填写团队 ID 和成员 ID。</p>
+        </form>
+        <details>
+          <summary>使用邀请设置密码</summary>
+          <form id="local-register">
+            <label for="local-invite">邀请码</label>
+            <input id="local-invite" name="invitation" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">
+            <label for="local-new-password">设置密码（至少 12 个字符）</label>
+            <input id="local-new-password" name="new-password" type="password" minlength="12" maxlength="1024" required autocomplete="new-password" enterkeyhint="next">
+            <button type="submit">设置密码并继续</button>
+          </form>
+        </details>
+        <details>
+          <summary>使用恢复令牌</summary>
+          <form id="local-recover">
+            <label for="local-recovery-token">恢复令牌</label>
+            <input id="local-recovery-token" name="recovery-token" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">
+            <label for="local-recovery-password">设置新密码（至少 12 个字符）</label>
+            <input id="local-recovery-password" name="new-password" type="password" minlength="12" maxlength="1024" required autocomplete="new-password" enterkeyhint="done">
+            <button type="submit">恢复账号</button>
+          </form>
+        </details>
+        <section id="local-mfa" aria-labelledby="mfa-title" hidden>
+          <h3 id="mfa-title" tabindex="-1">第二步：验证身份</h3>
+          <p class="muted">输入验证器中的 6 位验证码。首次登录或刚完成恢复时，请先设置验证器。</p>
+          <button id="totp-setup" type="button">设置验证器</button>
+          <div id="totp-secret" class="secret-panel" hidden>
+            <p>在验证器中添加以下密钥，或在本机用 <a id="totp-link" href="#">验证器链接</a> 打开。密钥只显示这一次。</p>
+            <pre id="totp-secret-value" tabindex="0"></pre>
+          </div>
+          <form id="totp-verify">
+            <label for="totp-code">6 位验证码</label>
+            <input id="totp-code" name="one-time-code" required inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" enterkeyhint="done">
+            <button type="submit" class="primary">验证并登录</button>
+          </form>
+          <details>
+            <summary>改用恢复码</summary>
+            <form id="recovery-code-verify">
+              <label for="recovery-code">恢复码</label>
+              <input id="recovery-code" name="recovery-code" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
+              <button type="submit">使用恢复码登录</button>
+            </form>
+          </details>
+        </section>
+      </div>
       <form id="team-signin" method="post" action="/v1/auth/oidc/start" aria-labelledby="team-title" hidden>
         <label for="team-name">团队 ID</label>
         <input id="team-name" name="team" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false">
@@ -40,6 +100,36 @@
       </form>
       <div id="team-session" hidden>
         <div class="team-heading"><p id="team-identity"></p><button id="team-logout" type="button">退出团队账号</button></div>
+        <section id="local-security" class="security" aria-labelledby="security-title" hidden>
+          <h3 id="security-title">账号安全</h3>
+          <p class="muted">修改密码、增删验证方式或重置恢复码前，需在 5 分钟内重新验证身份；完成后需要重新登录。</p>
+          <div id="oidc-security" hidden>
+            <p class="muted">为团队登录账号增加本地密码前，请先重新进行团队登录。</p>
+            <div class="actions"><button id="oidc-reauth" type="button">重新进行团队登录</button></div>
+            <form id="add-local-password">
+              <label for="add-local-secret">设置本地密码（至少 12 个字符）</label>
+              <input id="add-local-secret" name="new-password" type="password" minlength="12" maxlength="1024" required autocomplete="new-password">
+              <button type="submit">添加本地登录</button>
+            </form>
+          </div>
+          <div id="local-factors" hidden>
+            <div class="actions">
+              <button id="local-reauth" type="button">重新验证身份</button>
+              <button id="passkey-register" type="button">添加 Passkey</button>
+              <button id="totp-add" type="button" hidden>添加验证器</button>
+              <button id="totp-remove" type="button" hidden>移除验证器</button>
+              <button id="recovery-reset" type="button">重置恢复码</button>
+            </div>
+            <form id="password-change">
+              <label for="changed-password">新密码（至少 12 个字符）</label>
+              <input id="changed-password" name="new-password" type="password" minlength="12" maxlength="1024" required autocomplete="new-password">
+              <button type="submit">修改密码</button>
+            </form>
+            <h4>Passkey</h4>
+            <ul id="passkey-list" class="key-list"></ul>
+            <p id="passkeys-empty" class="muted" hidden>尚未添加 Passkey</p>
+          </div>
+        </section>
         <form id="key-create" method="post" action="/v1/auth/keys" aria-labelledby="key-title">
           <h3 id="key-title">创建 API Key</h3>
           <label for="key-caller">调用方</label>

@@ -57,7 +57,7 @@ fn valid_owner(owner: &KeyOwner) -> Result<i64, IdentityError> {
 }
 fn authorize(tx: &Transaction<'_>, owner: &KeyOwner, now: i64) -> Result<(), IdentityError> {
     let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1 AND s.team_id=?2 AND s.member_id=?3 AND s.expires_at>max(?4,unixepoch()) AND m.revoked_at IS NULL AND t.revoked_at IS NULL)",params![owner.session.as_slice(),owner.team,owner.member,now],|r|r.get(0)).map_err(sql)?;
-    if valid {
+    if valid && super::local_auth_store::session_current(tx, &owner.session)? {
         Ok(())
     } else {
         Err(IdentityError::NotFound)

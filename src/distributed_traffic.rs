@@ -554,6 +554,60 @@ impl DistributedTraffic {
             _ => Err(SharedError::Unavailable),
         }
     }
+    /// Counts one sign-in attempt for a member from one address, the member
+    /// overall and the address; any exhausted window rejects without counting.
+    pub(crate) async fn admit_local_auth(
+        &self,
+        team: &str,
+        member: &str,
+        ip: std::net::IpAddr,
+        limits: crate::local_auth::AttemptLimits,
+    ) -> Result<bool, ()> {
+        const SCRIPT: &str = r#"
+local t = redis.call('TIME')
+local now = tonumber(t[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now)
+local missing = 0
+for i=1,3 do if redis.call('EXISTS', KEYS[i]) == 0 then missing = missing + 1 end end
+if redis.call('ZCARD', KEYS[4]) + missing > 100000 then return -1 end
+for i=1,3 do
+  if tonumber(redis.call('GET', KEYS[i]) or '0') >= tonumber(ARGV[i]) then return 0 end
+end
+for i=1,3 do
+  local n = redis.call('INCR', KEYS[i])
+  if n == 1 then redis.call('EXPIRE', KEYS[i], 60) end
+  local ttl = redis.call('TTL', KEYS[i])
+  if ttl < 0 then return -1 end
+  redis.call('ZADD', KEYS[4], now + ttl, KEYS[i])
+end
+redis.call('EXPIRE', KEYS[4], 120)
+return 1
+"#;
+        let address = ip.to_string();
+        let source = self.key("local_auth_source", &[team, member, &address], "attempts");
+        let account = self.key("local_auth_account", &[team, member], "attempts");
+        let address = self.key("local_auth_ip", &[&address], "attempts");
+        let registry = self.key("local_auth", &["registry"], "attempts");
+        let mut manager = self.manager().await.map_err(|_| ())?;
+        let script = Script::new(SCRIPT);
+        let mut invocation = script.key(source);
+        invocation
+            .key(account)
+            .key(address)
+            .key(registry)
+            .arg(limits.source)
+            .arg(limits.account)
+            .arg(limits.address);
+        let value = timeout(OP_TIMEOUT, invocation.invoke_async::<i64>(&mut manager))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(()),
+        }
+    }
     fn key(&self, scope: &str, parts: &[&str], kind: &str) -> String {
         format!(
             "sluice:{{{}}}:{}:{}:{}",

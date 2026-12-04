@@ -6,6 +6,10 @@ mod identity;
 mod identity_issued_keys;
 mod identity_login;
 mod identity_roles;
+mod local_auth;
+mod local_auth_recovery;
+mod local_auth_security;
+mod local_auth_store;
 mod orders;
 mod pg_driver;
 mod pg_migrate;
@@ -25,6 +29,7 @@ pub(crate) use identity::{valid_identity_caller, valid_identity_id};
 pub(crate) use identity_issued_keys::{IssueKey, KeyOwner, MAX_ISSUED_KEY_DAYS};
 pub use identity_login::{LoginSession, VerifiedLogin};
 pub use identity_roles::TeamRole;
+pub(crate) use local_auth_store::{ChallengeStart, PasswordRecord, TotpCompletion};
 pub(crate) use orders::{CheckoutState, CheckoutUpdate, OrderError};
 pub(crate) use preferences::Preferences;
 pub use provider_bills::{ProviderBillError, ProviderBillInput};
@@ -330,7 +335,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=19 => {
+            1..=20 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -447,6 +452,12 @@ impl Store {
                 .map_err(|_| "failed to migrate announcement reads".to_owned())?;
             tx.pragma_update(None, "user_version", 19)
                 .map_err(|_| "failed to advance announcement reads schema".to_owned())?;
+        }
+        if version <= 19 {
+            local_auth::migrate(&tx)
+                .map_err(|_| "failed to migrate local authentication".to_owned())?;
+            tx.pragma_update(None, "user_version", 20)
+                .map_err(|_| "failed to advance local authentication schema".to_owned())?;
         }
         let identity: (i64, String) = tx
             .query_row(

@@ -45,6 +45,14 @@ const TABLES: &[&str] = &[
     "identity_invitations",
     "identity_login_bindings",
     "identity_login_sessions",
+    "identity_oidc_reauth",
+    "identity_local_credentials",
+    "identity_local_session_state",
+    "identity_local_totp",
+    "identity_local_passkeys",
+    "identity_local_challenges",
+    "identity_local_recovery_codes",
+    "identity_local_recovery_tokens",
     "identity_issued_keys",
     "provider_bills",
     "provider_bill_lines",
@@ -123,7 +131,7 @@ fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
     let version: i64 = copy
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|_| ERROR.to_owned())?;
-    if !(1..=19).contains(&version) {
+    if !(1..=20).contains(&version) {
         return Err("unsupported migration source version".into());
     }
     copy.prepare("SELECT request_id FROM usage_requests LIMIT 0")
@@ -499,4 +507,46 @@ fn import_table(
         count = count.checked_add(1).ok_or(ERROR)?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn import_inventory_covers_identity_tables_with_parents_first() {
+        let mut sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        super::Store::migrate_sqlite(&mut sqlite).unwrap();
+        let identity: Vec<String> = sqlite
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'identity_%'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            identity
+                .iter()
+                .any(|name| name == "identity_local_passkeys")
+        );
+        let mut parents = sqlite
+            .prepare(r#"SELECT DISTINCT "table" FROM pragma_foreign_key_list(?1)"#)
+            .unwrap();
+        for table in &identity {
+            let position = super::TABLES
+                .iter()
+                .position(|name| name == table)
+                .unwrap_or_else(|| panic!("{table} is not exported"));
+            let owners: Vec<String> = parents
+                .query_map([table], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for owner in owners.iter().filter(|owner| *owner != table) {
+                let parent = super::TABLES
+                    .iter()
+                    .position(|name| name == owner)
+                    .unwrap_or_else(|| panic!("{owner} is not exported"));
+                assert!(parent < position, "{owner} must precede {table}");
+            }
+        }
+    }
 }

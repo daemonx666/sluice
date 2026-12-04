@@ -269,7 +269,11 @@ impl Oidc {
         Ok(metadata)
     }
 
-    pub async fn begin(&self, g: &Gateway) -> Result<Authorization, OidcError> {
+    pub async fn begin(
+        &self,
+        g: &Gateway,
+        reauthenticate: bool,
+    ) -> Result<Authorization, OidcError> {
         let metadata = self.metadata(g).await?;
         let redirect =
             RedirectUrl::new(self.config.redirect_uri.clone()).map_err(|_| OidcError::Invalid)?;
@@ -290,6 +294,9 @@ impl Oidc {
         if let Some(acr) = &self.config.required_acr {
             request = request.add_auth_context_value(AuthenticationContextClass::new(acr.clone()));
         }
+        if reauthenticate {
+            request = request.set_max_age(Duration::ZERO);
+        }
         let (url, state, nonce) = request.url();
         if !secure_url(&url) || !g.permits_upstream(&url) {
             return Err(OidcError::Unavailable);
@@ -308,7 +315,8 @@ impl Oidc {
         code: String,
         nonce: String,
         verifier: String,
-    ) -> Result<String, OidcError> {
+        reauthenticate: bool,
+    ) -> Result<(String, Option<u64>), OidcError> {
         if !valid_text(&code, 8192)
             || !valid_text(&nonce, 1024)
             || !(43..=128).contains(&verifier.len())
@@ -357,6 +365,15 @@ impl Oidc {
             .as_secs();
         let issued =
             u64::try_from(claims.issue_time().timestamp()).map_err(|_| OidcError::Invalid)?;
+        let auth_time = claims
+            .auth_time()
+            .map(|time| u64::try_from(time.timestamp()).map_err(|_| OidcError::Invalid))
+            .transpose()?;
+        if reauthenticate
+            && auth_time.is_none_or(|time| time > now || now.saturating_sub(time) > 300)
+        {
+            return Err(OidcError::Invalid);
+        }
         if issued > now.saturating_add(60)
             || claims
                 .authorized_party()
@@ -382,7 +399,7 @@ impl Oidc {
         if !valid_text(subject, 255) {
             return Err(OidcError::Invalid);
         }
-        Ok(subject.to_owned())
+        Ok((subject.to_owned(), auth_time))
     }
 }
 

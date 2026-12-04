@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq;
 use tokio::time::timeout;
 
 const STATE_COOKIE: &str = "sluice_oidc_state";
-const SESSION_COOKIE: &str = "sluice_session";
+pub(crate) const SESSION_COOKIE: &str = "sluice_session";
 const STATE_SECONDS: u64 = 600;
 const SESSION_SECONDS: u64 = 28_800;
 pub(crate) const INVITATION_SECONDS: u64 = 86_400;
@@ -37,6 +37,8 @@ struct Pending {
     nonce: String,
     verifier: String,
     expires: Instant,
+    expected_member: Option<String>,
+    expected_session: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -84,11 +86,11 @@ pub(crate) fn token() -> String {
     )
 }
 
-fn valid_token(value: &str) -> bool {
+pub(crate) fn valid_token(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut selected = None;
     for value in headers.get_all(header::COOKIE) {
         for field in value.to_str().ok()?.split(';') {
@@ -106,7 +108,14 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     selected
 }
 
-fn set_cookie(out: &mut Response, name: &str, value: &str, path: &str, max_age: u64, secure: bool) {
+pub(crate) fn set_cookie(
+    out: &mut Response,
+    name: &str,
+    value: &str,
+    path: &str,
+    max_age: u64,
+    secure: bool,
+) {
     let secure = if secure { "; Secure" } else { "" };
     let cookie =
         format!("{name}={value}; Path={path}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}");
@@ -154,7 +163,9 @@ async fn issue_invitation(
         Ok(value) => value,
         Err(err) => return err,
     };
-    let result = if let (Some(_), Some(store), Some(now)) = (&g.oidc, &g.usage, now()) {
+    let result = if let (true, Some(store), Some(now)) =
+        (g.oidc.is_some() || g.local_auth.is_some(), &g.usage, now())
+    {
         let invitation = token();
         let expires_at = now + INVITATION_SECONDS;
         match timeout(
@@ -200,14 +211,20 @@ async fn issue_invitation(
 struct Start {
     team: String,
     invitation: Option<String>,
+    #[serde(default)]
+    reauthenticate: bool,
 }
 
 async fn start(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
+    let headers = req.headers().clone();
     let Some(oidc) = &g.oidc else {
         return disabled(&id);
     };
-    if !same_origin(req.headers(), oidc.redirect_uri()) {
+    let local_origin = g.local_auth.as_ref().is_some_and(|local| {
+        crate::local_auth_http::strict_origin(req.headers(), &local.config.origin)
+    });
+    if !local_origin && !same_origin(req.headers(), oidc.redirect_uri()) {
         return error(&id, StatusCode::FORBIDDEN, "invalid_login_origin");
     }
     if !req
@@ -230,7 +247,23 @@ async fn start(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_login_request");
     }
-    let Ok(Ok(challenge)) = timeout(IO_TIMEOUT, oidc.begin(&g)).await else {
+    let (expected_member, expected_session) = if start.reauthenticate {
+        if start.invitation.is_some() {
+            return login_denied(&id);
+        }
+        let session = match member_session(&g, &headers, &id, true).await {
+            Ok(session) => session,
+            Err(out) => return *out,
+        };
+        // Re-authentication proves a fresh IdP sign-in for an OIDC session only.
+        if session.local || session.login.team != start.team {
+            return login_denied(&id);
+        }
+        (Some(session.login.member), Some(session.digest))
+    } else {
+        (None, None)
+    };
+    let Ok(Ok(challenge)) = timeout(IO_TIMEOUT, oidc.begin(&g, start.reauthenticate)).await else {
         return unavailable(&id);
     };
     let browser = token();
@@ -241,6 +274,8 @@ async fn start(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         nonce: challenge.nonce,
         verifier: challenge.verifier,
         expires: Instant::now() + Duration::from_secs(STATE_SECONDS),
+        expected_member,
+        expected_session,
     };
     if g.login_attempts.insert(challenge.state, pending).is_err() {
         return unavailable(&id);
@@ -285,9 +320,15 @@ async fn callback(
     let Some(attempt) = g.login_attempts.take(&callback.state, digest(browser)) else {
         return login_denied(&id);
     };
-    let subject = match timeout(
+    let (subject, auth_time) = match timeout(
         IO_TIMEOUT,
-        oidc.verify(&g, callback.code, attempt.nonce, attempt.verifier),
+        oidc.verify(
+            &g,
+            callback.code,
+            attempt.nonce,
+            attempt.verifier,
+            attempt.expected_member.is_some(),
+        ),
     )
     .await
     {
@@ -308,6 +349,11 @@ async fn callback(
         now,
         expires_at: now + SESSION_SECONDS,
         assurance: oidc.assurance(),
+        // Only an explicit max_age=0 round trip proves a recent sign-in; a
+        // normal login's auth_time may reflect an older IdP session.
+        auth_time: attempt.expected_member.as_ref().and(auth_time),
+        expected_member: attempt.expected_member,
+        expected_session: attempt.expected_session,
     };
     match timeout(IO_TIMEOUT, store.complete_verified_login(verified)).await {
         Ok(Ok(_)) => {}
@@ -335,6 +381,8 @@ pub(crate) struct MemberSession<'a> {
     pub login: LoginSession,
     pub digest: [u8; 32],
     pub now: u64,
+    /// True for sessions created by local sign-in rather than the OIDC callback.
+    pub local: bool,
 }
 
 impl MemberSession<'_> {
@@ -354,34 +402,68 @@ pub(crate) async fn member_session<'a>(
     id: &str,
     write: bool,
 ) -> Result<MemberSession<'a>, Box<Response>> {
-    let (Some(oidc), Some(store)) = (&g.oidc, &g.usage) else {
+    if g.oidc.is_none() && g.local_auth.is_none() {
+        return Err(Box::new(disabled(id)));
+    }
+    let Some(store) = &g.usage else {
         return Err(Box::new(disabled(id)));
     };
-    if write && !same_origin(headers, oidc.redirect_uri()) {
-        return Err(Box::new(error(
-            id,
-            StatusCode::FORBIDDEN,
-            "invalid_login_origin",
-        )));
-    }
     let value = cookie(headers, SESSION_COOKIE).ok_or_else(|| Box::new(login_denied(id)))?;
     let digest = digest(value);
     let now = now().ok_or_else(|| Box::new(unavailable(id)))?;
-    match timeout(
-        IO_TIMEOUT,
-        store.lookup_login_session(digest, now, oidc.assurance()),
-    )
-    .await
-    {
-        Ok(Ok(Some(login))) => Ok(MemberSession {
-            store,
-            login,
-            digest,
-            now,
-        }),
-        Ok(Ok(None)) => Err(Box::new(login_denied(id))),
-        _ => Err(Box::new(unavailable(id))),
+    if let Some(local) = &g.local_auth {
+        match timeout(IO_TIMEOUT, store.lookup_local_session(digest, now)).await {
+            Ok(Ok(Some(login))) => {
+                if write && !crate::local_auth_http::strict_origin(headers, &local.config.origin) {
+                    return Err(Box::new(error(
+                        id,
+                        StatusCode::FORBIDDEN,
+                        "invalid_login_origin",
+                    )));
+                }
+                return Ok(MemberSession {
+                    store,
+                    login,
+                    digest,
+                    now,
+                    local: true,
+                });
+            }
+            Ok(Ok(None)) => {}
+            _ => return Err(Box::new(unavailable(id))),
+        }
     }
+    if let Some(oidc) = &g.oidc {
+        // Both configured origins belong to this gateway; development OIDC needs
+        // an IP loopback callback while WebAuthn needs a localhost origin.
+        let local_origin = g.local_auth.as_ref().is_some_and(|local| {
+            crate::local_auth_http::strict_origin(headers, &local.config.origin)
+        });
+        if write && !local_origin && !same_origin(headers, oidc.redirect_uri()) {
+            return Err(Box::new(error(
+                id,
+                StatusCode::FORBIDDEN,
+                "invalid_login_origin",
+            )));
+        }
+        return match timeout(
+            IO_TIMEOUT,
+            store.lookup_login_session(digest, now, oidc.assurance()),
+        )
+        .await
+        {
+            Ok(Ok(Some(login))) => Ok(MemberSession {
+                store,
+                login,
+                digest,
+                now,
+                local: false,
+            }),
+            Ok(Ok(None)) => Err(Box::new(login_denied(id))),
+            _ => Err(Box::new(unavailable(id))),
+        };
+    }
+    Err(Box::new(login_denied(id)))
 }
 
 async fn session(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
@@ -394,13 +476,37 @@ async fn session(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response 
 
 async fn logout(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let (Some(oidc), Some(store)) = (&g.oidc, &g.usage) else {
+    let Some(store) = &g.usage else {
         return disabled(&id);
     };
-    if !same_origin(&headers, oidc.redirect_uri()) {
+    if g.oidc.is_none() && g.local_auth.is_none() {
+        return disabled(&id);
+    }
+    let value = cookie(&headers, SESSION_COOKIE);
+    let local_session = if let (Some(_), Some(value), Some(now)) = (&g.local_auth, value, now()) {
+        match timeout(IO_TIMEOUT, store.lookup_local_session(digest(value), now)).await {
+            Ok(Ok(session)) => session.is_some(),
+            _ => return unavailable(&id),
+        }
+    } else {
+        false
+    };
+    let valid_origin = if local_session {
+        g.local_auth.as_ref().is_some_and(|local| {
+            crate::local_auth_http::strict_origin(&headers, &local.config.origin)
+        })
+    } else {
+        g.local_auth.as_ref().is_some_and(|local| {
+            crate::local_auth_http::strict_origin(&headers, &local.config.origin)
+        }) || g
+            .oidc
+            .as_ref()
+            .is_some_and(|oidc| same_origin(&headers, oidc.redirect_uri()))
+    };
+    if !valid_origin {
         return error(&id, StatusCode::FORBIDDEN, "invalid_login_origin");
     }
-    if let Some(value) = cookie(&headers, SESSION_COOKIE)
+    if let Some(value) = value
         && !matches!(
             timeout(IO_TIMEOUT, store.revoke_login_session(digest(value))).await,
             Ok(Ok(()))
@@ -415,7 +521,18 @@ async fn logout(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
         "",
         "/",
         0,
-        oidc.redirect_uri().starts_with("https://"),
+        if local_session {
+            g.local_auth
+                .as_ref()
+                .is_some_and(|local| local.config.origin.starts_with("https://"))
+        } else {
+            g.oidc
+                .as_ref()
+                .is_some_and(|oidc| oidc.redirect_uri().starts_with("https://"))
+                || g.local_auth
+                    .as_ref()
+                    .is_some_and(|local| local.config.origin.starts_with("https://"))
+        },
     );
     out
 }
@@ -469,7 +586,9 @@ mod tests {
                         browser: digest("client"),
                         nonce: "nonce".into(),
                         verifier: "verifier".into(),
-                        expires: Instant::now() + Duration::from_secs(30)
+                        expires: Instant::now() + Duration::from_secs(30),
+                        expected_member: None,
+                        expected_session: None,
                     }
                 )
                 .is_ok()

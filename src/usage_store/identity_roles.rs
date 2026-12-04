@@ -48,6 +48,9 @@ fn actor(tx: &Transaction<'_>, owner: &KeyOwner) -> Result<(), IdentityError> {
     }
     let now = i64::try_from(owner.now).map_err(|_| IdentityError::Invalid)?;
     let role:Option<String>=tx.query_row("SELECT m.role FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1 AND s.team_id=?2 AND s.member_id=?3 AND s.expires_at>max(?4,unixepoch()) AND t.revoked_at IS NULL AND m.revoked_at IS NULL",params![owner.session.as_slice(),owner.team,owner.member,now],|r|r.get(0)).optional().map_err(sql)?;
+    if !super::local_auth_store::session_current(tx, &owner.session)? {
+        return Err(IdentityError::NotFound);
+    }
     match role {
         None => Err(IdentityError::NotFound),
         Some(role) if TeamRole::parse(&role)? == TeamRole::Manager => Ok(()),

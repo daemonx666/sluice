@@ -166,6 +166,29 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
         tx.batch_execute("CREATE TABLE IF NOT EXISTS user_announcement_reads (caller TEXT NOT NULL, announcement_id TEXT NOT NULL, read_at BIGINT NOT NULL, PRIMARY KEY(caller,announcement_id))")
             .map_err(|_| err())?;
     }
+    let local_schema_exists: bool = tx
+        .query_one(
+            "SELECT to_regclass('sluice_local_auth_schema') IS NOT NULL",
+            &[],
+        )
+        .map_err(|_| err())?
+        .get(0);
+    if !local_schema_exists {
+        if exists {
+            let ddl = super::local_auth::SCHEMA
+                .replace("INTEGER", "BIGINT")
+                .replace("BLOB", "BYTEA");
+            tx.batch_execute(&ddl).map_err(|_| err())?;
+        }
+        tx.batch_execute("CREATE TABLE sluice_local_auth_schema (version BIGINT PRIMARY KEY NOT NULL); INSERT INTO sluice_local_auth_schema(version) VALUES(1)")
+            .map_err(|_| err())?;
+    }
+    let local_versions = tx
+        .query("SELECT version FROM sluice_local_auth_schema", &[])
+        .map_err(|_| err())?;
+    if local_versions.len() != 1 || local_versions[0].get::<_, i64>(0) != 1 {
+        return Err("unsupported PostgreSQL local authentication schema".into());
+    }
     tx.batch_execute("CREATE TABLE IF NOT EXISTS sluice_account_guards(caller TEXT NOT NULL,currency TEXT NOT NULL,PRIMARY KEY(caller,currency))").map_err(|_| err())?;
     for (kind, name, _) in &schema {
         if kind != "table" {
@@ -174,6 +197,11 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
         verify_sqlite_shape(&mut tx, &sqlite, name)?;
     }
     for (name, columns, pk) in [
+        (
+            "sluice_local_auth_schema",
+            vec![("version", "bigint")],
+            vec!["version"],
+        ),
         (
             "sluice_usage_backend",
             vec![

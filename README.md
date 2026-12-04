@@ -473,7 +473,13 @@ write_scopes = ["deployment"]
 | --- | --- |
 | `deployment` | 即时或后台部署、核对未知部署状态 |
 | `finance` | 调整钱包、创建退款、管理兑换码、导入账单 |
-| `identity` | 管理团队、成员、成员角色、邀请和 Key 归属 |
+| `identity` | 管理团队、成员、成员角色、邀请、Key 归属和本地恢复令牌，等同下列全部身份范围 |
+| `identity_teams` | 创建、撤销团队 |
+| `identity_members` | 创建、撤销成员 |
+| `identity_keys` | 绑定、撤销调用方 Key 归属 |
+| `identity_invitations` | 签发邀请 |
+| `identity_roles` | 设置团队经理角色 |
+| `identity_recovery` | 签发本地登录恢复令牌 |
 | `extensions` | 登记、切换、回滚和调用 HTTP 扩展 |
 | `configuration` | 预览配置、发布集群期望版本 |
 
@@ -677,6 +683,40 @@ Operator 通过 `POST /admin/v1/identity/teams/{team}/members/{member}/invitatio
 Operator 向 `PUT /admin/v1/identity/teams/{team}/members/{member}/role` 发送 `{"role":"manager"}` 可授予团队管理角色，设置为 `member` 可收回。经理通过 `GET /v1/auth/team/members` 查询自己的团队，通过 `PUT /v1/auth/team/members/{member}` 创建普通成员，并可向该路径的 `/invitation` 或 `/revoke` 发送 POST 签发邀请或撤销普通成员。角色变更对已有会话生效。Operator 管理经理之间的授权。
 
 在 `[oidc]` 中可配置 `required_acr` 和 `required_amr`，精确匹配身份提供方签发的认证强度及方式。配置强度要求后，旧策略建立的会话需要重新登录。TOTP 和通行密钥由身份提供方执行，Sluice 依据签名后的声明放行。请使用该发行方实际提供的声明值。[OIDC 认证上下文](https://openid.net/specs/openid-connect-core-1_0-errata1.html)
+
+### 本地登录、TOTP 与 Passkey
+
+不接入外部身份提供方时，可以启用 `[local_auth]`，成员仍以原有的 `(团队, 成员)` 身份登录，会话、Key、经理权限和撤销规则与 OIDC 共用。需要同时配置 `[usage]` 和 `[management] identity = true`。[完整配置](examples/local-auth.toml)
+
+- `origin` 为门户的精确来源，生产必须使用 HTTPS。`rp_id` 是该主机的可注册后缀，Passkey 绑定到它，上线后不要更改。本地开发可设 `development_loopback = true`，使用 `http://localhost:<端口>` 和 `rp_id = "localhost"`。
+- `keyring_env` 指向 JSON 对象，键为密钥 ID，值为 base64 编码的 32 字节随机密钥，例如 `{"2026-12":"..."}`。TOTP 秘密以 AES-256-GCM 加密并绑定团队、成员和因素版本。所有节点必须使用同一密钥环。
+- `account_attempts_per_minute` 默认 10，限制同一成员来自同一客户端地址的登录尝试；同一成员在所有地址合计不超过它的 10 倍，单个地址无法把成员锁死。`address_attempts_per_minute` 默认 30，限制每个可信客户端地址。配置 `[distributed_traffic]` 时由 Redis 跨节点共享，客户端地址按可信代理规则解析，不信任客户端自带的转发头。
+
+不提供默认管理员密码。Operator 或本团队经理先签发邀请，成员在门户“使用邀请设置密码”，随后必须设置验证器才能获得会话。之后可用密码加 6 位验证码、密码加恢复码，或经过用户验证（UV）的 Passkey 登录。密码使用 Argon2id，未知账号与错误密码返回相同结果。两步之间的短期 Cookie 仅限 `/v1/auth/local` 路径，10 分钟有效，不能访问门户或签发 Key。
+
+| 操作 | 端点 |
+| --- | --- |
+| 用邀请设置密码 | `POST /v1/auth/local/register`，JSON 为 `{"invitation":"...","password":"..."}` |
+| 密码登录 | `POST /v1/auth/local/login`，JSON 为 `{"team":"...","member":"...","password":"..."}` |
+| 首次设置验证器 / 验证 | `POST /v1/auth/local/totp/setup`；`POST /v1/auth/local/totp/verify`，JSON 为 `{"code":"123456"}` |
+| 恢复码登录 | `POST /v1/auth/local/recovery-codes/verify`，JSON 为 `{"code":"..."}` |
+| Passkey 登录 | `POST /v1/auth/local/passkey/login/start` 和 `/finish` |
+| 查看因素 | `GET /v1/auth/local/factors` |
+| 改密码、增删因素、重置恢复码 | `POST /v1/auth/local/password`、`/totp/add/start`、`/totp/remove`、`/passkey/register/start`、`/passkey/register/finish`、`/passkey/remove`、`/recovery-codes/reset` |
+| 签发恢复令牌 | `POST /admin/v1/identity/teams/{team}/members/{member}/recovery` |
+| 用恢复令牌重设密码 | `POST /v1/auth/local/recovery`，JSON 为 `{"recovery_token":"...","password":"..."}` |
+
+所有写 Cookie 的本地接口要求请求头 `Origin` 与 `origin` 完全一致。修改密码、增删验证方式和重置恢复码需要 5 分钟内重新登录，完成后该成员的全部会话失效；验证器和 Passkey 至少保留一种。恢复码共 10 个，只显示一次，库中仅存摘要，每个只能使用一次。TOTP 每个时间步在数据库事务内只消费一次，跨节点重放会被拒绝。
+
+Passkey 注册或登录校验失败后，本次挑战作废，需要重新发起。验证码和恢复码输错可以在 10 分钟内重试，受限流约束。
+
+全部因素丢失时，Operator 在线下核验身份后签发 15 分钟有效的单次恢复令牌，通过邀请以外的可信渠道交给成员。成员设置新密码后，旧会话、TOTP、Passkey 和恢复码全部清除，需重新设置验证器。已签发的 Key 不受影响，需要时单独撤销。可以给专门的管理 Key 只授予 `identity_recovery`。原来授予 `identity` 的 Key 升级后同样可以签发恢复令牌，只需管理团队结构的 Key 应改用细分范围。静态管理 Key 是服务凭据，按角色、范围授权并记录审计日志，不代表任何成员的近期认证。
+
+已绑定 OIDC 的成员可以先用 `POST /v1/auth/oidc/start` 发送 `{"team":"...","reauthenticate":true}` 重新登录。网关请求 `max_age=0`，只有身份提供方签名的 `auth_time` 在 5 分钟内才算近期认证，随后可通过 `POST /v1/auth/local/password/add` 增加本地密码。普通登录携带的 `auth_time` 或 AMR 不能替代这一步。
+
+轮换密钥时，先把新密钥加入密钥环并改 `active_key_id`，重启所有节点。成员下次验证成功时，其 TOTP 秘密改用新密钥加密。确认 `SELECT key_id, COUNT(*) FROM identity_local_totp GROUP BY key_id` 不再出现旧 ID 后，再移除旧密钥。密钥缺失或密文损坏时返回 503，不会被当作验证码错误，挑战保留，修复后可重试。
+
+本地认证使用 SQLite 用量库第 20 版，PostgreSQL 在同一迁移锁内增量建表，均不新增 CHECK 约束。升级前用 `sluice backup` 做一致性备份。旧版本无法打开升级后的 SQLite 库，回退时恢复升级前的备份，或继续使用新版本并移除 `[local_auth]`。移除后本地会话失效，OIDC 会话和全部 Key 不受影响，本地数据保留，重新启用后恢复。上线还需要 HTTPS、可信代理网段、所有节点共享的密钥环和 Redis 限流。
 
 ### 成员自助 Key
 

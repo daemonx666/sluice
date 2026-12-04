@@ -21,6 +21,10 @@ mod extension_http;
 mod gateway;
 mod gemini_cache;
 mod identity_http;
+mod local_auth;
+mod local_auth_crypto;
+mod local_auth_http;
+mod local_passkey_http;
 mod marketplace_http;
 mod mcp_oauth;
 mod mcp_tools;
@@ -326,6 +330,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     let app = identity_http::routes(app);
     let app = oidc_http::routes(app);
+    let app = local_auth_http::routes(app);
     let app = member_keys_http::routes(app);
     let app = team_members_http::routes(app);
     let mut app = provider_bills_http::routes(app);

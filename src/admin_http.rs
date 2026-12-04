@@ -51,6 +51,12 @@ enum WriteScope {
     Deployment,
     Finance,
     Identity,
+    IdentityTeams,
+    IdentityMembers,
+    IdentityKeys,
+    IdentityInvitations,
+    IdentityRoles,
+    IdentityRecovery,
     Extensions,
     Configuration,
 }
@@ -66,14 +72,12 @@ impl WriteScope {
             | "voucher_create"
             | "voucher_revoke"
             | "provider_bill_import" => Some(Self::Finance),
-            "identity_team_create"
-            | "identity_team_revoke"
-            | "identity_member_create"
-            | "identity_member_revoke"
-            | "identity_key_bind"
-            | "identity_key_revoke"
-            | "identity_invitation_issue"
-            | "identity_team_role_set" => Some(Self::Identity),
+            "identity_team_create" | "identity_team_revoke" => Some(Self::IdentityTeams),
+            "identity_member_create" | "identity_member_revoke" => Some(Self::IdentityMembers),
+            "identity_key_bind" | "identity_key_revoke" => Some(Self::IdentityKeys),
+            "identity_invitation_issue" => Some(Self::IdentityInvitations),
+            "identity_team_role_set" => Some(Self::IdentityRoles),
+            "identity_recovery_issue" => Some(Self::IdentityRecovery),
             "extension_install" | "extension_activate" | "extension_rollback"
             | "extension_invoke" => Some(Self::Extensions),
             "preview" | "cluster_desired_revision" => Some(Self::Configuration),
@@ -86,7 +90,18 @@ impl AdminSpec {
     pub(crate) fn allows_write(&self, action: &str) -> bool {
         self.role == Role::Operator
             && self.write_scopes.as_ref().is_none_or(|scopes| {
-                WriteScope::for_action(action).is_some_and(|scope| scopes.contains(&scope))
+                WriteScope::for_action(action).is_some_and(|scope| {
+                    scopes.contains(&scope)
+                        || (matches!(
+                            scope,
+                            WriteScope::IdentityTeams
+                                | WriteScope::IdentityMembers
+                                | WriteScope::IdentityKeys
+                                | WriteScope::IdentityInvitations
+                                | WriteScope::IdentityRoles
+                                | WriteScope::IdentityRecovery
+                        ) && scopes.contains(&WriteScope::Identity))
+                })
             })
     }
 }
@@ -250,7 +265,20 @@ pub(crate) fn error(id: &str, status: StatusCode, code: &'static str) -> Respons
 }
 
 pub(crate) fn audit(actor: &str, action: &'static str, result: &'static str, request_id: &str) {
-    tracing::info!(event = "admin_action", actor, action, result, request_id);
+    // Identity changes made with a static key are attributed to the service
+    // credential; they never imply a member's recent sign-in.
+    if action.starts_with("identity_") {
+        tracing::info!(
+            event = "admin_action",
+            actor,
+            action,
+            result,
+            request_id,
+            auth_method = "operator_key"
+        );
+    } else {
+        tracing::info!(event = "admin_action", actor, action, result, request_id);
+    }
 }
 
 pub(crate) fn authenticate(
@@ -811,5 +839,49 @@ mod tests {
         let legacy: AdminSpec = toml::from_str("role='operator'\nkey_env='KEY'").unwrap();
         assert!(legacy.allows_write("apply"));
         assert!(legacy.allows_write("wallet_adjust"));
+    }
+
+    #[test]
+    fn identity_scopes_refine_without_breaking_legacy_grants() {
+        let spec = |scopes: &str| {
+            toml::from_str::<AdminSpec>(&format!(
+                "role='operator'\nkey_env='KEY'\nwrite_scopes={scopes}"
+            ))
+        };
+        let actions = [
+            "identity_team_create",
+            "identity_team_revoke",
+            "identity_member_create",
+            "identity_member_revoke",
+            "identity_key_bind",
+            "identity_key_revoke",
+            "identity_invitation_issue",
+            "identity_team_role_set",
+            "identity_recovery_issue",
+        ];
+        let umbrella = spec("['identity']").unwrap();
+        let legacy: AdminSpec = toml::from_str("role='operator'\nkey_env='KEY'").unwrap();
+        for action in actions {
+            assert!(umbrella.allows_write(action), "{action}");
+            assert!(legacy.allows_write(action), "{action}");
+        }
+        assert!(!umbrella.allows_write("wallet_adjust"));
+        let recovery = spec("['identity_recovery']").unwrap();
+        assert!(recovery.allows_write("identity_recovery_issue"));
+        for action in &actions[..8] {
+            assert!(!recovery.allows_write(action), "{action}");
+        }
+        let roles = spec("['identity_roles','identity_invitations']").unwrap();
+        assert!(roles.allows_write("identity_team_role_set"));
+        assert!(roles.allows_write("identity_invitation_issue"));
+        assert!(!roles.allows_write("identity_member_create"));
+        assert!(!roles.allows_write("identity_recovery_issue"));
+        let read_only = spec("[]").unwrap();
+        for action in actions {
+            assert!(!read_only.allows_write(action), "{action}");
+        }
+        assert!(spec("['identity_everything']").is_err());
+        let viewer: AdminSpec = toml::from_str("role='viewer'\nkey_env='KEY'").unwrap();
+        assert!(!viewer.allows_write("identity_recovery_issue"));
     }
 }

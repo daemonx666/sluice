@@ -20,6 +20,7 @@ pub struct Config {
     #[serde(default)]
     pub portal_announcement_embed_origins: std::collections::BTreeSet<String>,
     pub oidc: Option<crate::oidc::Config>,
+    pub local_auth: Option<crate::local_auth::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
     #[serde(default, alias = "request_policy")]
     pub chat_request_policy: BTreeMap<String, crate::chat_request_policy::Policy>,
@@ -136,6 +137,7 @@ impl Config {
             && self.portal_announcements == other.portal_announcements
             && self.portal_announcement_embed_origins == other.portal_announcement_embed_origins
             && self.oidc == other.oidc
+            && self.local_auth == other.local_auth
             && self.usage == other.usage
             && self.chat_request_policy == other.chat_request_policy
             && self.provider_bill_feeds == other.provider_bill_feeds
@@ -345,6 +347,15 @@ impl Config {
             for (id, feed) in &self.provider_bill_feeds {
                 feed.validate(id, &has_secret, egress)?;
             }
+        }
+        if let Some(local) = &self.local_auth {
+            if self.usage.is_none() || !self.management.as_ref().is_some_and(|admin| admin.identity)
+            {
+                return Err(
+                    "local authentication requires usage and team identity management".into(),
+                );
+            }
+            local.validate(&has_secret)?;
         }
         if let Some(oidc) = &self.oidc {
             let egress = self
@@ -843,6 +854,28 @@ mod tests {
         mismatched.models.get_mut("messages-via-gemini").unwrap()[0].convert_to =
             Some(Protocol::ChatCompletions);
         assert!(mismatched.validate(|_| true).is_err());
+    }
+
+    #[test]
+    fn local_auth_example_requires_identity_store_and_keyring() {
+        let parse =
+            || -> Config { toml::from_str(include_str!("../examples/local-auth.toml")).unwrap() };
+        assert!(parse().validate(|_| true).is_ok());
+        assert!(
+            parse()
+                .validate(|key| key != "SLUICE_LOCAL_AUTH_KEYRING")
+                .is_err()
+        );
+        let mut no_identity = parse();
+        no_identity.management = None;
+        assert!(no_identity.validate(|_| true).is_err());
+        let mut no_usage = parse();
+        no_usage.usage = None;
+        assert!(no_usage.validate(|_| true).is_err());
+        let mut plain_http = parse();
+        let local = plain_http.local_auth.as_mut().unwrap();
+        local.origin = "http://gateway.example.com".into();
+        assert!(plain_http.validate(|_| true).is_err());
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub struct Gateway {
     pub(crate) telemetry: Option<crate::telemetry::Exporter>,
     pub(crate) stripe: Option<crate::stripe::Stripe>,
     pub(crate) oidc: Option<crate::oidc::Oidc>,
+    pub(crate) local_auth: Option<crate::local_auth::LocalAuth>,
     pub(crate) login_attempts: crate::oidc_http::LoginAttempts,
     pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
@@ -306,6 +307,11 @@ impl Gateway {
             .as_ref()
             .map(crate::oidc::Oidc::load)
             .transpose()?;
+        let local_auth = config
+            .local_auth
+            .as_ref()
+            .map(crate::local_auth::LocalAuth::load)
+            .transpose()?;
         let bill_feeds =
             crate::provider_bill_feeds::ProviderBillFeeds::load(&config.provider_bill_feeds)?;
         let response_cache = config
@@ -346,6 +352,7 @@ impl Gateway {
             telemetry: None,
             stripe,
             oidc,
+            local_auth,
             login_attempts: crate::oidc_http::LoginAttempts::default(),
             realtime_cancel: tokio_util::sync::CancellationToken::new(),
             realtime_tasks: tokio_util::task::TaskTracker::new(),

@@ -110,6 +110,8 @@ class Issuer(BaseHTTPRequestHandler):
             claims["acr"] = self.server.acr
         if self.server.amr is not None:
             claims["amr"] = self.server.amr
+        if getattr(self.server, "auth_time", None) is not None:
+            claims["auth_time"] = self.server.auth_time
         header = {"alg": "none" if mode == "unsigned" else "RS256", "kid": "local-key", "typ": "JWT"}
         signing = (b64(json.dumps(header, separators=(",", ":")).encode()) + "." +
                    b64(json.dumps(claims, separators=(",", ":")).encode())).encode()

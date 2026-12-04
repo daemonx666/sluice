@@ -1,0 +1,47 @@
+listen = "127.0.0.1:8080"
+
+[management]
+identity = true
+
+[management.admins.operator]
+role = "operator"
+key_env = "SLUICE_OPERATOR_KEY"
+
+# A service credential that can only issue offline-verified recovery tokens.
+[management.admins.helpdesk]
+role = "operator"
+key_env = "SLUICE_HELPDESK_KEY"
+write_scopes = ["identity_recovery"]
+
+[management.admins.viewer]
+role = "viewer"
+key_env = "SLUICE_VIEWER_KEY"
+
+[usage]
+path = "sluice-usage.sqlite"
+
+[local_auth]
+# The exact browser origin of the portal. Production requires HTTPS.
+origin = "https://gateway.example.com"
+# A registrable suffix of the origin host; passkeys are bound to it.
+rp_id = "gateway.example.com"
+# JSON object of key ID to base64 32-byte AES-256-GCM keys, shared by every node.
+# Example value: {"2026-12":"<base64 of 32 random bytes>"}
+keyring_env = "SLUICE_LOCAL_AUTH_KEYRING"
+active_key_id = "2026-12"
+# Defaults shown. Behind NAT, raise the address limit; Redis shares both across nodes.
+account_attempts_per_minute = 10
+address_attempts_per_minute = 30
+# Local development only: allows http://localhost:<port> with rp_id = "localhost".
+# development_loopback = true
+
+[callers.team-app]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]
+
+[models]
+team-chat = [{ upstream = "provider", model = "gpt-4.1-mini" }]
+
+[upstreams.provider]
+base_url = "https://api.openai.com/v1"
+accounts = { primary = "SLUICE_UPSTREAM_KEY" }

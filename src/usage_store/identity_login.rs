@@ -27,6 +27,9 @@ pub struct VerifiedLogin {
     pub assurance: Option<[u8; 32]>,
     pub now: u64,
     pub expires_at: u64,
+    pub expected_member: Option<String>,
+    pub expected_session: Option<[u8; 32]>,
+    pub auth_time: Option<u64>,
 }
 
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -81,7 +84,7 @@ pub(super) fn issue_invitation(
 ) -> Result<(), IdentityError> {
     active(tx, team, member)?;
     let already_bound: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM identity_login_bindings WHERE team_id=?1 AND member_id=?2)",
+                "SELECT EXISTS(SELECT 1 FROM identity_login_bindings WHERE team_id=?1 AND member_id=?2 UNION ALL SELECT 1 FROM identity_local_credentials WHERE team_id=?1 AND member_id=?2)",
                 params![team,member], |row| row.get(0),
             ).map_err(sql)?;
     if already_bound {
@@ -159,6 +162,8 @@ impl Store {
                 if team!=login.team||expiry<=now {return Err(IdentityError::NotFound);}
                 if !valid_identity_id(&member) {return Err(IdentityError::Unavailable);}
                 active(&tx,&team,&member)?;
+                let local_bound:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_local_credentials WHERE team_id=?1 AND member_id=?2)",params![team,member],|r|r.get(0)).map_err(sql)?;
+                if local_bound {return Err(IdentityError::Conflict);}
                 if bound.as_ref().is_some_and(|b|b!=&member) {return Err(IdentityError::Conflict);}
                 if bound.is_none() {
                     let count:i64=tx.query_row("SELECT COUNT(*) FROM identity_login_bindings",rusqlite::params![],|r|r.get(0)).map_err(sql)?;
@@ -169,7 +174,13 @@ impl Store {
                 member
             } else { bound.ok_or(IdentityError::NotFound)? };
             if !valid_identity_id(&member) {return Err(IdentityError::Unavailable);}
+            if login.expected_member.as_ref().is_some_and(|expected| expected != &member) {return Err(IdentityError::Conflict);}
             active(&tx,&login.team,&member)?;
+            if let Some(previous)=login.expected_session {
+                let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_login_sessions WHERE digest=?1 AND team_id=?2 AND member_id=?3 AND expires_at>?4)",params![previous.as_slice(),login.team,member,now],|r|r.get(0)).map_err(sql)?;
+                if !exists {return Err(IdentityError::NotFound);}
+                tx.execute("DELETE FROM identity_login_sessions WHERE digest=?1",[previous.as_slice()]).map_err(sql)?;
+            }
             tx.execute("DELETE FROM identity_login_sessions WHERE expires_at<=?1",[now]).map_err(sql)?;
             let count:i64=tx.query_row("SELECT COUNT(*) FROM identity_login_sessions",rusqlite::params![],|r|r.get(0)).map_err(sql)?;
             if count>=MAX_SESSIONS {return Err(IdentityError::Unavailable);}
@@ -178,6 +189,11 @@ impl Store {
             let role:String=tx.query_row("SELECT role FROM identity_members WHERE team_id=?1 AND id=?2",params![login.team,member],|r|r.get(0)).map_err(sql)?;
             let role=TeamRole::parse(&role)?;
             tx.execute("INSERT INTO identity_login_sessions(digest,team_id,member_id,expires_at,assurance) VALUES(?1,?2,?3,?4,?5)",params![login.session.as_slice(),login.team,member,expires,login.assurance.as_ref().map(|x|x.as_slice())]).map_err(sql)?;
+            if let Some(auth_time)=login.auth_time {
+                let auth_time=i64::try_from(auth_time).map_err(|_|IdentityError::Invalid)?;
+                if auth_time>now {return Err(IdentityError::Invalid);}
+                tx.execute("INSERT INTO identity_oidc_reauth(digest,team_id,member_id,auth_time) VALUES(?1,?2,?3,?4)",params![login.session.as_slice(),login.team,member,auth_time]).map_err(sql)?;
+            }
             tx.commit().map_err(sql)?;
             Ok(LoginSession { team:login.team,member,expires_at:login.expires_at,role })
         }).await.map_err(|_|IdentityError::Unavailable)?

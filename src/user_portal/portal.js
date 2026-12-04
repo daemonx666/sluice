@@ -401,6 +401,21 @@ theme();
 // The browser session and the caller API key are independent credentials.
 let teamEpoch = 0;
 let teamActive = false;
+let localEnabled = false;
+let oidcEnabled = true;
+let teamInfo = null;
+
+// Server error codes are stable; only these are worth a specific explanation.
+const TEAM_ERRORS = {
+  identity_login_denied: "验证未通过，请检查后重试。",
+  identity_rate_limited: "尝试次数过多，请稍后再试。",
+  identity_login_unavailable: "登录服务暂时不可用，请稍后重试。",
+  recent_authentication_required: "请先重新验证身份，验证后 5 分钟内有效。",
+  identity_factor_required: "至少需要保留一种验证方式。",
+  identity_conflict: "该成员已设置本地登录。",
+  invalid_password: "密码需要 12 到 1024 个字节。",
+  invalid_login_origin: "请求来源无效，请在门户页面中操作。",
+};
 
 async function teamApi(path, { method = "GET", body } = {}) {
   const response = await fetch(path, {
@@ -409,8 +424,10 @@ async function teamApi(path, { method = "GET", body } = {}) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    const error = new Error("请求失败，HTTP " + response.status + "。");
+    const code = await response.json().then((data) => data?.error?.code, () => undefined);
+    const error = new Error(TEAM_ERRORS[code] ?? "请求失败，HTTP " + response.status + "。");
     error.status = response.status;
+    error.code = code;
     throw error;
   }
   return response;
@@ -424,7 +441,11 @@ function clearNewKey() {
 function clearTeam() {
   teamEpoch++;
   teamActive = false;
+  teamInfo = null;
   clearNewKey();
+  byId("passkey-list").replaceChildren();
+  byId("local-factors").hidden = true;
+  byId("oidc-security").hidden = true;
   byId("team-session").hidden = true;
   byId("key-list").replaceChildren();
   byId("key-caller").replaceChildren();
@@ -468,18 +489,58 @@ async function loadTeamSession() {
     const info = await (await teamApi("/v1/auth/session")).json();
     if (epoch !== teamEpoch) return;
     teamActive = true;
+    teamInfo = info;
+    byId("local-access").hidden = true;
+    byId("local-security").hidden = !localEnabled;
     byId("team-access").hidden = false;
     byId("team-signin").hidden = true;
     byId("team-session").hidden = false;
     text("team-identity", info.team + " · " + info.member);
     void loadTeamKeys(epoch);
+    if (localEnabled) void loadFactors(epoch);
   } catch (error) {
     if (epoch !== teamEpoch) return;
     clearTeam();
     if (error.status === 404) return;
-    byId("team-access").hidden = false;
-    byId("team-signin").hidden = false;
-    if (error.status !== 401) text("team-result", error.message);
+    showTeamSignIn(error.status === 401 ? "" : error.message);
+  }
+}
+
+function showTeamSignIn(message) {
+  clearTeam();
+  clearTotpSecret();
+  byId("team-access").hidden = false;
+  byId("team-signin").hidden = !oidcEnabled;
+  byId("local-access").hidden = !localEnabled;
+  byId("local-security").hidden = true;
+  if (message) text("team-result", message);
+}
+
+async function loadFactors(epoch) {
+  try {
+    const result = await (await teamApi("/v1/auth/local/factors")).json();
+    if (!teamActive || epoch !== teamEpoch) return;
+    byId("local-factors").hidden = !result.password;
+    byId("oidc-security").hidden = result.password || !oidcEnabled;
+    byId("totp-add").hidden = result.totp;
+    byId("totp-remove").hidden = !result.totp;
+    const rows = result.passkeys.map((id, index) => {
+      const row = element("li");
+      row.append(element("span", "Passkey " + (index + 1)));
+      const button = element("button", "移除");
+      button.type = "button";
+      button.setAttribute("aria-label", "移除 Passkey " + (index + 1));
+      button.addEventListener("click", () => void runLocal(button, async () => {
+        await teamApi("/v1/auth/local/passkey/remove", { method: "POST", body: { credential_id: id } });
+        showTeamSignIn("Passkey 已移除，请重新登录。");
+      }));
+      row.append(button);
+      return row;
+    });
+    byId("passkey-list").replaceChildren(...rows);
+    byId("passkeys-empty").hidden = rows.length > 0;
+  } catch (error) {
+    if (teamActive && epoch === teamEpoch) text("team-result", error.message);
   }
 }
 
@@ -509,10 +570,8 @@ byId("team-logout").addEventListener("click", async () => {
   button.disabled = true;
   try {
     await teamApi("/v1/auth/logout", { method: "POST" });
-    clearTeam();
-    byId("team-signin").hidden = false;
     byId("team-invitation").value = "";
-    text("team-result", "已退出团队账号。");
+    showTeamSignIn("已退出团队账号。");
   } catch (error) {
     text("team-result", error.message);
   } finally {
@@ -635,4 +694,206 @@ async function loadAnnouncements(key, keepVisible = false) {
 }
 
 void loadAnnouncements();
-void loadTeamSession();
+
+// Local sign-in. Pending second-factor state lives in an HttpOnly cookie scoped
+// to /v1/auth/local; the page never sees session, challenge or secret material
+// beyond what the server shows the user once.
+const passkeysSupported = typeof window.PublicKeyCredential === "function";
+
+function fromBase64url(value) {
+  const raw = atob(value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "="));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+function toBase64url(value) {
+  return btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+// Prefer the native JSON helpers; the manual path covers browsers that
+// support WebAuthn but predate parse*FromJSON and toJSON.
+function webauthnOptions(value, registration) {
+  const api = window.PublicKeyCredential;
+  const parse = registration ? api.parseCreationOptionsFromJSON : api.parseRequestOptionsFromJSON;
+  if (parse) return parse.call(api, value);
+  const options = { ...value, challenge: fromBase64url(value.challenge) };
+  if (registration) options.user = { ...value.user, id: fromBase64url(value.user.id) };
+  const field = registration ? "excludeCredentials" : "allowCredentials";
+  if (value[field]) options[field] = value[field].map((item) => ({ ...item, id: fromBase64url(item.id) }));
+  return options;
+}
+function credentialJson(credential) {
+  if (credential.toJSON) return credential.toJSON();
+  const data = credential.response;
+  const response = { clientDataJSON: toBase64url(data.clientDataJSON) };
+  for (const name of ["attestationObject", "authenticatorData", "signature", "userHandle"]) {
+    if (data[name]) response[name] = toBase64url(data[name]);
+  }
+  if (data.getTransports) response.transports = data.getTransports();
+  return { id: credential.id, rawId: toBase64url(credential.rawId), type: credential.type,
+    authenticatorAttachment: credential.authenticatorAttachment, clientExtensionResults: credential.getClientExtensionResults(), response };
+}
+async function webauthn(action) {
+  try {
+    return await action();
+  } catch (error) {
+    const messages = {
+      NotAllowedError: "Passkey 操作已取消或超时。",
+      InvalidStateError: "此 Passkey 已添加到当前账号。",
+      SecurityError: "当前地址与 Passkey 配置不匹配。",
+      AbortError: "Passkey 操作已中止。",
+    };
+    throw new Error(messages[error?.name] ?? "Passkey 操作未完成。");
+  }
+}
+async function runLocal(button, action) {
+  button.disabled = true;
+  text("team-result", "");
+  try { await action(); } catch (error) { text("team-result", error.message || "操作未完成。"); }
+  finally { button.disabled = false; }
+}
+function clearTotpSecret() {
+  text("totp-secret-value", "");
+  byId("totp-link").href = "#";
+  byId("totp-secret").hidden = true;
+}
+function mfaPending() {
+  byId("local-access").hidden = false;
+  byId("local-mfa").hidden = false;
+  byId("mfa-title").focus();
+}
+async function finishSignIn() {
+  byId("totp-verify").reset();
+  byId("recovery-code-verify").reset();
+  clearTotpSecret();
+  byId("local-mfa").hidden = true;
+  await loadTeamSession();
+}
+
+byId("local-login").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/login", { method: "POST", body: {
+      team: byId("local-team").value.trim(), member: byId("local-member").value.trim(), password: byId("local-password").value,
+    } });
+    byId("local-password").value = "";
+    mfaPending();
+  });
+});
+byId("local-register").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/register", { method: "POST", body: { invitation: byId("local-invite").value.trim(), password: byId("local-new-password").value } });
+    event.target.reset();
+    event.target.closest("details").open = false;
+    mfaPending();
+  });
+});
+byId("local-recover").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/recovery", { method: "POST", body: { recovery_token: byId("local-recovery-token").value.trim(), password: byId("local-recovery-password").value } });
+    event.target.reset();
+    event.target.closest("details").open = false;
+    text("team-result", "账号已恢复。请用新密码登录，并重新设置验证器。");
+  });
+});
+byId("totp-setup").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  const result = await (await teamApi("/v1/auth/local/totp/setup", { method: "POST" })).json();
+  text("totp-secret-value", result.secret);
+  byId("totp-link").href = String(result.otpauth_uri ?? "").startsWith("otpauth://totp/") ? result.otpauth_uri : "#";
+  byId("totp-secret").hidden = false;
+  byId("totp-code").focus();
+}));
+byId("totp-verify").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/totp/verify", { method: "POST", body: { code: byId("totp-code").value.trim() } });
+    await finishSignIn();
+  });
+});
+byId("recovery-code-verify").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/recovery-codes/verify", { method: "POST", body: { code: byId("recovery-code").value.trim() } });
+    await finishSignIn();
+  });
+});
+byId("passkey-login").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  if (!byId("local-team").reportValidity() || !byId("local-member").reportValidity()) return;
+  const options = await (await teamApi("/v1/auth/local/passkey/login/start", { method: "POST", body: {
+    team: byId("local-team").value.trim(), member: byId("local-member").value.trim(),
+  } })).json();
+  const credential = await webauthn(() => navigator.credentials.get({ publicKey: webauthnOptions(options.publicKey, false) }));
+  await teamApi("/v1/auth/local/passkey/login/finish", { method: "POST", body: credentialJson(credential) });
+  byId("local-password").value = "";
+  await finishSignIn();
+}));
+byId("passkey-register").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  const options = await (await teamApi("/v1/auth/local/passkey/register/start", { method: "POST" })).json();
+  const credential = await webauthn(() => navigator.credentials.create({ publicKey: webauthnOptions(options.publicKey, true) }));
+  await teamApi("/v1/auth/local/passkey/register/finish", { method: "POST", body: credentialJson(credential) });
+  showTeamSignIn("Passkey 已添加，请重新登录。");
+}));
+byId("recovery-reset").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  const result = await (await teamApi("/v1/auth/local/recovery-codes/reset", { method: "POST" })).json();
+  showTeamSignIn("恢复码已重置，请保存后重新登录。");
+  text("recovery-code-values", result.codes.join("\n"));
+  byId("recovery-codes").hidden = false;
+  byId("recovery-code-values").focus();
+}));
+byId("recovery-hide").addEventListener("click", () => {
+  text("recovery-code-values", "");
+  byId("recovery-codes").hidden = true;
+});
+byId("local-reauth").addEventListener("click", () => {
+  if (teamInfo) {
+    byId("local-team").value = teamInfo.team;
+    byId("local-member").value = teamInfo.member;
+  }
+  byId("local-access").hidden = false;
+  byId("local-password").focus();
+});
+byId("oidc-reauth").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  const info = await (await teamApi("/v1/auth/session")).json();
+  const result = await (await teamApi("/v1/auth/oidc/start", { method: "POST", body: { team: info.team, reauthenticate: true } })).json();
+  const url = new URL(result.authorization_url);
+  const loopback = url.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+  if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) || url.username || url.password || url.hash) throw new Error("登录地址无效。");
+  window.location.assign(url.href);
+}));
+byId("add-local-password").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/password/add", { method: "POST", body: { password: byId("add-local-secret").value } });
+    event.target.reset();
+    showTeamSignIn("本地密码已添加，请设置验证器完成登录。");
+    mfaPending();
+  });
+});
+byId("password-change").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    await teamApi("/v1/auth/local/password", { method: "POST", body: { password: byId("changed-password").value } });
+    event.target.reset();
+    showTeamSignIn("密码已修改，请重新登录。");
+  });
+});
+byId("totp-remove").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  await teamApi("/v1/auth/local/totp/remove", { method: "POST" });
+  showTeamSignIn("验证器已移除，请重新登录。");
+}));
+byId("totp-add").addEventListener("click", (event) => void runLocal(event.target, async () => {
+  await teamApi("/v1/auth/local/totp/add/start", { method: "POST" });
+  byId("local-access").hidden = false;
+  mfaPending();
+}));
+
+void (async () => {
+  const status = await fetch("/v1/auth/local/status", { cache: "no-store" }).catch(() => null);
+  localEnabled = status?.ok ?? false;
+  if (localEnabled) oidcEnabled = Boolean((await status.json().catch(() => ({}))).oidc);
+  if (!passkeysSupported) {
+    byId("passkey-login").hidden = true;
+    byId("passkey-register").hidden = true;
+    text("passkey-login-hint", "当前浏览器不支持 Passkey，请使用密码和验证器登录。");
+  }
+  await loadTeamSession();
+})();

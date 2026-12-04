@@ -186,6 +186,16 @@ form.paper button[type="submit"] { justify-self: start; }
 .team-access { width: min(37rem, calc(100% - 2rem)); margin: 1rem auto 3rem; }
 .team-access form { display: grid; gap: .65rem; margin-block: 1rem; }
 .team-access form button[type="submit"] { justify-self: start; }
+.team-access h3 { margin-block: 0 .2rem; }
+.team-access details { border-top: 1px solid var(--line); padding-block: .8rem; }
+.team-access summary { cursor: pointer; font-weight: 600; }
+#local-mfa, .security { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
+#local-mfa > button { margin-block: .4rem; }
+.security h4 { margin-block: 1rem .2rem; }
+/* One-time secrets share the API key panel so they read as "save this now". */
+.secret-panel { border: 1px solid var(--accent); padding: 1rem; margin-block: 1rem; overflow-wrap: anywhere; }
+.secret-panel p { margin-block: 0 .5rem; }
+.secret-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin-block: .5rem; user-select: all; }
 .team-heading, .key-list li { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
 .key-list { list-style: none; margin: 0; padding: 0; }
 .key-list li { border-bottom: 1px solid var(--line); padding-block: .7rem; overflow-wrap: anywhere; }
