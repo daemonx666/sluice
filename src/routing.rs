@@ -1,6 +1,6 @@
 mod lifecycle;
 use crate::{
-    capabilities::Requirements,
+    capabilities::{Protocol, Requirements},
     config::Config,
     credential::Credential,
     routing_policy::{Choice, SessionKey, Sessions, weighted},
@@ -17,7 +17,7 @@ pub struct Candidate {
     pub model: String,
     pub credential: Arc<Credential>,
     pub generation: Option<String>,
-    pub converted: bool,
+    pub converted: Option<Protocol>,
     pub revision: String,
     probe_version: u64,
     pending_session: Option<PendingSessionBinding>,
@@ -106,7 +106,7 @@ pub struct RouteRequest<'a> {
     pub alias: &'a str,
     pub caller: &'a str,
     pub requirements: Requirements,
-    pub converted_requirements: Option<Requirements>,
+    pub converted_requirements: BTreeMap<Protocol, Requirements>,
     pub session: Option<SessionKey>,
     pub pinned: Option<&'a crate::response_store::StoredResponse>,
 }
@@ -515,7 +515,7 @@ impl Routing {
         }
 
         let mut choices = Vec::new();
-        let mut conversions = vec![false; targets.len()];
+        let mut conversions = vec![None; targets.len()];
         let mut latency_accounts = vec![None; targets.len()];
         let mut penalized_accounts = vec![false; targets.len()];
         let mut pinned = None;
@@ -556,20 +556,22 @@ impl Routing {
                 .models
                 .get(&target.model);
             if let Some(reason) = request.requirements.mismatch_optional(profile) {
+                let destination = target.conversion_destination();
                 if target.convert_from == Some(request.requirements.protocol())
-                    && request
-                        .converted_requirements
-                        .as_ref()
+                    && destination
+                        .and_then(|destination| request.converted_requirements.get(&destination))
                         .is_some_and(|requirements| {
                             requirements.mismatch_optional(profile).is_none()
                         })
                 {
-                    conversions[index] = true;
+                    conversions[index] = destination;
                 } else {
                     denied.push((
                         index,
                         if target.convert_from == Some(request.requirements.protocol())
-                            && request.converted_requirements.is_none()
+                            && destination.is_none_or(|destination| {
+                                !request.converted_requirements.contains_key(&destination)
+                            })
                         {
                             "unsupported_protocol_conversion"
                         } else {
@@ -618,6 +620,16 @@ impl Routing {
                 now,
                 tried,
                 |account| {
+                    if conversions[index].is_some()
+                        && pool
+                            .accounts
+                            .iter()
+                            .find(|candidate| candidate.name == account)
+                            .and_then(|candidate| candidate.credential.as_ref())
+                            .is_some_and(|credential| credential.is_aws())
+                    {
+                        return false;
+                    }
                     if let Err(limit) = traffic.check_account(&target.upstream, account) {
                         remember_limit(&mut blocked, limit);
                         return false;
@@ -626,15 +638,7 @@ impl Routing {
                 },
                 |account| {
                     let active = state.scheduler.active(&target.upstream, &account.name) as f64;
-                    let protocol = if conversions[index] {
-                        request
-                            .converted_requirements
-                            .as_ref()
-                            .expect("conversion requirements")
-                            .protocol()
-                    } else {
-                        request.requirements.protocol()
-                    };
+                    let protocol = conversions[index].unwrap_or(request.requirements.protocol());
                     let latency = if strategy == crate::routing_policy::Strategy::Latency {
                         state
                             .scheduler
@@ -712,6 +716,12 @@ impl Routing {
             };
         }
         let selected = pinned.unwrap_or_else(|| {
+            if choices
+                .iter()
+                .any(|choice| conversions[choice.target].is_none())
+            {
+                choices.retain(|choice| conversions[choice.target].is_none());
+            }
             if binding.is_none()
                 && request.pinned.is_none()
                 && choices
@@ -720,9 +730,36 @@ impl Routing {
             {
                 choices.retain(|choice| canaries[choice.target].is_some());
             }
-            if choices.iter().any(|choice| !conversions[choice.target]) {
-                choices.retain(|choice| !conversions[choice.target]);
+            // Deduplicate native declarations after applying canary eligibility.
+            let mut native_best = BTreeMap::new();
+            for choice in &choices {
+                if conversions[choice.target].is_none() {
+                    let target = &targets[choice.target];
+                    let key = (&target.upstream, &target.model);
+                    let rank = (
+                        target.convert_from.is_some(),
+                        choice.priority,
+                        choice.target,
+                    );
+                    native_best
+                        .entry(key)
+                        .and_modify(|best| {
+                            if rank < *best {
+                                *best = rank;
+                            }
+                        })
+                        .or_insert(rank);
+                }
             }
+            choices.retain(|choice| {
+                if conversions[choice.target].is_some() {
+                    return true;
+                }
+                let target = &targets[choice.target];
+                native_best
+                    .get(&(&target.upstream, &target.model))
+                    .is_some_and(|best| best.2 == choice.target)
+            });
             if strategy != crate::routing_policy::Strategy::Weighted || avoid_penalty {
                 let best_priority = choices
                     .iter()
@@ -786,15 +823,9 @@ impl Routing {
             .expect("eligible account has credentials");
         candidate.converted = conversions[selected.target];
         candidate.revision.clone_from(&revision);
-        let protocol = if candidate.converted {
-            request
-                .converted_requirements
-                .as_ref()
-                .expect("conversion requirements")
-                .protocol()
-        } else {
-            request.requirements.protocol()
-        };
+        let protocol = candidate
+            .converted
+            .unwrap_or(request.requirements.protocol());
         let sample_enabled = request.requirements.streaming()
             && matches!(
                 protocol,
@@ -1013,7 +1044,7 @@ accounts = { c = "unused" }
             requirements: Requirements::chat(&serde_json::json!({"messages":[]}), false),
             session: None,
             pinned: None,
-            converted_requirements: None,
+            converted_requirements: BTreeMap::new(),
         }
     }
 

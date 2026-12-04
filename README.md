@@ -64,6 +64,40 @@ curl --fail-with-body --silent --show-error \
 
 为候选目标配置 `convert_from = "chat_completions"`，可用声明了 `responses` 的上游响应 Chat Completions 请求。配置 `convert_from = "responses"`，可用声明了 `chat_completions` 的上游响应 Responses 请求，客户端需显式传 `store: false`。有可用原生候选时优先使用原生转发。
 
+四种公开文本协议也可显式指定转换目标。下例让 Chat 请求使用声明了 Messages 能力的上游；只有请求明确包含正数 `max_completion_tokens` 时才能转换为 Messages：
+
+```toml
+[models]
+chat-via-messages = [{ upstream = "claude", model = "claude-model", convert_from = "chat_completions", convert_to = "messages" }]
+
+[upstreams.claude]
+base_url = "https://api.anthropic.com/v1"
+
+[upstreams.claude.accounts]
+primary = "CLAUDE_API_KEY"
+
+[upstreams.claude.models.claude-model]
+protocols = ["messages"]
+inputs = ["text"]
+tools = true
+streaming = true
+```
+
+`convert_from` 和 `convert_to` 可选 `chat_completions`、`responses`、`messages`、`gemini`；目标必须在上游模型能力中声明。省略 `convert_to` 时，只保留原有 Chat 与 Responses 互转默认值。转换支持纯文本、客户端函数工具、并行调用和对应结果；不支持等价关系不明确的多模态、思考、签名、服务端工具、结构化输出或私有扩展，这些请求仍可走匹配的原生候选。Responses 来源需显式 `store = false`。Gemini 使用 URL 的 generateContent 或 streamGenerateContent 操作决定是否流式，流式上游使用 `alt=sse`。
+
+| 客户端 | JSON 转换目标 | SSE 转换目标 |
+| --- | --- | --- |
+| Chat Completions | Responses、Messages、Gemini | Responses、Messages、Gemini |
+| Responses | Chat Completions、Messages、Gemini | Chat Completions、Messages、Gemini |
+| Messages | Chat Completions、Responses、Gemini | Gemini，且上游首个内容前必须提供真实输入、输出和缓存读取用量 |
+| Gemini | Chat Completions、Responses、Messages | Chat Completions、Responses、Messages |
+
+Messages JSON 回复也要求上游提供可用输入、输出和缓存读取用量；缺少缓存读取数值时无法准确计算 Claude 的未缓存输入量，因此拒绝转换。上游未提供等价字段时转换失败，未确认的用量保持未知。转换请求绕过本地精确响应缓存；目标为 Chat 或 Responses 时，仍可使用按实际目标隔离的供应商提示词缓存键。流式转换边接收边输出，已输出文本和工具状态受大小限制，截断、非法参数或上游错误不会生成成功终态。转换不能沿用 Gemini 的签名，无法确定的工具调用关联和不能表示的停止原因会被拒绝。
+
+已验证的上游终态若包含完整用量，即使转换失败，也按实际用量结算令牌限额，并记录能确定的上游成本。失败请求不自动结算销售费用，销售金额保持未知，预算预留继续等待对账；取消、截断或用量不完整时保留保守预留。
+
+结构化静态账号可选配置 `auth_header` 为 `bearer`、`x_api_key` 或 `x_goog_api_key`，用于兼容要求特定认证头的上游代理；探测请求同样遵守该设置。省略时，网关按实际出站协议选择认证头，探测使用 Bearer。OAuth 使用 Bearer，AWS SigV4 使用签名，二者不接受此选项。
+
 支持普通和流式文本、自定义函数定义、参数及工具结果。流式转换按原生增量事件输出，要求单候选与可等价的结束事件。未实现等价转换的参数在转发前返回 400。转换得到的 Responses ID 用于标识本次响应。托管上下文、多模态、结构化输出与内置工具仍按各自原生入口支持范围使用。
 
 ### Responses 服务端上下文
@@ -879,7 +913,7 @@ tokens = { input_per_minute = 100000, output_per_minute = 20000, total_per_minut
 
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)
 
-完整验收使用本地模拟上游。以下命令从仓库根目录执行，最后一步使用官方 OpenAI Python SDK。
+完整验收使用本地模拟上游。以下命令从仓库根目录执行；协议转换验收还使用官方 OpenAI、Anthropic 和 Google GenAI Python SDK。
 
 ```bash
 cargo fmt --all -- --check
@@ -892,6 +926,7 @@ python3 -B tests/traffic_control.py
 python3 -B tests/native_protocols.py
 python3 -B tests/response_context.py
 python3 -B tests/protocol_conversion.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/public_protocol_conversion.py
 python3 -B tests/usage_persistence.py
 python3 -B tests/usage_budget.py
 python3 -B tests/prepaid_wallet.py

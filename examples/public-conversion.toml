@@ -1,0 +1,33 @@
+listen = "127.0.0.1:3000"
+
+[models]
+chat-via-messages = [{ upstream = "messages", model = "claude-model", convert_from = "chat_completions", convert_to = "messages" }]
+messages-via-gemini = [{ upstream = "gemini", model = "gemini-model", convert_from = "messages", convert_to = "gemini" }]
+
+[upstreams.messages]
+base_url = "https://api.anthropic.com/v1"
+
+[upstreams.messages.accounts]
+primary = "CLAUDE_API_KEY"
+
+[upstreams.messages.models.claude-model]
+protocols = ["messages"]
+inputs = ["text"]
+tools = true
+streaming = true
+
+[upstreams.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+
+[upstreams.gemini.accounts]
+primary = { key_env = "GEMINI_API_KEY", auth_header = "x_goog_api_key" }
+
+[upstreams.gemini.models.gemini-model]
+protocols = ["gemini"]
+inputs = ["text"]
+tools = true
+streaming = true
+
+[callers.team]
+key_env = "SLUICE_TEAM_KEY"
+models = ["chat-via-messages", "messages-via-gemini"]

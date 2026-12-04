@@ -268,6 +268,55 @@ pub(crate) async fn finish_usage(
         .map_err(|_| io::Error::other("usage persistence unavailable"))
 }
 
+fn native_stream_usage(
+    operation: Operation,
+    value: &Value,
+    claude: &mut serde_json::Map<String, Value>,
+) -> Option<Value> {
+    if operation != Operation::Messages {
+        return operation.usage(value);
+    }
+    let kind = value.get("type").and_then(Value::as_str)?;
+    let usage = match kind {
+        "message_start" => value.pointer("/message/usage"),
+        "message_delta" => value.get("usage"),
+        _ => return None,
+    };
+    if let Some(usage) = usage {
+        if let Some(fields) = usage.as_object() {
+            for key in [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ] {
+                if let Some(value) = fields.get(key) {
+                    claude.insert(key.into(), value.clone());
+                }
+            }
+        } else {
+            for key in [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ] {
+                claude.insert(key.into(), Value::Null);
+            }
+        }
+    }
+    if kind == "message_delta"
+        && value
+            .pointer("/delta/stop_reason")
+            .and_then(Value::as_str)
+            .is_some()
+        && usage.and_then(|v| v.get("output_tokens")).is_none()
+    {
+        claude.insert("output_tokens".into(), Value::Null);
+    }
+    operation.usage(&serde_json::json!({"type":"message","usage":claude}))
+}
+
 pub async fn relay(
     response: reqwest::Response,
     mut audit: crate::audit::Audit,
@@ -278,6 +327,7 @@ pub async fn relay(
     mut context: ResponseContext,
 ) -> Result<Body, (Box<crate::audit::Audit>, u16)> {
     let mut reader = EventReader::new(response);
+    let mut claude_usage = serde_json::Map::new();
     let first_deadline = deadline.min(first_deadline);
     let mut prefix = Vec::new();
     let first = loop {
@@ -301,7 +351,14 @@ pub async fn relay(
                 let bytes = encode_event(prefix, &value);
                 // JSON Values received here have already been parsed and contain no non-finite numbers.
                 match bytes {
-                    Ok(bytes) => break (bytes, operation.usage(&value), end, gemini_finished),
+                    Ok(bytes) => {
+                        break (
+                            bytes,
+                            native_stream_usage(operation, &value, &mut claude_usage),
+                            end,
+                            gemini_finished,
+                        );
+                    }
                     Err(_) => return Err((Box::new(audit), 502)),
                 }
             }
@@ -353,7 +410,7 @@ pub async fn relay(
                         Ok(bytes) => bytes,
                         Err(error) => { audit.finish(502,"stream_error"); yield Err(error); break; }
                     };
-                    let usage=operation.usage(&value);
+                    let usage=native_stream_usage(operation,&value,&mut claude_usage);
                     gemini_finished |= finished;
                     if let Some(usage) = usage.as_ref() { audit.usage(usage); }
                     if let Some(status) = end
@@ -389,6 +446,31 @@ struct ConvertedReader {
     adapter: BridgeStream,
 }
 
+fn valid_response_failure(raw: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let data = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .map(|v| v.strip_prefix(' ').unwrap_or(v))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        return false;
+    };
+    value
+        .pointer("/response/error/code")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.is_empty())
+        && value
+            .pointer("/response/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+}
+
 impl ConvertedReader {
     async fn next(
         &mut self,
@@ -396,21 +478,33 @@ impl ConvertedReader {
         audit: &mut crate::audit::Audit,
     ) -> io::Result<(Bytes, bool)> {
         loop {
-            let raw = self.reader.next(deadline).await?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "upstream conversion ended without a terminal event",
-                )
-            })?;
-            let (value, terminal) = match parse_event(&raw, &self.alias, self.upstream)? {
-                ParsedEvent::Keepalive(_) => continue,
-                ParsedEvent::Done(_) => (None, true),
-                ParsedEvent::Data(_, value, status, _) => {
-                    if status == Some(502) {
-                        return Err(io::Error::other("upstream conversion failed"));
-                    }
-                    (Some(value), status.is_some())
+            let raw = self.reader.next(deadline).await?;
+            let (value, terminal) = match raw {
+                None if self.upstream == Operation::GeminiStream => (None, true),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "upstream conversion ended without a terminal event",
+                    ));
                 }
+                Some(raw) => match parse_event(&raw, &self.alias, self.upstream)? {
+                    ParsedEvent::Keepalive(_) => continue,
+                    ParsedEvent::Done(_) => (None, true),
+                    ParsedEvent::Data(_, value, status, _) => {
+                        if status == Some(502) {
+                            if let Some(usage) = self.upstream.usage(&value) {
+                                audit.usage(&usage);
+                            }
+                            if valid_response_failure(&raw)
+                                && let Some(usage) = self.adapter.terminal_usage(Some(&value))
+                            {
+                                audit.validated_terminal_usage(&usage);
+                            }
+                            return Err(io::Error::other("upstream conversion failed"));
+                        }
+                        (Some(value), status.is_some())
+                    }
+                },
             };
             if value
                 .as_ref()
@@ -418,29 +512,66 @@ impl ConvertedReader {
             {
                 audit.first_content();
             }
-            let events = self.adapter.feed(value.as_ref()).map_err(|_| {
+            if self.upstream != Operation::Messages
+                && let Some(usage) = value.as_ref().and_then(|value| self.upstream.usage(value))
+            {
+                audit.usage(&usage);
+            }
+            let result = self.adapter.feed(value.as_ref());
+            if self.upstream == Operation::Messages {
+                if let Some(usage) = self.adapter.authoritative_usage() {
+                    audit.usage(&usage);
+                }
+                if result.is_err() {
+                    if let Some(raw) = value
+                        .as_ref()
+                        .and_then(|value| self.upstream.usage(value))
+                        .and_then(|v| v.as_object().cloned())
+                    {
+                        let invalid: serde_json::Map<String, Value> = raw
+                            .into_iter()
+                            .filter_map(|(key, value)| {
+                                value
+                                    .as_u64()
+                                    .is_none_or(|n| n > i64::MAX as u64)
+                                    .then_some((key, Value::Null))
+                            })
+                            .collect();
+                        audit.usage(&Value::Object(invalid));
+                    }
+                    if value.as_ref().is_some_and(|event| {
+                        event.get("type").and_then(Value::as_str) == Some("message_delta")
+                    }) {
+                        audit.usage(&serde_json::json!({"completion_tokens": null}));
+                    }
+                }
+            }
+            if let Some(usage) = self.adapter.completed_terminal_usage() {
+                audit.validated_terminal_usage(&usage);
+            }
+            let events = result.map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unsupported upstream conversion event",
                 )
             })?;
-            if let Some(usage) = value.as_ref().and_then(|value| self.upstream.usage(value)) {
-                audit.usage(&usage);
-            }
             let mut bytes = Vec::new();
             for event in events {
-                let prefix = if self.upstream == Operation::Chat {
+                let prefix = if matches!(
+                    self.adapter.output(),
+                    Operation::Responses | Operation::Messages
+                ) {
                     let kind = event
                         .get("type")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| io::Error::other("missing Responses event type"))?;
+                        .ok_or_else(|| io::Error::other("missing conversion event type"))?;
                     format!("event: {kind}\n")
                 } else {
                     String::new()
                 };
                 bytes.extend_from_slice(&encode_event(prefix, &event)?);
             }
-            if terminal && self.upstream == Operation::Responses {
+            if terminal && self.adapter.output() == Operation::Chat {
                 bytes.extend_from_slice(b"data: [DONE]\n\n");
             }
             if !bytes.is_empty() || terminal {
@@ -615,6 +746,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_claude_usage_merges_only_start_and_delta() {
+        let mut state = serde_json::Map::new();
+        let start = serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0,"cache_read_input_tokens":1}}});
+        assert_eq!(
+            native_stream_usage(Operation::Messages, &start, &mut state).unwrap()["prompt_tokens"],
+            4
+        );
+        for kind in [
+            "ping",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_stop",
+        ] {
+            let fake = serde_json::json!({"type":kind,"usage":{"input_tokens":999,"output_tokens":0,"cache_read_input_tokens":"bad"}});
+            assert!(native_stream_usage(Operation::Messages, &fake, &mut state).is_none());
+        }
+        let delta = serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":5,"output_tokens":2}});
+        let result = native_stream_usage(Operation::Messages, &delta, &mut state).unwrap();
+        assert_eq!(result["prompt_tokens"], 6);
+        assert_eq!(result["completion_tokens"], 2);
+        assert_eq!(result["cached_input_tokens"], 1);
+        let bad = serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}});
+        assert_eq!(
+            native_stream_usage(Operation::Messages, &bad, &mut state).unwrap()["completion_tokens"],
+            Value::Null
+        );
+    }
+
+    #[test]
     fn first_content_ignores_metadata_and_recognises_native_deltas() {
         use serde_json::json;
         assert!(!has_first_content(
@@ -640,6 +801,22 @@ mod tests {
         assert!(!has_first_content(
             Operation::GeminiStream,
             &json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"}]}}]})
+        ));
+        assert!(!has_first_content(
+            Operation::Messages,
+            &json!({"type":"message_start","message":{"content":[],"usage":{"input_tokens":3,"output_tokens":1}}})
+        ));
+        assert!(has_first_content(
+            Operation::Messages,
+            &json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}})
+        ));
+        assert!(!has_first_content(
+            Operation::GeminiStream,
+            &json!({"usageMetadata":{"promptTokenCount":3}})
+        ));
+        assert!(has_first_content(
+            Operation::GeminiStream,
+            &json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}]})
         ));
         assert!(has_first_content(
             Operation::BedrockConverseStream,

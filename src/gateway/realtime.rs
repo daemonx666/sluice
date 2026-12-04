@@ -74,7 +74,7 @@ pub async fn upgrade(
         alias: &alias,
         caller,
         requirements: Requirements::native(audit.protocol, &Value::Null, true),
-        converted_requirements: None,
+        converted_requirements: Default::default(),
         session: None,
         pinned: None,
     };

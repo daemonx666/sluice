@@ -46,6 +46,7 @@ fn model(config: &Config, alias: &str, team: Option<&str>) -> Option<Value> {
     let mut chat = false;
     let mut chat_stream = false;
     let mut tools = false;
+    let mut conversions = Vec::new();
     for target in targets {
         let Some(upstream) = config.upstreams.get(&target.upstream) else {
             continue;
@@ -55,16 +56,31 @@ fn model(config: &Config, alias: &str, team: Option<&str>) -> Option<Value> {
             inputs.extend(profile.inputs.iter().copied().map(input_name));
             tools |= profile.tools;
             let native_chat = profile.protocols.contains(&Protocol::ChatCompletions);
-            let converted_chat = target.convert_from == Some(Protocol::ChatCompletions)
-                && profile.protocols.contains(&Protocol::Responses);
-            let converted_responses = target.convert_from == Some(Protocol::Responses)
-                && profile.protocols.contains(&Protocol::ChatCompletions);
-            if converted_chat {
-                protocols.insert(Protocol::ChatCompletions.name());
+            let destination = target.conversion_destination();
+            let converted = target
+                .convert_from
+                .zip(destination)
+                .filter(|(_, destination)| {
+                    profile.protocols.contains(destination) && profile.inputs.contains(&Input::Text)
+                });
+            if let Some((source, destination)) = converted {
+                protocols.insert(source.name());
+                let streaming = if !profile.streaming
+                    || source == Protocol::Messages
+                        && matches!(destination, Protocol::ChatCompletions | Protocol::Responses)
+                {
+                    "unsupported"
+                } else if source == Protocol::Messages && destination == Protocol::Gemini {
+                    "requires_initial_usage"
+                } else {
+                    "supported"
+                };
+                conversions.push(
+                    json!({"from":source.name(),"to":destination.name(),"streaming":streaming}),
+                );
             }
-            if converted_responses {
-                protocols.insert(Protocol::Responses.name());
-            }
+            let converted_chat =
+                converted.is_some_and(|(source, _)| source == Protocol::ChatCompletions);
             if (native_chat || converted_chat) && profile.inputs.contains(&Input::Text) {
                 chat = true;
                 chat_stream |= profile.streaming;
@@ -110,7 +126,7 @@ fn model(config: &Config, alias: &str, team: Option<&str>) -> Option<Value> {
     }
     Some(json!({"id":alias,"protocols":protocols,"inputs":inputs,
         "chat":chat,"chat_stream":chat_stream,"tools":tools,"pricing":pricing,
-        "upstream_pricing":upstream_pricing}))
+        "upstream_pricing":upstream_pricing,"conversions":conversions}))
 }
 
 pub async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
@@ -179,6 +195,10 @@ streaming = true
         let converted = model(&config, "converted", None).unwrap();
         assert_eq!(converted["chat"], true);
         assert_eq!(converted["chat_stream"], true);
+        assert_eq!(
+            converted["conversions"],
+            json!([{"from":"chat_completions","to":"responses","streaming":"supported"}])
+        );
         assert_eq!(
             converted["protocols"],
             json!(["chat_completions", "responses"])

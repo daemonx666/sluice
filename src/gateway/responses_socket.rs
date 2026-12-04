@@ -251,7 +251,7 @@ async fn open(
         alias: &alias,
         caller: &caller,
         requirements,
-        converted_requirements: None,
+        converted_requirements: Default::default(),
         session: None,
         pinned: previous.as_ref(),
     };

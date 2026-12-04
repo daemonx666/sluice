@@ -46,15 +46,25 @@ fn nonempty(s: &str) -> Result<&str, ()> {
 
 impl ToChat {
     pub(super) fn new(alias: String, include_usage: bool) -> Self {
+        let total = alias.len();
         Self {
             alias,
             include_usage,
             id: None,
             created: 0,
             items: BTreeMap::new(),
-            total: 0,
+            total,
             finished: false,
         }
+    }
+
+    fn account(&mut self, bytes: usize) -> Result<(), ()> {
+        self.total = self
+            .total
+            .checked_add(bytes)
+            .filter(|n| *n <= MAX_TEXT)
+            .ok_or(())?;
+        Ok(())
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Result<Value, ()> {
@@ -74,7 +84,9 @@ impl ToChat {
                 return Err(());
             }
             let response = event.get("response").ok_or(())?;
-            self.id = Some(nonempty(string(response, "id")?)?.to_owned());
+            let id = nonempty(string(response, "id")?)?;
+            self.account(id.len())?;
+            self.id = Some(id.to_owned());
             self.created = response
                 .get("created_at")
                 .and_then(Value::as_u64)
@@ -103,7 +115,8 @@ impl ToChat {
                     return Err(());
                 }
                 let item = event.get("item").ok_or(())?;
-                let id = nonempty(string(item, "id")?)?.to_owned();
+                let id = nonempty(string(item, "id")?)?;
+                self.account(id.len())?;
                 let delta = match string(item, "type")? {
                     "message" => {
                         if string(item, "role")? != "assistant"
@@ -124,7 +137,7 @@ impl ToChat {
                         self.items.insert(
                             n,
                             Item::Message {
-                                id,
+                                id: id.to_owned(),
                                 text: String::new(),
                                 part_started: false,
                                 text_done: false,
@@ -135,9 +148,10 @@ impl ToChat {
                         None
                     }
                     "function_call" => {
-                        let call_id = nonempty(string(item, "call_id")?)?.to_owned();
-                        let name = nonempty(string(item, "name")?)?.to_owned();
-                        if !string(item, "arguments")?.is_empty() || self.items.values().any(|i| matches!(i, Item::Function { call_id: other, .. } if *other == call_id)) { return Err(()); }
+                        let call_id = nonempty(string(item, "call_id")?)?;
+                        let name = nonempty(string(item, "name")?)?;
+                        self.account(call_id.len().checked_add(name.len()).ok_or(())?)?;
+                        if !string(item, "arguments")?.is_empty() || self.items.values().any(|i| matches!(i, Item::Function { call_id: other, .. } if other.as_str() == call_id)) { return Err(()); }
                         let i = self
                             .items
                             .values()
@@ -146,9 +160,9 @@ impl ToChat {
                         self.items.insert(
                             n,
                             Item::Function {
-                                id,
-                                call_id: call_id.clone(),
-                                name: name.clone(),
+                                id: id.to_owned(),
+                                call_id: call_id.to_owned(),
+                                name: name.to_owned(),
                                 arguments: String::new(),
                                 index: i,
                                 args_done: false,
@@ -393,5 +407,37 @@ impl ToChat {
             }
             _ => Err(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn response_metadata_counts_across_events_before_copying() {
+        let mut stream = ToChat::new("alias".into(), false);
+        let first_id = "r".repeat(MAX_TEXT / 2 + 32);
+        stream
+            .feed(&json!({"type":"response.created","response":{"id":first_id,"created_at":1}}))
+            .unwrap();
+        let item_id = "i".repeat(MAX_TEXT / 2);
+        let event = json!({"type":"response.output_item.added","output_index":0,"item":{"id":item_id,"type":"message","role":"assistant","content":[]}});
+        assert!(stream.feed(&event).is_err());
+        assert!(stream.items.is_empty());
+    }
+
+    #[test]
+    fn call_id_and_name_share_metadata_budget() {
+        let mut stream = ToChat::new("alias".into(), false);
+        stream
+            .feed(&json!({"type":"response.created","response":{"id":"r","created_at":1}}))
+            .unwrap();
+        let id = "i".repeat(MAX_TEXT / 3);
+        let call_id = "c".repeat(MAX_TEXT / 3);
+        let name = "n".repeat(MAX_TEXT / 3);
+        let event = json!({"type":"response.output_item.added","output_index":0,"item":{"id":id,"type":"function_call","call_id":call_id,"name":name,"arguments":""}});
+        assert!(stream.feed(&event).is_err());
+        assert!(stream.items.is_empty());
     }
 }

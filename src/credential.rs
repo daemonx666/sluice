@@ -34,6 +34,7 @@ pub struct AccountOptions {
     key_file: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    auth_header: Option<AuthHeader>,
     token_url: Option<String>,
     client_id: Option<String>,
     client_secret_env: Option<String>,
@@ -45,6 +46,13 @@ pub struct AccountOptions {
     access_key_env: Option<String>,
     secret_key_env: Option<String>,
     session_token_env: Option<String>,
+}
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthHeader {
+    Bearer,
+    XApiKey,
+    XGoogApiKey,
 }
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,7 +220,8 @@ impl AccountSpec {
                                 }
                         }
                         "oauth" => {
-                            o.key_env.is_none()
+                            o.auth_header.is_none()
+                                && o.key_env.is_none()
                                 && o.key_file.is_none()
                                 && o.region.is_none()
                                 && o.service.is_none()
@@ -235,7 +244,8 @@ impl AccountSpec {
                                 }
                         }
                         "aws_sigv4" => {
-                            o.key_env.is_none()
+                            o.auth_header.is_none()
+                                && o.key_env.is_none()
                                 && o.key_file.is_none()
                                 && o.token_url.is_none()
                                 && o.client_id.is_none()
@@ -361,6 +371,9 @@ impl AccountSpec {
     }
 }
 impl Credential {
+    pub(crate) fn is_aws(&self) -> bool {
+        matches!(&self.material, Material::Aws(_))
+    }
     #[cfg(test)]
     pub fn fixture_bearer() -> Self {
         Self {
@@ -438,6 +451,15 @@ impl Credential {
     ) -> Result<(), AuthFailure> {
         match &self.material {
             Material::Bearer(key) => {
+                let key_header = match &self.source {
+                    AccountSpec::Structured(options) => match options.auth_header {
+                        Some(AuthHeader::Bearer) => None,
+                        Some(AuthHeader::XApiKey) => Some("x-api-key"),
+                        Some(AuthHeader::XGoogApiKey) => Some("x-goog-api-key"),
+                        None => key_header,
+                    },
+                    AccountSpec::Legacy(_) => key_header,
+                };
                 if let Some(name) = key_header {
                     let mut value =
                         HeaderValue::from_str(key).map_err(|_| AuthFailure::Rejected)?;
@@ -762,5 +784,67 @@ mod tests {
             toml::from_str("account = { enabled = false, key_env = 'ENV' }").unwrap();
         assert!(!disabled.account.enabled());
         assert!(disabled.account.validate(&|_| false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn static_auth_header_override_applies_to_probe_and_gateway() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            account: AccountSpec,
+        }
+        let parse = |header: &str| -> AccountSpec {
+            toml::from_str::<Wrapper>(&format!(
+                "account = {{ key_env = 'TOKEN', auth_header = '{header}' }}"
+            ))
+            .unwrap()
+            .account
+        };
+        let client = Client::new();
+        for (name, expected) in [
+            ("bearer", "authorization"),
+            ("x_api_key", "x-api-key"),
+            ("x_goog_api_key", "x-goog-api-key"),
+        ] {
+            let spec = parse(name);
+            assert!(spec.validate(&|_| true).is_ok());
+            let credential = Credential {
+                source: spec,
+                material: Material::Bearer("secret".into()),
+            };
+            let mut probe = client.get("http://localhost/").build().unwrap();
+            credential.authorize(&client, &mut probe).await.unwrap();
+            assert!(probe.headers().contains_key(expected));
+            let mut gateway = client.get("http://localhost/").build().unwrap();
+            credential
+                .authorize_for(&mut gateway, Some("x-api-key"))
+                .await
+                .unwrap();
+            assert!(gateway.headers().contains_key(expected));
+            assert_eq!(gateway.headers().len(), 1);
+        }
+        let a = Credential {
+            source: parse("bearer"),
+            material: Material::Bearer("secret".into()),
+        };
+        let b = Credential {
+            source: parse("x_api_key"),
+            material: Material::Bearer("secret".into()),
+        };
+        assert!(!a.equivalent(&b));
+        for fields in [
+            "type = 'oauth', token_url = 'https://example.com/token', client_id = 'client', refresh_token_env = 'TOKEN'",
+            "type = 'aws_sigv4', region = 'us-east-1', service = 'bedrock', access_key_env = 'ACCESS', secret_key_env = 'SECRET'",
+        ] {
+            let valid: Wrapper = toml::from_str(&format!("account = {{ {fields} }}")).unwrap();
+            assert!(valid.account.validate(&|_| true).is_ok());
+            let invalid: Wrapper =
+                toml::from_str(&format!("account = {{ {fields}, auth_header = 'bearer' }}"))
+                    .unwrap();
+            assert!(invalid.account.validate(&|_| true).is_err());
+        }
+        assert!(
+            toml::from_str::<Wrapper>("account = { key_env = 'TOKEN', auth_header = 'other' }")
+                .is_err()
+        );
     }
 }

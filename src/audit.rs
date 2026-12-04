@@ -229,6 +229,8 @@ pub struct Audit {
     pub attempts: usize,
     dispatch_intent_acknowledged: bool,
     dispatched_count: usize,
+    current_attempt_dispatched: bool,
+    validated_terminal_usage: bool,
     pub admission: Admission,
     pub shared_admission: SharedAdmission,
     pub shared_order: Option<u64>,
@@ -271,6 +273,8 @@ impl Audit {
             attempts: 0,
             dispatch_intent_acknowledged: false,
             dispatched_count: 0,
+            current_attempt_dispatched: false,
+            validated_terminal_usage: false,
             admission: Admission::default(),
             shared_admission: SharedAdmission::default(),
             shared_order: None,
@@ -320,30 +324,15 @@ impl Audit {
 
     pub fn usage(&mut self, usage: &Value) {
         if usage.is_object() {
-            self.cache_write = usage
-                .get("cache_write_input_tokens")
-                .and_then(Value::as_u64)
-                .or(self.cache_write);
-            self.prompt = usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .filter(|tokens| *tokens <= i64::MAX as u64)
-                .or(self.prompt);
-            self.completion = usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .filter(|tokens| *tokens <= i64::MAX as u64)
-                .or(self.completion);
-            self.cached = usage
-                .get("cached_input_tokens")
-                .and_then(Value::as_u64)
-                .filter(|tokens| *tokens <= i64::MAX as u64)
-                .or(self.cached);
-            self.total = usage
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|tokens| *tokens <= i64::MAX as u64)
-                .or(self.total);
+            let update = |previous, key| match usage.get(key) {
+                None => previous,
+                Some(value) => value.as_u64().filter(|tokens| *tokens <= i64::MAX as u64),
+            };
+            self.cache_write = update(self.cache_write, "cache_write_input_tokens");
+            self.prompt = update(self.prompt, "prompt_tokens");
+            self.completion = update(self.completion, "completion_tokens");
+            self.cached = update(self.cached, "cached_input_tokens");
+            self.total = update(self.total, "total_tokens");
         }
     }
 
@@ -364,6 +353,8 @@ impl Audit {
 
     pub fn begin_attempt(&mut self) {
         self.dispatch_intent_acknowledged = false;
+        self.current_attempt_dispatched = false;
+        self.validated_terminal_usage = false;
         self.attempt_span = Some(new_span());
         self.attempt_started = Some(Instant::now());
         self.telemetry_attempt = self.telemetry.clone().and_then(|e| {
@@ -436,6 +427,7 @@ impl Audit {
         }
         self.dispatch_intent_acknowledged = false;
         self.dispatched_count = self.dispatched_count.saturating_add(1);
+        self.current_attempt_dispatched = true;
         if let Some(attempt) = self.attempt_rows.last_mut() {
             attempt.dispatched = true;
         }
@@ -474,6 +466,66 @@ impl Audit {
         if let Some(guard) = &mut self.scheduler_guard {
             guard.first_content();
         }
+    }
+
+    /// Accept only a complete, protocol-validated terminal observation for this attempt.
+    pub(crate) fn validated_terminal_usage(&mut self, usage: &Value) {
+        if !self.current_attempt_dispatched
+            || self.attempt_rows.last().is_some_and(|row| !row.dispatched)
+        {
+            return;
+        }
+        let Some(prompt) = usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= i64::MAX as u64)
+        else {
+            return;
+        };
+        let Some(completion) = usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= i64::MAX as u64)
+        else {
+            return;
+        };
+        let Some(sum) = prompt
+            .checked_add(completion)
+            .filter(|v| *v <= i64::MAX as u64)
+        else {
+            return;
+        };
+        if usage
+            .get("total_tokens")
+            .is_some_and(|v| v.as_u64() != Some(sum))
+        {
+            return;
+        }
+        let optional = |key: &str| -> Result<Option<u64>, ()> {
+            usage
+                .get(key)
+                .map(|v| v.as_u64().filter(|n| *n <= i64::MAX as u64).ok_or(()))
+                .transpose()
+        };
+        let (Ok(cached), Ok(write)) = (
+            optional("cached_input_tokens"),
+            optional("cache_write_input_tokens"),
+        ) else {
+            return;
+        };
+        if cached
+            .unwrap_or(0)
+            .checked_add(write.unwrap_or(0))
+            .is_none_or(|n| n > prompt)
+        {
+            return;
+        }
+        self.prompt = Some(prompt);
+        self.completion = Some(completion);
+        self.total = Some(sum);
+        self.cached = cached;
+        self.cache_write = write;
+        self.validated_terminal_usage = true;
     }
 
     pub(crate) fn suppress_upstream_penalty(&mut self) {
@@ -577,7 +629,9 @@ impl Audit {
         }
         self.finished = true;
         self.end_attempt(status, outcome);
-        if status == 200 {
+        let verified_failure =
+            status != 200 && outcome != "cancelled" && self.validated_terminal_usage;
+        if status == 200 || verified_failure {
             self.admission.settle_tokens(self.prompt, self.completion);
             self.shared_admission
                 .settle_tokens(self.prompt, self.completion);
@@ -627,7 +681,7 @@ impl Audit {
             let last = self.attempt_rows.len();
             for (index, attempt) in self.attempt_rows.iter_mut().enumerate() {
                 if attempt.dispatched {
-                    let tokens = if index + 1 == last && status == 200 {
+                    let tokens = if index + 1 == last && (status == 200 || verified_failure) {
                         metered
                     } else {
                         UsageTokens::default()
@@ -715,6 +769,37 @@ impl Drop for Audit {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn explicitly_unknown_usage_clears_stale_partial_counts() {
+        let mut audit = Audit::new();
+        audit.usage(&serde_json::json!({"prompt_tokens":9,"completion_tokens":2,"cached_input_tokens":1,"cache_write_input_tokens":3}));
+        audit.usage(&serde_json::json!({"prompt_tokens":null,"cached_input_tokens":null,"cache_write_input_tokens":null}));
+        assert_eq!(audit.prompt, None);
+        assert_eq!(audit.cached, None);
+        assert_eq!(audit.cache_write, None);
+        assert_eq!(audit.completion, Some(2));
+    }
+
+    #[test]
+    fn terminal_usage_requires_dispatched_attempt_and_complete_consistent_counts() {
+        let mut audit = Audit::new();
+        let complete =
+            serde_json::json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5});
+        audit.validated_terminal_usage(&complete);
+        assert!(!audit.validated_terminal_usage);
+        audit.dispatch_attempt();
+        audit.validated_terminal_usage(
+            &serde_json::json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":8}),
+        );
+        assert!(!audit.validated_terminal_usage);
+        audit.validated_terminal_usage(&complete);
+        assert!(audit.validated_terminal_usage);
+        audit.begin_attempt();
+        assert!(!audit.validated_terminal_usage);
+        audit.validated_terminal_usage(&complete);
+        assert!(!audit.validated_terminal_usage);
+    }
 
     #[tokio::test]
     async fn durable_upstream_failure_after_content_applies_penalty() {

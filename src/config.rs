@@ -66,7 +66,19 @@ pub struct Target {
     #[serde(default)]
     pub convert_from: Option<Protocol>,
     #[serde(default)]
+    pub convert_to: Option<Protocol>,
+    #[serde(default)]
     pub canary: Option<Canary>,
+}
+
+impl Target {
+    pub fn conversion_destination(&self) -> Option<Protocol> {
+        self.convert_to.or(match self.convert_from {
+            Some(Protocol::ChatCompletions) => Some(Protocol::Responses),
+            Some(Protocol::Responses) => Some(Protocol::ChatCompletions),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
@@ -576,7 +588,12 @@ impl Config {
                 }
                 if !self.upstreams.contains_key(&target.upstream)
                     || target.model.trim().is_empty()
-                    || !seen.insert((&target.upstream, &target.model))
+                    || !seen.insert((
+                        &target.upstream,
+                        &target.model,
+                        target.convert_from,
+                        target.conversion_destination(),
+                    ))
                 {
                     return Err(format!(
                         "unknown, empty or duplicate target in models.{alias}"
@@ -591,14 +608,24 @@ impl Config {
                 }
                 let upstream = &self.upstreams[&target.upstream];
                 if let Some(source) = target.convert_from {
-                    let required = match source {
-                        Protocol::ChatCompletions => Protocol::Responses,
-                        Protocol::Responses => Protocol::ChatCompletions,
-                        _ => {
-                            return Err(format!(
-                                "unsupported convert_from protocol in models.{alias}"
-                            ));
+                    let public = |protocol| {
+                        matches!(
+                            protocol,
+                            Protocol::ChatCompletions
+                                | Protocol::Responses
+                                | Protocol::Messages
+                                | Protocol::Gemini
+                        )
+                    };
+                    let required = match target.convert_to {
+                        Some(destination)
+                            if public(source) && public(destination) && source != destination =>
+                        {
+                            destination
                         }
+                        None if source == Protocol::ChatCompletions => Protocol::Responses,
+                        None if source == Protocol::Responses => Protocol::ChatCompletions,
+                        _ => return Err(format!("unsupported conversion in models.{alias}")),
                     };
                     if !upstream
                         .models
@@ -609,6 +636,10 @@ impl Config {
                             "conversion requires a declared destination protocol in models.{alias}"
                         ));
                     }
+                } else if target.convert_to.is_some() {
+                    return Err(format!(
+                        "convert_to requires convert_from in models.{alias}"
+                    ));
                 }
                 let has_profiles = !upstream.models.is_empty();
                 if has_profiles && !upstream.models.contains_key(&target.model) {
@@ -796,6 +827,54 @@ mod tests {
                 .validate(|key| matches!(key, "SLUICE_PRIMARY_KEY" | "SLUICE_CALLER_KEY"))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn public_conversion_example_requires_declared_explicit_destination() {
+        let config: Config =
+            toml::from_str(include_str!("../examples/public-conversion.toml")).unwrap();
+        assert!(config.validate(|_| true).is_ok());
+        let mut unsupported: Config =
+            toml::from_str(include_str!("../examples/public-conversion.toml")).unwrap();
+        unsupported.models.get_mut("messages-via-gemini").unwrap()[0].convert_to = None;
+        assert!(unsupported.validate(|_| true).is_err());
+        let mut mismatched: Config =
+            toml::from_str(include_str!("../examples/public-conversion.toml")).unwrap();
+        mismatched.models.get_mut("messages-via-gemini").unwrap()[0].convert_to =
+            Some(Protocol::ChatCompletions);
+        assert!(mismatched.validate(|_| true).is_err());
+    }
+
+    #[test]
+    fn physical_target_can_have_distinct_entry_protocols_but_not_duplicate_directions() {
+        let text = r#"
+listen = "127.0.0.1:3000"
+[models]
+multi = [{ upstream = "provider", model = "m" }, { upstream = "provider", model = "m", convert_from = "chat_completions", convert_to = "messages" }, { upstream = "provider", model = "m", convert_from = "responses", convert_to = "messages" }]
+[upstreams.provider]
+base_url = "https://example.test/v1"
+accounts = { a = "KEY" }
+[upstreams.provider.models.m]
+protocols = ["messages", "responses"]
+inputs = ["text"]
+[callers.team]
+key_env = "CALLER"
+models = ["multi"]
+"#;
+        let config: Config = toml::from_str(text).unwrap();
+        assert!(config.validate(|_| true).is_ok());
+        let duplicate = text.replace(
+            "{ upstream = \"provider\", model = \"m\", convert_from = \"responses\", convert_to = \"messages\" }",
+            "{ upstream = \"provider\", model = \"m\", convert_from = \"chat_completions\", convert_to = \"messages\" }",
+        );
+        let config: Config = toml::from_str(&duplicate).unwrap();
+        assert!(config.validate(|_| true).is_err());
+        let duplicate_default = text.replace(
+            "{ upstream = \"provider\", model = \"m\", convert_from = \"chat_completions\", convert_to = \"messages\" }",
+            "{ upstream = \"provider\", model = \"m\", convert_from = \"chat_completions\" }, { upstream = \"provider\", model = \"m\", convert_from = \"chat_completions\", convert_to = \"responses\" }",
+        );
+        let config: Config = toml::from_str(&duplicate_default).unwrap();
+        assert!(config.validate(|_| true).is_err());
     }
 
     #[test]

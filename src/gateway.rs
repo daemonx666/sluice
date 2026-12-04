@@ -31,7 +31,7 @@ use axum::{
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     error::Error,
     sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -1366,18 +1366,32 @@ async fn forward(
     } else {
         cache_requirements.as_ref().unwrap_or(&input)
     };
-    let mut bridge = if context.previous.is_none()
-        && catalog.config.models[&alias]
-            .iter()
-            .any(|target| target.convert_from == Some(operation.protocol()))
-    {
-        Bridge::request(operation, &input)
-    } else {
-        None
-    };
-    let converted_requirements = bridge
-        .as_ref()
-        .map(|bridge| Requirements::native(bridge.operation.protocol(), &bridge.body, streaming));
+    let mut bridges = BTreeMap::new();
+    let mut prepared = BTreeSet::new();
+    if context.previous.is_none() {
+        for target in &catalog.config.models[&alias] {
+            if target.convert_from != Some(operation.protocol()) {
+                continue;
+            }
+            let destination = target.conversion_destination();
+            if let Some(destination) = destination
+                && prepared.insert(destination)
+                && let Some(bridge) =
+                    Bridge::public_request(operation, destination, &input, &alias, streaming)
+            {
+                bridges.insert(destination, bridge);
+            }
+        }
+    }
+    let converted_requirements = bridges
+        .iter()
+        .map(|(&protocol, bridge)| {
+            (
+                protocol,
+                Requirements::native(protocol, &bridge.body, streaming),
+            )
+        })
+        .collect();
     let route = RouteRequest {
         config: &catalog.config,
         catalog: Some(&catalog),
@@ -1489,7 +1503,7 @@ async fn forward(
         }
         let exact_key = exact_request
             .as_ref()
-            .filter(|_| !candidate.converted && tried.is_empty())
+            .filter(|_| candidate.converted.is_none() && tried.is_empty())
             .map(|body| {
                 crate::response_cache::Cache::key(&[
                     name.as_bytes(),
@@ -1559,11 +1573,12 @@ async fn forward(
             }
         }
         start_attempt(&mut audit, &mut tried, &mut candidate);
-        let upstream_operation = if candidate.converted {
-            bridge.as_ref().expect("conversion selected").operation
-        } else {
-            operation
-        };
+        let upstream_operation = candidate.converted.map_or(operation, |protocol| {
+            bridges
+                .get(&protocol)
+                .expect("conversion selected")
+                .operation
+        });
         let upstream = &catalog.config.upstreams[&candidate.upstream];
         let base_url = &upstream.base_url;
         let job_provider = operation
@@ -1656,10 +1671,15 @@ async fn forward(
                     .header(header::CONTENT_TYPE, content_type)
                     .body(bytes)
             }
-            _ if candidate.converted => {
-                let converted = &mut bridge.as_mut().expect("conversion selected").body;
+            _ if candidate.converted.is_some() => {
+                let converted = &mut bridges
+                    .get_mut(&candidate.converted.expect("conversion selected"))
+                    .expect("conversion selected")
+                    .body;
                 upstream_operation.rewrite_request(converted, &candidate.model);
-                if let Some(key) = &prompt_cache_key {
+                if matches!(upstream_operation, Operation::Chat | Operation::Responses)
+                    && let Some(key) = &prompt_cache_key
+                {
                     key.apply(converted, upstream_operation, name, &alias, &candidate);
                 }
                 g.client.post(endpoint).json(converted)
@@ -1698,13 +1718,18 @@ async fn forward(
         if operation == Operation::BedrockInvokeStream {
             outbound = outbound.header("x-amzn-bedrock-accept", "application/json");
         }
-        if let Some((version, beta)) = &anthropic_headers {
-            let version = version
-                .clone()
+        if upstream_operation.protocol() == Protocol::Messages {
+            let version = anthropic_headers
+                .as_ref()
+                .and_then(|(version, _)| version.clone())
                 .unwrap_or_else(|| header::HeaderValue::from_static("2023-06-01"));
             outbound = outbound.header("anthropic-version", version);
-            for value in beta {
-                outbound = outbound.header("anthropic-beta", value);
+            if candidate.converted.is_none()
+                && let Some((_, beta)) = &anthropic_headers
+            {
+                for value in beta {
+                    outbound = outbound.header("anthropic-beta", value);
+                }
             }
         }
         let request = outbound.build();
@@ -1720,7 +1745,14 @@ async fn forward(
         }
         match timeout_at(
             first_deadline,
-            candidate.credential.authorize_for(&mut request, key_header),
+            candidate.credential.authorize_for(
+                &mut request,
+                match upstream_operation.protocol() {
+                    Protocol::Messages => Some("x-api-key"),
+                    Protocol::Gemini => Some("x-goog-api-key"),
+                    _ => None,
+                },
+            ),
         )
         .await
         {
@@ -2028,7 +2060,7 @@ async fn forward(
                         job_reply,
                         cache_reply,
                         system_answers,
-                        include_usage: bridge.as_ref().is_some_and(|bridge| bridge.include_usage),
+                        conversion_request: &input,
                         exact_key,
                     },
                     g,
@@ -2504,7 +2536,7 @@ struct ReplyTiming<'a> {
     job_reply: Option<(&'a JobStore, StoredResponse, media_jobs::VideoProvider)>,
     cache_reply: Option<(&'a ResponseStore, StoredResponse)>,
     system_answers: Option<crate::system_one::ExpectedAnswers>,
-    include_usage: bool,
+    conversion_request: &'a Value,
     exact_key: Option<[u8; 32]>,
 }
 
@@ -2729,7 +2761,7 @@ async fn complete(
         job_reply,
         cache_reply,
         system_answers,
-        include_usage,
+        conversion_request,
         exact_key,
     } = timing;
     if matches!(
@@ -2811,7 +2843,12 @@ async fn complete(
             )
             .await
         } else {
-            let adapter = BridgeStream::new(operation, alias.clone(), include_usage);
+            let adapter = BridgeStream::new(
+                operation,
+                upstream_operation,
+                alias.clone(),
+                conversion_request.clone(),
+            );
             stream::relay_bridged(
                 response,
                 audit,
@@ -2955,6 +2992,11 @@ async fn complete(
     let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
         return reject(&mut audit, StatusCode::BAD_GATEWAY, "invalid_upstream_json");
     };
+    if upstream_operation.is_billable()
+        && let Some(usage) = upstream_operation.usage(&value)
+    {
+        audit.usage(&usage);
+    }
     if let Some((_, binding, media_jobs::VideoProvider::Grok)) = job_reply.as_ref() {
         let Some(normalized) =
             media_jobs::VideoProvider::normalize_grok(operation, binding, &value)
@@ -2973,6 +3015,12 @@ async fn complete(
             StatusCode::BAD_GATEWAY,
             "invalid_upstream_completion",
         );
+    }
+    if upstream_operation != operation
+        && upstream_operation.conversion_json_terminal(&value)
+        && let Some(usage) = upstream_operation.usage(&value)
+    {
+        audit.validated_terminal_usage(&usage);
     }
     if context.lease.as_ref().is_some_and(|lease| !lease.live()) {
         return reject(
@@ -3030,9 +3078,14 @@ async fn complete(
             "system_one_answers_mismatch",
         );
     }
-    let upstream_usage = upstream_operation.usage(&value);
     if upstream_operation != operation {
-        let Ok(translated) = Bridge::reply(operation, &value, &alias) else {
+        let Ok(translated) = Bridge::public_reply(
+            operation,
+            upstream_operation,
+            &value,
+            &alias,
+            conversion_request,
+        ) else {
             return reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,
@@ -3091,11 +3144,6 @@ async fn complete(
     if matches!(operation, Operation::Chat | Operation::Embeddings) && value.get("model").is_none()
     {
         value["model"] = Value::String(alias);
-    }
-    if operation.is_billable()
-        && let Some(usage) = upstream_usage
-    {
-        audit.usage(&usage);
     }
     let cache_reply_eligible = exact_key.is_some() && crate::response_cache::eligible_reply(&value);
     if cache_reply_eligible {

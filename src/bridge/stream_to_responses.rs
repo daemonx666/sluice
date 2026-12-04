@@ -1,7 +1,27 @@
 use serde_json::{Value, json};
+use std::io::{self, Write};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_ITEMS: usize = 64;
+
+struct SizeCounter {
+    bytes: usize,
+    limit: usize,
+}
+
+impl Write for SizeCounter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(data.len())
+            .filter(|n| *n <= self.limit)
+            .ok_or_else(|| io::Error::other("stream state limit"))?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 struct Item {
     id: String,
@@ -34,18 +54,29 @@ pub(super) struct ToResponses {
 
 impl ToResponses {
     pub(super) fn new(alias: String) -> Self {
+        let id = format!("resp_sluice_ephemeral_{}", uuid::Uuid::new_v4().simple());
+        let bytes = alias.len().saturating_add(id.len());
         Self {
             alias,
-            id: format!("resp_sluice_ephemeral_{}", uuid::Uuid::new_v4().simple()),
+            id,
             source_id: None,
             created: 0,
             sequence: 0,
-            bytes: 0,
+            bytes,
             items: Vec::new(),
             finish: None,
             usage: Value::Null,
             done: false,
         }
+    }
+
+    fn account(&mut self, bytes: usize) -> Result<(), ()> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|n| *n <= MAX_BYTES)
+            .ok_or(())?;
+        Ok(())
     }
 
     fn event(&mut self, kind: &str, mut body: Value) -> Value {
@@ -136,11 +167,12 @@ impl ToResponses {
             self.done = true;
             return Ok(events);
         };
-        let raw = serde_json::to_vec(chunk).map_err(|_| ())?;
-        self.bytes = self.bytes.checked_add(raw.len()).ok_or(())?;
-        if self.bytes > MAX_BYTES {
-            return Err(());
-        }
+        let mut counter = SizeCounter {
+            bytes: 0,
+            limit: MAX_BYTES.checked_sub(self.bytes).ok_or(())?,
+        };
+        serde_json::to_writer(&mut counter, chunk).map_err(|_| ())?;
+        self.account(counter.bytes)?;
         let id = chunk
             .get("id")
             .and_then(Value::as_str)
@@ -225,6 +257,7 @@ impl ToResponses {
                     }
                     let index = self.items.len();
                     let id = format!("msg_sluice_{}", uuid::Uuid::new_v4().simple());
+                    self.account(id.len())?;
                     self.items.push(Item {
                         id: id.clone(),
                         kind: Kind::Text(String::new()),
@@ -279,8 +312,10 @@ impl ToResponses {
                                 return Err(());
                             }
                             let index = self.items.len();
+                            let id = format!("fc_sluice_{}", uuid::Uuid::new_v4().simple());
+                            self.account(id.len())?;
                             self.items.push(Item {
-                                id: format!("fc_sluice_{}", uuid::Uuid::new_v4().simple()),
+                                id,
                                 kind: Kind::Tool {
                                     index: tool_index,
                                     call_id: String::new(),
@@ -416,5 +451,13 @@ mod tests {
         let end = stream.feed(None).unwrap();
         assert_eq!(end.last().unwrap()["response"]["output"][0]["call_id"], "c");
         assert!(ToResponses::new("alias".into()).feed(None).is_err());
+    }
+
+    #[test]
+    fn oversized_metadata_is_rejected_before_storing_source_id() {
+        let mut stream = ToResponses::new("alias".into());
+        let chunk = json!({"id":"x".repeat(MAX_BYTES + 1),"created":1,"choices":[]});
+        assert!(stream.feed(Some(&chunk)).is_err());
+        assert!(stream.source_id.is_none());
     }
 }

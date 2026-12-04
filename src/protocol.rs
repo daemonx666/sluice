@@ -724,14 +724,15 @@ impl Operation {
         let Some(object) = value.as_object() else {
             return false;
         };
-        if object.contains_key("error")
-            && !(self.is_job()
+        let allowed_error = (matches!(self, Self::Responses | Self::ResponsesGet)
+            && object.get("error") == Some(&Value::Null))
+            || (self.is_job()
                 && (object.get("error") == Some(&Value::Null)
                     || (matches!(
                         self,
                         Self::JobGet | Self::JobArtifact | Self::JobContent | Self::JobRetain
-                    ) && object.get("status").and_then(Value::as_str) == Some("failed"))))
-        {
+                    ) && object.get("status").and_then(Value::as_str) == Some("failed"))));
+        if object.contains_key("error") && !allowed_error {
             return false;
         }
         match self {
@@ -1055,9 +1056,12 @@ impl Operation {
                     .get("usage")
                     .or_else(|| value.pointer("/response/usage"))
             }
-            Self::Messages | Self::MessagesCount => value
-                .get("usage")
-                .or_else(|| value.pointer("/message/usage")),
+            Self::Messages => match value.get("type").and_then(Value::as_str) {
+                Some("message_start") => value.pointer("/message/usage"),
+                Some("message_delta" | "message") | None => value.get("usage"),
+                _ => None,
+            },
+            Self::MessagesCount => value.get("usage"),
             Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
                 value.get("usageMetadata")
             }
@@ -1111,18 +1115,28 @@ impl Operation {
                 )
             }
             Self::Messages | Self::MessagesCount => {
+                let optional = |key: &str| match source.get(key) {
+                    None => Some(0),
+                    Some(value) => value.as_u64(),
+                };
                 let input = number("input_tokens")
-                    .and_then(|n| n.checked_add(number("cache_creation_input_tokens").unwrap_or(0)))
-                    .and_then(|n| n.checked_add(number("cache_read_input_tokens").unwrap_or(0)));
+                    .and_then(|n| n.checked_add(optional("cache_creation_input_tokens")?))
+                    .and_then(|n| n.checked_add(optional("cache_read_input_tokens")?));
                 let output = number("output_tokens");
                 (input, output, None)
             }
             Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount => {
-                let output = number("candidatesTokenCount")
-                    .and_then(|n| n.checked_add(number("thoughtsTokenCount").unwrap_or(0)))
-                    .or_else(|| number("thoughtsTokenCount"));
+                let thoughts = match source.get("thoughtsTokenCount") {
+                    None => Some(0),
+                    Some(value) => value.as_u64(),
+                };
+                let tool_input = match source.get("toolUsePromptTokenCount") {
+                    None => Some(0),
+                    Some(value) => value.as_u64(),
+                };
+                let output = number("candidatesTokenCount").and_then(|n| n.checked_add(thoughts?));
                 (
-                    number("promptTokenCount"),
+                    number("promptTokenCount").and_then(|n| n.checked_add(tool_input?)),
                     output,
                     number("totalTokenCount"),
                 )
@@ -1136,6 +1150,56 @@ impl Operation {
         ] {
             if let Some(value) = value {
                 result.insert(key.into(), value.into());
+            }
+        }
+        let invalid = |key: &str| source.get(key).is_some_and(|v| v.as_u64().is_none());
+        if let Some((raw_input, raw_output, raw_total)) = match self {
+            Self::Chat => Some(("prompt_tokens", "completion_tokens", "total_tokens")),
+            Self::Responses | Self::ResponsesCount | Self::ResponsesGet | Self::ResponsesDelete => {
+                Some(("input_tokens", "output_tokens", "total_tokens"))
+            }
+            _ => None,
+        } {
+            for (raw, normalized) in [
+                (raw_input, "prompt_tokens"),
+                (raw_output, "completion_tokens"),
+                (raw_total, "total_tokens"),
+            ] {
+                if invalid(raw) {
+                    result.insert(normalized.into(), Value::Null);
+                }
+            }
+        }
+        if matches!(self, Self::Messages | Self::MessagesCount)
+            && (invalid("cache_creation_input_tokens")
+                || invalid("cache_read_input_tokens")
+                || (source.get("input_tokens").is_some() && prompt.is_none()))
+        {
+            result.insert("prompt_tokens".into(), Value::Null);
+        }
+        if matches!(self, Self::Messages | Self::MessagesCount) && invalid("output_tokens") {
+            result.insert("completion_tokens".into(), Value::Null);
+        }
+        if matches!(
+            self,
+            Self::GeminiGenerate | Self::GeminiStream | Self::GeminiCount
+        ) {
+            if invalid("toolUsePromptTokenCount")
+                || (source.get("promptTokenCount").is_some() && prompt.is_none())
+                || (source.get("toolUsePromptTokenCount").is_some()
+                    && source.get("promptTokenCount").is_none())
+            {
+                result.insert("prompt_tokens".into(), Value::Null);
+            }
+            if invalid("thoughtsTokenCount")
+                || (source.get("candidatesTokenCount").is_some() && completion.is_none())
+                || (source.get("thoughtsTokenCount").is_some()
+                    && source.get("candidatesTokenCount").is_none())
+            {
+                result.insert("completion_tokens".into(), Value::Null);
+            }
+            if invalid("totalTokenCount") {
+                result.insert("total_tokens".into(), Value::Null);
             }
         }
         let cached = match self.protocol() {
@@ -1163,6 +1227,33 @@ impl Operation {
         };
         if let Some(cached) = cached {
             result.insert("cached_input_tokens".into(), cached.into());
+        } else if (self.protocol() == Protocol::Messages && invalid("cache_read_input_tokens"))
+            || (self.protocol() == Protocol::Gemini && invalid("cachedContentTokenCount"))
+            || matches!(
+                self.protocol(),
+                Protocol::ChatCompletions | Protocol::Responses
+            ) && source
+                .get(if self.protocol() == Protocol::ChatCompletions {
+                    "prompt_tokens_details"
+                } else {
+                    "input_tokens_details"
+                })
+                .is_some_and(|details| {
+                    !details.is_null()
+                        && (details.as_object().is_none()
+                            || details
+                                .get("cached_tokens")
+                                .is_some_and(|v| v.as_u64().is_none()))
+                })
+        {
+            result.insert("cached_input_tokens".into(), Value::Null);
+        }
+        if self.protocol() == Protocol::Messages
+            && let Some(written) = number("cache_creation_input_tokens")
+        {
+            result.insert("cache_write_input_tokens".into(), written.into());
+        } else if self.protocol() == Protocol::Messages && invalid("cache_creation_input_tokens") {
+            result.insert("cache_write_input_tokens".into(), Value::Null);
         }
         (!result.is_empty()).then_some(Value::Object(result))
     }
@@ -1177,6 +1268,89 @@ impl Operation {
             },
             Self::Messages if kind == Some("message_stop") => Some(200),
             _ => None,
+        }
+    }
+
+    pub fn conversion_json_terminal(self, value: &Value) -> bool {
+        if !self.valid_reply(value) || value.get("error").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        let id = || {
+            value
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+        };
+        match self {
+            Self::Chat => {
+                id() && value
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| {
+                        choices.len() == 1
+                            && choices[0].get("index").and_then(Value::as_u64) == Some(0)
+                            && matches!(
+                                choices[0].get("finish_reason").and_then(Value::as_str),
+                                Some("stop" | "length" | "tool_calls" | "content_filter")
+                            )
+                            && choices[0].pointer("/message/role").and_then(Value::as_str)
+                                == Some("assistant")
+                    })
+            }
+            Self::Responses => {
+                id() && match value.get("status").and_then(Value::as_str) {
+                    Some("completed") => value.get("incomplete_details").is_none_or(Value::is_null),
+                    Some("incomplete") => value
+                        .pointer("/incomplete_details/reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.is_empty()),
+                    _ => false,
+                }
+            }
+            Self::Messages => {
+                id() && value.get("type").and_then(Value::as_str) == Some("message")
+                    && value.get("role").and_then(Value::as_str) == Some("assistant")
+                    && match value.get("stop_reason").and_then(Value::as_str) {
+                        Some("stop_sequence") => value
+                            .get("stop_sequence")
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| !v.is_empty()),
+                        Some("end_turn" | "max_tokens" | "tool_use" | "refusal") => {
+                            value.get("stop_sequence").is_none_or(Value::is_null)
+                        }
+                        _ => false,
+                    }
+            }
+            Self::GeminiGenerate => {
+                value
+                    .get("responseId")
+                    .is_none_or(|id| id.as_str().is_some_and(|v| !v.is_empty()))
+                    && value
+                        .get("candidates")
+                        .and_then(Value::as_array)
+                        .is_some_and(|candidates| {
+                            candidates.len() == 1
+                                && candidates[0]
+                                    .get("index")
+                                    .is_none_or(|v| v.as_u64() == Some(0))
+                                && matches!(
+                                    candidates[0].get("finishReason").and_then(Value::as_str),
+                                    Some(
+                                        "STOP"
+                                            | "MAX_TOKENS"
+                                            | "SAFETY"
+                                            | "RECITATION"
+                                            | "LANGUAGE"
+                                            | "OTHER"
+                                            | "BLOCKLIST"
+                                            | "PROHIBITED_CONTENT"
+                                            | "SPII"
+                                            | "MALFORMED_FUNCTION_CALL"
+                                    )
+                                )
+                        })
+            }
+            _ => false,
         }
     }
 
@@ -1596,6 +1770,73 @@ mod tests {
         assert_eq!(usage["prompt_tokens"], 8);
         assert_eq!(usage["cache_write_input_tokens"], 1);
         assert!(op.usage(&json!({"unrecognizedUsage":123})).is_none());
+    }
+
+    #[test]
+    fn public_usage_preserves_unknown_invalid_components_and_tool_input() {
+        let claude = Operation::Messages.usage(&json!({"usage":{"input_tokens":4,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":1}})).unwrap();
+        assert_eq!(claude["prompt_tokens"], 8);
+        assert_eq!(claude["cached_input_tokens"], 1);
+        assert_eq!(claude["cache_write_input_tokens"], 3);
+        for field in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
+            let mut value = json!({"usage":{"input_tokens":4,"output_tokens":2}});
+            value["usage"][field] = json!("invalid");
+            let usage = Operation::Messages.usage(&value).unwrap();
+            assert_eq!(usage.get("prompt_tokens"), Some(&Value::Null));
+            assert_eq!(usage["completion_tokens"], 2);
+        }
+        let gemini = Operation::GeminiGenerate.usage(&json!({"usageMetadata":{"promptTokenCount":4,"toolUsePromptTokenCount":3,"candidatesTokenCount":2,"thoughtsTokenCount":1,"totalTokenCount":10}})).unwrap();
+        assert_eq!(gemini["prompt_tokens"], 7);
+        assert_eq!(gemini["completion_tokens"], 3);
+        assert_eq!(gemini["total_tokens"], 10);
+        let invalid = Operation::GeminiGenerate.usage(&json!({"usageMetadata":{"promptTokenCount":4,"toolUsePromptTokenCount":"bad","candidatesTokenCount":2,"thoughtsTokenCount":"bad","totalTokenCount":10}})).unwrap();
+        assert_eq!(invalid.get("prompt_tokens"), Some(&Value::Null));
+        assert_eq!(invalid.get("completion_tokens"), Some(&Value::Null));
+        assert_eq!(invalid["total_tokens"], 10);
+    }
+
+    #[test]
+    fn claude_usage_comes_only_from_authoritative_event_locations() {
+        let start = json!({"type":"message_start","usage":{"input_tokens":999},"message":{"usage":{"input_tokens":3,"output_tokens":0,"cache_read_input_tokens":1}}});
+        let usage = Operation::Messages.usage(&start).unwrap();
+        assert_eq!(usage["prompt_tokens"], 4);
+        assert_eq!(usage["completion_tokens"], 0);
+        for kind in [
+            "ping",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_stop",
+            "error",
+        ] {
+            assert!(Operation::Messages.usage(&json!({"type":kind,"usage":{"input_tokens":999,"output_tokens":0,"cache_read_input_tokens":"bad"}})).is_none());
+        }
+        let delta = json!({"type":"message_delta","usage":{"input_tokens":5,"output_tokens":2,"cache_read_input_tokens":2,"cache_creation_input_tokens":1}});
+        let usage = Operation::Messages.usage(&delta).unwrap();
+        assert_eq!(usage["prompt_tokens"], 8);
+        assert_eq!(usage["completion_tokens"], 2);
+        assert_eq!(usage["cache_write_input_tokens"], 1);
+        assert!(
+            Operation::Messages
+                .usage(&json!({"type":"message","usage":{"input_tokens":3,"output_tokens":2}}))
+                .is_some()
+        );
+        assert!(
+            Operation::MessagesCount
+                .usage(&json!({"usage":{"input_tokens":3}}))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn responses_reply_accepts_null_error_but_not_failure() {
+        let mut response = json!({"id":"resp","status":"completed","output":[],"error":null});
+        assert!(Operation::Responses.valid_reply(&response));
+        assert!(Operation::Responses.conversion_json_terminal(&response));
+        response["error"] = json!({"code":"failed","message":"failed"});
+        assert!(!Operation::Responses.valid_reply(&response));
+        assert!(!Operation::Responses.conversion_json_terminal(&response));
+        assert!(!Operation::Chat.valid_reply(&json!({"choices":[],"error":null})));
     }
 
     #[test]

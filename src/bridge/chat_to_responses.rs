@@ -92,6 +92,7 @@ pub(super) fn request(input: &Value) -> Result<Value, ()> {
                             .get("arguments")
                             .and_then(Value::as_str)
                             .ok_or(())?;
+                        super::ir::object_arguments(arguments)?;
                         items.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments}));
                     }
                 }
@@ -262,6 +263,7 @@ pub(super) fn reply(input: &Value, alias: &str) -> Result<Value, ()> {
                 }
                 let name = nonempty(object.get("name"))?;
                 let arguments = object.get("arguments").and_then(Value::as_str).ok_or(())?;
+                super::ir::object_arguments(arguments)?;
                 calls.push(json!({"id":call_id,"type":"function","function":{"name":name,"arguments":arguments}}));
             }
             _ => return Err(()),

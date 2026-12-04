@@ -78,7 +78,9 @@ pub(super) fn request(input: &Value) -> Result<Value, ()> {
                         item,
                         &["type", "id", "call_id", "name", "arguments", "status"],
                     )?;
-                    let call = json!({"id":string(item.get("call_id"))?,"type":"function","function":{"name":string(item.get("name"))?,"arguments":item.get("arguments").and_then(Value::as_str).ok_or(())?}});
+                    let arguments = item.get("arguments").and_then(Value::as_str).ok_or(())?;
+                    super::ir::object_arguments(arguments)?;
+                    let call = json!({"id":string(item.get("call_id"))?,"type":"function","function":{"name":string(item.get("name"))?,"arguments":arguments}});
                     if let Some(last) = messages
                         .last_mut()
                         .filter(|m: &&mut Value| m.get("tool_calls").is_some())
@@ -202,6 +204,12 @@ pub(super) fn reply(input: &Value, alias: &str) -> Result<Value, ()> {
             }
             let function = call.get("function").ok_or(())?;
             fields(function, &["name", "arguments"])?;
+            super::ir::object_arguments(
+                function
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .ok_or(())?,
+            )?;
             output.push(json!({"id":format!("fc_sluice_{}", uuid::Uuid::new_v4().simple()),"type":"function_call","status":"completed","call_id":string(call.get("id"))?,"name":string(function.get("name"))?,"arguments":function.get("arguments").and_then(Value::as_str).ok_or(())?}));
         }
     }

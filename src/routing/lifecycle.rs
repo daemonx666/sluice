@@ -74,7 +74,7 @@ impl Account {
             credential: Arc::clone(self.credential.as_ref()?),
             generation: self.generation.clone(),
             probe_version: self.probe_version,
-            converted: false,
+            converted: None,
             revision: String::new(),
             pending_session: None,
             scheduler_guard: None,
