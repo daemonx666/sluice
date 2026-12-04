@@ -189,6 +189,29 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
     if local_versions.len() != 1 || local_versions[0].get::<_, i64>(0) != 1 {
         return Err("unsupported PostgreSQL local authentication schema".into());
     }
+    let calls_schema_exists: bool = tx
+        .query_one(
+            "SELECT to_regclass('sluice_business_mcp_schema') IS NOT NULL",
+            &[],
+        )
+        .map_err(|_| err())?
+        .get(0);
+    if !calls_schema_exists {
+        if exists {
+            let ddl = super::business_mcp::SCHEMA
+                .replace("INTEGER", "BIGINT")
+                .replace("BLOB", "BYTEA");
+            tx.batch_execute(&ddl).map_err(|_| err())?;
+        }
+        tx.batch_execute("CREATE TABLE sluice_business_mcp_schema (version BIGINT PRIMARY KEY NOT NULL); INSERT INTO sluice_business_mcp_schema(version) VALUES(1)")
+            .map_err(|_| err())?;
+    }
+    let call_versions = tx
+        .query("SELECT version FROM sluice_business_mcp_schema", &[])
+        .map_err(|_| err())?;
+    if call_versions.len() != 1 || call_versions[0].get::<_, i64>(0) != 1 {
+        return Err("unsupported PostgreSQL business MCP schema".into());
+    }
     tx.batch_execute("CREATE TABLE IF NOT EXISTS sluice_account_guards(caller TEXT NOT NULL,currency TEXT NOT NULL,PRIMARY KEY(caller,currency))").map_err(|_| err())?;
     for (kind, name, _) in &schema {
         if kind != "table" {
@@ -199,6 +222,11 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
     for (name, columns, pk) in [
         (
             "sluice_local_auth_schema",
+            vec![("version", "bigint")],
+            vec!["version"],
+        ),
+        (
+            "sluice_business_mcp_schema",
             vec![("version", "bigint")],
             vec!["version"],
         ),

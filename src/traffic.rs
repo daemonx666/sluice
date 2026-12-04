@@ -1,5 +1,6 @@
 use serde::Deserialize;
 mod policy;
+mod request;
 mod tokens;
 pub use policy::{Identity, Rule};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -288,15 +289,7 @@ impl Transaction<'_> {
         self.state.ip_expirations.insert((expiry, ip));
     }
 
-    pub fn check_request(
-        &mut self,
-        caller: &str,
-        alias: &str,
-        admission: &Admission,
-    ) -> Result<(), Limited> {
-        if admission.request_charged {
-            return self.check_rules(caller, alias, None, admission);
-        }
+    fn check_ip(&mut self, admission: &Admission) -> Result<(), Limited> {
         if self.state.ip_limits.is_some() {
             let ip = admission.identity.ip.ok_or(Limited {
                 scope: "ip",
@@ -321,6 +314,19 @@ impl Transaction<'_> {
                 return Err(limit);
             }
         }
+        Ok(())
+    }
+
+    pub fn check_request(
+        &mut self,
+        caller: &str,
+        alias: &str,
+        admission: &Admission,
+    ) -> Result<(), Limited> {
+        if admission.request_charged {
+            return self.check_rules(caller, alias, None, admission);
+        }
+        self.check_ip(admission)?;
         if let Some(entry) = self.state.callers.get_mut(caller) {
             entry.check(self.now, "caller")?;
         }
@@ -379,6 +385,25 @@ impl Transaction<'_> {
         }
         Ok(())
     }
+    fn commit_ip(&mut self, admission: &mut Admission) {
+        if let (Some(ip), Some(limits)) = (admission.identity.ip, self.state.ip_limits.as_ref()) {
+            self.state
+                .ips
+                .entry(ip)
+                .or_insert_with(|| Entry::new(limits));
+        }
+        admission.ip = admission
+            .identity
+            .ip
+            .and_then(|ip| self.state.ips.get_mut(&ip))
+            .and_then(|entry| entry.commit(self.now));
+        if let Some(ip) = admission.identity.ip
+            && self.state.ips.contains_key(&ip)
+        {
+            self.touch_ip(ip);
+        }
+    }
+
     pub fn commit(
         &mut self,
         caller: &str,
@@ -399,23 +424,7 @@ impl Transaction<'_> {
             }
         }
         if !admission.request_charged {
-            if let (Some(ip), Some(limits)) = (admission.identity.ip, self.state.ip_limits.as_ref())
-            {
-                self.state
-                    .ips
-                    .entry(ip)
-                    .or_insert_with(|| Entry::new(limits));
-            }
-            admission.ip = admission
-                .identity
-                .ip
-                .and_then(|ip| self.state.ips.get_mut(&ip))
-                .and_then(|entry| entry.commit(self.now));
-            if let Some(ip) = admission.identity.ip
-                && self.state.ips.contains_key(&ip)
-            {
-                self.touch_ip(ip);
-            }
+            self.commit_ip(admission);
             for (rule, entry) in &mut self.state.rules {
                 if rule.upstream.is_none()
                     && rule.matches(caller, alias, None, &admission.identity)

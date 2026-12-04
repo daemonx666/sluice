@@ -1,4 +1,5 @@
 mod budget;
+mod business_mcp;
 pub(crate) mod database;
 mod dispatch;
 mod extensions;
@@ -21,6 +22,7 @@ mod subscriptions;
 mod vouchers;
 mod wallet;
 pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
+pub(crate) use business_mcp::{CallIntent, CallOutcome};
 use database::{Connection, PgConnection, Queries, Row};
 pub(crate) use dispatch::DispatchIntent;
 pub(crate) use extensions::{ExtensionError, ExtensionSpec};
@@ -335,7 +337,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=20 => {
+            1..=21 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -458,6 +460,12 @@ impl Store {
                 .map_err(|_| "failed to migrate local authentication".to_owned())?;
             tx.pragma_update(None, "user_version", 20)
                 .map_err(|_| "failed to advance local authentication schema".to_owned())?;
+        }
+        if version <= 20 {
+            business_mcp::migrate(&tx)
+                .map_err(|_| "failed to migrate business MCP calls".to_owned())?;
+            tx.pragma_update(None, "user_version", 21)
+                .map_err(|_| "failed to advance business MCP calls schema".to_owned())?;
         }
         let identity: (i64, String) = tx
             .query_row(

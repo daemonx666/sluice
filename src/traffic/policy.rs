@@ -51,6 +51,23 @@ impl Rule {
         }
     }
 
+    /// Matches protocol-agnostic requests that have no model or upstream, so
+    /// rules scoped to either can never count them.
+    pub fn matches_request(&self, caller: &str, identity: &Identity) -> bool {
+        self.model.is_none()
+            && self.upstream.is_none()
+            && self.caller.as_deref().is_none_or(|v| v == caller)
+            && self
+                .team
+                .as_deref()
+                .is_none_or(|v| identity.team.as_deref() == Some(v))
+            && self
+                .member
+                .as_deref()
+                .is_none_or(|v| identity.member.as_deref() == Some(v))
+            && self.key.as_deref().is_none_or(|v| v == identity.key)
+    }
+
     pub fn matches(
         &self,
         caller: &str,

@@ -42,3 +42,35 @@
 - [MCP Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 
 框架和模拟验收可直接开发。真实业务接入需要端点、已批准工具/schema 清单、调用范围、远端凭据及费用约定；具有生产副作用的真实调用仍需用户明确确认，通用开发不试调真实业务。
+
+## 实施说明
+
+已实现：
+
+- `src/mcp_http.rs` 抽出管理 MCP 与业务 MCP 共用的版本、Accept、Content-Type、JSON-RPC 形状与 initialize 校验；管理 MCP 改用该模块，行为不变。
+- `src/business_mcp/` 提供 `/mcp`：版本协商、initialize/initialized、ping、分页 `tools/list`、`tools/call` 和 `notifications/cancelled`。POST 返回 JSON 或有界 SSE，GET 返回 405，DELETE 关闭自己的会话，过期或他人会话返回 404，拒绝 `Last-Event-ID`，接受的通知返回 202。能力只声明 tools。不支持 JSON-RPC 批量（包括 2025-03-26 版本）。
+- `[business_mcp]` 严格配置：服务、完整 endpoint、独立凭据环境变量（至少 8 字符）、本地到远端工具名映射、已批准的 inputSchema/outputSchema（受限 JSON Schema 子集）、`callers/teams/members/keys` 范围（默认拒绝）、可选固定价格和全部上限。出网复用现有 `[egress]`，明文 HTTP 仅限开发选项下的回环地址，不跟随重定向。
+- 每次 `tools/list`/`tools/call` 重检身份与范围，复用调用方 Key、托管成员 Key、团队/成员撤销和 IP/CIDR；派发前再检查一次。后台每 2 秒复核已有会话，Key、成员或团队被撤销后关闭会话并取消其正在执行的调用。`tools/list` 只列已验证（Verified）的工具；上游工具未批准则隐藏和拒绝，已批准工具的 schema 变化或消失则暂停并在管理状态显示待核对；`/admin/v1/business-mcp` 提供只读状态。
+- 上游会话按下游会话、调用方 Key 和服务隔离；请求 ID、上游 ID、进度令牌与取消各自映射；不自动重试，请求发出后失联、超时、上游重定向或断连报告 `resultUnknown`，并尽力向上游发取消通知；被取消的请求不再回复；上游在 SSE 中发来的服务器请求以 -32601 回复。
+- 结果脱敏：content 只允许五类条目并按已知字段重建，丢弃嵌套 `annotations` 与 `_meta`，限制条数和单项大小，`structuredContent` 按批准的 schema 校验；任何字符串或键含有上游凭据时整个结果被替换为通用工具错误并记录 `business_mcp_redaction`（不含凭据）。
+- 准入从现有流控抽出协议无关入口（本机 `Transaction::check_protocol_request`/`commit_protocol_request`，Redis `acquire_request`），复用调用方、IP、团队/成员/Key 规则的 RPM 与并发键，不伪造模型或 Token；控制方法另有按 Key 的本机限额。单 Key 并发上限 `max_concurrent_calls_per_key` 先于全局名额检查，加载时要求单个 Key 可达到的并发低于全局上限。
+- 费用与账单：未配置固定价格时费用记为 `unknown`；绑定预算、钱包或订阅的调用方（无论工具是否有价格）在准入之前被拒绝，不消耗 RPM。
+- 审计：`business_mcp_call` 日志和 `sluice_business_mcp_calls_total` 指标之外，配置 `[usage]` 时每次调用在发往上游前写入 `business_mcp_calls` 派发意图（新增 SQLite 版本 21，PostgreSQL 增量路径用 `sluice_business_mcp_schema` 标记表，进口顺序已加入，无 CHECK），结束后补写；意图写入失败则拒绝调用。`GET /admin/v1/business-mcp/calls` 只读查询用于对账未知结果。记录不含参数和结果。
+- `examples/business-mcp.toml`、README 章节、`tests/business_mcp.py`（本地模拟上游、官方 SDK、Redis 双节点）和 `tests/business_mcp_migration.py`（SQLite 升级、旧二进制拒绝、PostgreSQL 增量升级与双节点并发启动、SQLite 快照导入）。
+
+仍未实现或有意推迟：
+
+- 带固定价格的预算、钱包或订阅调用没有结算：按次预留、一次性结算和未知结果的保守语义依赖模型用量账本，没有在这里改造；这类调用方一律被拒绝。无预算调用方的费用为未知或显式价格，调用记录里的价格只是配置值，不进入账本。
+- 没有 `[usage]` 时只有日志和指标，没有持久记录。有 `[usage]` 时，派发意图写在发起 `tools/call` 之前，但此前的发现请求（`tools/list`）已经联系过上游。
+- 凭据回显检测只覆盖解码后的字符串，不识别 base64、URL 编码等变形形式，不能替代上游自身的最小披露。
+- 未做外部 OAuth 资源服务器模式（独立 audience、作用域、subject 到成员的映射）；只接受调用方 Bearer Key，不应宣称为完整 MCP OAuth。
+- 会话仅在本节点，需要会话粘性，Redis 只共享准入计数，不迁移会话或连接。控制方法的限额按节点计数。
+- 批准的 schema 只支持受限子集且必须与上游完全一致，使用 `$ref`、`oneOf`、`pattern` 等关键字的上游暂不能代理。发现按 TTL 惰性刷新；刷新失败时已验证目录最多再沿用 5 分钟，超过后工具回到未验证并不再列出。
+- 不支持 sampling、elicitation、tasks、服务器通知流和断点恢复。
+- 会话撤销复核每 2 秒一次，身份库短暂不可用时不会关闭会话（每次请求仍会逐次重检并失败关闭）。
+
+真实部署仍需要：业务服务的完整 HTTPS 端点和出网白名单、经评审的工具与 schema 清单、调用范围、远端凭据、费用约定。有生产副作用的真实调用须用户明确确认，本批次所有验收只访问本地模拟服务，未试调任何真实业务。
+
+## 验收记录
+
+2026-12-04 统一验收通过：格式、构建、298 项 Rust 单测、严格 Clippy，58 组本地验收共 674 项用例及官方 SDK 脚本，无跳过。新增 `tests/business_mcp.py` 46 项（官方 MCP Python SDK、本地模拟上游、Redis 双节点）和 `tests/business_mcp_migration.py` 3 项（前一版本二进制、PostgreSQL 与 Redis）。所有调用只访问本地模拟服务。

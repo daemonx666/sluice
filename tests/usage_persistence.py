@@ -376,7 +376,7 @@ models = ["chat"]
         self.assertIsNone(row["charge"])
         self.assertIsNone(row["attempts"][0]["cost"])
         with sqlite3.connect(old_path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (20,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (21,))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM user_announcement_reads").fetchone(), (0,))
 
     def test_missing_usage_remains_unknown(self):

@@ -81,7 +81,7 @@ mod tests {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
         let added: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND (name LIKE 'identity_local_%' OR name='identity_oidc_reauth') AND upper(sql) NOT LIKE '%CHECK%'",

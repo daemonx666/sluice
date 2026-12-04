@@ -1,0 +1,103 @@
+# Business MCP proxy: caller keys use approved tools on registered remote MCP
+# services through POST /mcp. Endpoints, schemas, scopes and credentials below
+# are placeholders; fill in your own before any real use.
+listen = "127.0.0.1:8787"
+
+[egress]
+# Only these hosts can ever be contacted; proxy, private-address and redirect
+# rules of this section also apply to the MCP services.
+allowed_hosts = ["crm.example.com", "tickets.example.com", "gateway.example"]
+
+[business_mcp]
+# Browser origins allowed to call /mcp. Empty rejects every request that
+# carries an Origin header.
+allowed_origins = []
+# Other limits (sessions, concurrency, queue, timeouts, response/event/stream
+# bytes, schema size, page size, control-request rate) have bounded defaults;
+# see the README for the full list.
+
+[business_mcp.services.crm]
+endpoint = "https://crm.example.com/mcp"
+# The credential sent to the service. It is never a caller token.
+credential_env = "CRM_MCP_TOKEN"
+
+# Local tool name -> remote tool name. Nothing is exposed until it is listed
+# here with an approved schema and an explicit scope.
+[business_mcp.services.crm.tools.crm_lookup]
+remote_name = "customer_lookup"
+description = "Look up one customer record by ID."
+# Explicit fixed price per call. Callers bound to a budget or wallet are
+# rejected before any upstream contact in this release.
+price_micros = 5000
+callers = ["analyst"]
+teams = ["support"]
+[business_mcp.services.crm.tools.crm_lookup.input_schema]
+type = "object"
+required = ["customer_id"]
+additionalProperties = false
+[business_mcp.services.crm.tools.crm_lookup.input_schema.properties.customer_id]
+type = "string"
+minLength = 1
+maxLength = 64
+[business_mcp.services.crm.tools.crm_lookup.output_schema]
+type = "object"
+required = ["name"]
+[business_mcp.services.crm.tools.crm_lookup.output_schema.properties.name]
+type = "string"
+
+[business_mcp.services.crm.tools.crm_note]
+remote_name = "customer_note_add"
+description = "Append a note to a customer record."
+callers = ["analyst"]
+teams = ["support"]
+members = ["support/alice"]
+[business_mcp.services.crm.tools.crm_note.input_schema]
+type = "object"
+required = ["customer_id", "note"]
+additionalProperties = false
+[business_mcp.services.crm.tools.crm_note.input_schema.properties.customer_id]
+type = "string"
+minLength = 1
+maxLength = 64
+[business_mcp.services.crm.tools.crm_note.input_schema.properties.note]
+type = "string"
+maxLength = 2000
+
+[business_mcp.services.tickets]
+endpoint = "https://tickets.example.com/mcp"
+credential_env = "TICKETS_MCP_TOKEN"
+
+[business_mcp.services.tickets.tools.ticket_search]
+remote_name = "search"
+description = "Search support tickets by text."
+callers = ["analyst"]
+[business_mcp.services.tickets.tools.ticket_search.input_schema]
+type = "object"
+required = ["query"]
+additionalProperties = false
+[business_mcp.services.tickets.tools.ticket_search.input_schema.properties.query]
+type = "string"
+minLength = 1
+maxLength = 200
+[business_mcp.services.tickets.tools.ticket_search.input_schema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 20
+
+[callers.analyst]
+key_env = "SLUICE_ANALYST_KEY"
+models = ["chat"]
+
+# Caller and identity limits also count business MCP calls, one request per
+# tools/call, with concurrency held until the result, cancel or close.
+[traffic.callers.analyst]
+requests_per_minute = 60
+max_concurrent = 4
+
+[models]
+chat = [{ upstream = "primary", model = "example-chat" }]
+
+[upstreams.primary]
+base_url = "https://gateway.example/v1"
+[upstreams.primary.accounts]
+account-a = "SLUICE_PRIMARY_A"

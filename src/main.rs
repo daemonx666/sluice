@@ -7,6 +7,7 @@ mod backup;
 mod bedrock_stream;
 mod bridge;
 mod budget_http;
+mod business_mcp;
 mod capabilities;
 mod chat_request_policy;
 mod cluster;
@@ -26,6 +27,7 @@ mod local_auth_crypto;
 mod local_auth_http;
 mod local_passkey_http;
 mod marketplace_http;
+mod mcp_http;
 mod mcp_oauth;
 mod mcp_tools;
 mod media_artifacts;
@@ -133,6 +135,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         desktop::launch(mode, address);
     }
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
+    let business_watch = tokio::spawn(business_mcp::watch(Arc::clone(&state)));
     let bill_feeds = tokio::spawn(provider_bill_feeds::run(Arc::clone(&state)));
     let deployment_jobs = state
         .deployment_jobs
@@ -166,6 +169,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .route("/readyz", get(gateway::ready))
         .route("/admin", get(admin_http::console))
         .route("/admin/mcp", get(admin_mcp::get).post(admin_mcp::post))
+        .route(
+            "/mcp",
+            get(business_mcp::get)
+                .post(business_mcp::post)
+                .delete(business_mcp::delete),
+        )
+        .route("/admin/v1/business-mcp", get(business_mcp::status))
+        .route("/admin/v1/business-mcp/calls", get(business_mcp::calls))
         .route(
             "/.well-known/oauth-protected-resource/admin/mcp",
             get(admin_mcp::metadata),
@@ -359,6 +370,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         realtime_shutdown.cancel();
         shutdown_tasks.close();
         probes.abort();
+        business_watch.abort();
         bill_feeds.abort();
         #[cfg(unix)]
         reload.abort();

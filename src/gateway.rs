@@ -80,6 +80,7 @@ pub struct Gateway {
     pub(crate) cluster: Option<Arc<crate::cluster::Cluster>>,
     pub(crate) client: reqwest::Client,
     pub(crate) egress: Option<crate::egress::Policy>,
+    pub(crate) business_mcp: Option<Arc<crate::business_mcp::Runtime>>,
     pub(crate) telemetry: Option<crate::telemetry::Exporter>,
     pub(crate) stripe: Option<crate::stripe::Stripe>,
     pub(crate) oidc: Option<crate::oidc::Oidc>,
@@ -296,6 +297,13 @@ impl Gateway {
         } else {
             (client.build()?, None)
         };
+        let business_mcp = config
+            .business_mcp
+            .as_ref()
+            .map(|settings| {
+                crate::business_mcp::Runtime::load(settings, egress.as_ref()).map(Arc::new)
+            })
+            .transpose()?;
         let routing = Routing::with_oauth_client(&config, oauth_client)?;
         let stripe = config
             .stripe
@@ -349,6 +357,7 @@ impl Gateway {
             cluster: None,
             client,
             egress,
+            business_mcp,
             telemetry: None,
             stripe,
             oidc,

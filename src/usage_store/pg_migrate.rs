@@ -56,6 +56,7 @@ const TABLES: &[&str] = &[
     "identity_issued_keys",
     "provider_bills",
     "provider_bill_lines",
+    "business_mcp_calls",
 ];
 const GATE: i64 = 7214901123142871;
 const ERROR: &str = "usage migration failed";
@@ -131,7 +132,7 @@ fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
     let version: i64 = copy
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|_| ERROR.to_owned())?;
-    if !(1..=20).contains(&version) {
+    if !(1..=21).contains(&version) {
         return Err("unsupported migration source version".into());
     }
     copy.prepare("SELECT request_id FROM usage_requests LIMIT 0")
@@ -527,6 +528,8 @@ mod tests {
                 .iter()
                 .any(|name| name == "identity_local_passkeys")
         );
+        // The call records have no parents, so only their presence matters.
+        assert!(super::TABLES.contains(&"business_mcp_calls"));
         let mut parents = sqlite
             .prepare(r#"SELECT DISTINCT "table" FROM pragma_foreign_key_list(?1)"#)
             .unwrap();

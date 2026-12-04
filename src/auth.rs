@@ -30,6 +30,24 @@ impl DispatchAuth<'_> {
         self.issued
     }
 
+    /// Like `allows`, but tells a definite denial from a lookup failure.
+    pub async fn check(&self, caller: &str) -> Result<bool, ()> {
+        let Some(store) = &self.auth.identity else {
+            return Ok(true);
+        };
+        match self.issued {
+            Some(digest) => {
+                let now = unix_seconds().ok_or(())?;
+                let owner = store
+                    .resolve_issued_key(digest, now)
+                    .await
+                    .map_err(|_| ())?;
+                Ok(owner.as_deref() == Some(caller))
+            }
+            None => store.identity_allows(caller).await.map_err(|_| ()),
+        }
+    }
+
     pub async fn allows(&self, caller: &str) -> bool {
         match self.issued {
             Some(digest) => self.auth.resolve_issued(digest).await.as_deref() == Some(caller),

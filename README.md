@@ -825,6 +825,33 @@ client_secret_env = "SLUICE_MCP_INTROSPECTION_SECRET"
 
 `mcp:access` 用于连接与发现。各工具还分别要求 `mcp:gateway:read`、`mcp:cluster:read`、`mcp:usage:read` 或 `mcp:extensions:read`。`mcp:usage:read` 是管理权限，可以按任意调用方查询用量。OAuth 令牌只能用于 MCP。Viewer 和 Operator Key 沿用现有管理权限。[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) · [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)
 
+## 业务 MCP 代理
+
+业务 MCP 代理让现有调用方 Key 通过 `POST /mcp` 使用管理员批准的远端 MCP 工具，完整示例见 `examples/business-mcp.toml`。入口与管理 MCP 分开：只接受调用方 Bearer Key 和托管成员 Key，管理员 Key 与管理 OAuth 令牌无效。它不是完整的 MCP OAuth 授权流程。需要同时配置 `[egress]`，远端地址必须在白名单内，代理、私网、DNS 和不跟随重定向的规则同样适用；明文 HTTP 仅在出网开发选项开启且目标为本机回环时允许。
+
+```toml
+[business_mcp.services.crm]
+endpoint = "https://crm.example.com/mcp"
+credential_env = "CRM_MCP_TOKEN"
+
+[business_mcp.services.crm.tools.crm_lookup]
+remote_name = "customer_lookup"
+description = "Look up one customer record by ID."
+input_schema = { type = "object", properties = { customer_id = { type = "string", maxLength = 64 } }, required = ["customer_id"], additionalProperties = false }
+callers = ["analyst"]
+teams = ["support"]
+```
+
+- 服务只用登记的完整 `endpoint` 和独立的 `credential_env`，不透传调用方 Token，不执行 stdio 或客户端提供的地址。工具须登记本地名到远端名的映射、已批准的 `input_schema`（可选 `output_schema`）和范围，未登记的上游工具一律隐藏和拒绝。
+- 范围取交集且默认拒绝：`callers` 必填，`teams`、`members`（`团队/成员`）和 `keys`（托管 Key 摘要或 `caller:<名称>`）只会进一步收窄。`tools/list` 与每次 `tools/call` 都按当前身份重检，成员或团队撤销下一次请求即生效；节点每 2 秒复核已有会话，撤销后的身份会话被关闭，正在执行的调用被取消。`tools/list` 只列出刚与上游核对一致（Verified）的工具，尚未核对或核对失败的不列出。分页游标记录最后返回的工具名，带签名，并绑定身份、配置摘要和工具状态版本，工具状态变化后旧游标失效，需要重新列出。
+- 批准的 schema 使用 `type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const`、`minimum`、`maximum`、`minLength`、`maxLength`、`minItems`、`maxItems` 等子集，其他关键字在加载时拒绝。必须与上游 `tools/list` 返回的 schema 完全一致；变化或工具消失后，该工具暂停调用并从列表隐藏，管理状态显示待核对。参数在出站前按批准的 schema 校验，结果的 `structuredContent` 按批准的 `output_schema` 校验。工具描述、注解和 `_meta` 都是上游数据，不会转发或授予权限：结果的 content 只允许 `text`、`image`、`audio`、`resource_link`、`resource` 五类，每项只按已知字段重建（嵌套的 `annotations` 与 `_meta` 被丢弃），条数和单项大小有上限，`isError` 结果同样处理。结果中任何字符串或键包含该服务的上游凭据时，整个结果被替换为通用的工具错误，只记录 `business_mcp_redaction` 事件，不记录凭据。该检测只覆盖解码后的字符串，不识别 base64 或 URL 编码等变形形式。上游凭据至少 8 个字符。
+- 上游请求不自动重试。请求发出后结果丢失、超时、上游返回重定向（不跟随）或调用方断连，返回错误码 -32004 与 `resultUnknown`，同时尽力向上游发送取消通知。被调用方取消的请求不再返回 JSON-RPC 回复，POST 只结束一个空的事件流。上游在 SSE 中发起的服务器请求会收到 "Method not found" 错误回复（每次调用最多 8 次），其他服务器通知被丢弃。上游会话按下游会话、调用方 Key 和服务隔离，随下游会话关闭而结束；`notifications/cancelled` 只作用于本会话自己正在执行的请求。带 `progressToken` 的调用以 SSE 返回，进度通知重新映射后转发。
+- 不支持 JSON-RPC 批量请求（包括 2025-03-26 版本），数组正文返回 400。会话保存在本节点，客户端需会话粘性；`DELETE /mcp` 关闭自己的会话，过期或未知会话返回 404。不提供独立服务器流（GET 返回 405），不支持 `Last-Event-ID` 恢复，也未声明 sampling、elicitation 或 tasks。`Origin` 默认一律拒绝，可用 `allowed_origins` 精确放行。
+- 各项上限均有默认值并在加载时限定范围：`max_sessions`、`max_sessions_per_key`、`session_ttl_seconds`、`max_concurrent_calls`、`max_concurrent_calls_per_key`、`max_queued_calls`、`queue_timeout_ms`、`max_calls_per_session`、`control_requests_per_minute`、`list_page_size`、`call_timeout_seconds`、`stream_idle_seconds`、`write_timeout_seconds`、`max_request_bytes`、`max_response_bytes`、`max_event_bytes`、`max_stream_bytes`、`max_schema_bytes`、`max_progress_events`、`discovery_ttl_seconds`。
+- `max_concurrent_calls_per_key`（默认 8）先于全局名额检查，加载时要求单个 Key 可达到的并发（该上限与 `max_sessions_per_key` × `max_calls_per_session` 的较小者）低于 `max_concurrent_calls`，避免一个 Key 占满全局名额。每个 `tools/call` 作为一次请求，复用 `traffic.callers`、`traffic.ip` 和身份规则的 RPM 与并发（含 Redis 跨节点），并发持有到结果、取消或断连；不涉及模型别名和 Token，带 `model` 或 `upstream` 选择条件的规则不计入。initialize、`tools/list` 和 ping 另受 `control_requests_per_minute` 限制，按 Key 在本节点计数。
+- 每次调用写一条 `business_mcp_call` 日志并计入 `sluice_business_mcp_calls_total`，记录服务、工具、状态、派发次数、耗时和结果是否未知，不含参数、结果或凭证。费用只认显式的 `price_micros`，未配置时记为 `unknown`，不会当作免费，也不写入模型用量账本。绑定日预算、钱包或订阅的调用方在出站前被拒绝（HTTP 402，-32020），即使工具有固定价格也一样，因为按次结算尚未实现；该检查先于流控准入，被拒绝的调用不消耗 RPM。配置了 `[usage]` 时，每次调用在发往上游前先写入 `business_mcp_calls` 派发意图（调用方、团队/成员、服务、工具、费用状态，初始即标记结果未知，不含参数和结果），结束后补写状态、耗时、派发次数和是否未知；意图写入失败则调用被拒绝（-32003），不会联系上游。SQLite 与 PostgreSQL 使用同一张表和同样的事务提交，进程崩溃会留下 `intent` 状态且结果未知的记录。`GET /admin/v1/business-mcp/calls?caller=…&unknown=true&limit=…` 可用管理员 Key 只读查询，用于对账未知结果。未配置 `[usage]` 时只有日志和指标。
+- `GET /admin/v1/business-mcp` 用管理员 Key 只读查看服务、已批准工具、暂停和待核对的工具，以及上游多出的未批准工具名。
+
 ## 模型部署管理
 
 vLLM 和 SGLang 可沿用管理 API 查询模型目录和存活状态。配置 `engine = "vllm"` 或 `engine = "sglang"`，将 `base_url` 指向实例根路径。可选 `key_env` 用于模型服务的专用 Bearer 凭证。通过 `GET /admin/v1/model-deployments/{id}/models` 和 `GET /admin/v1/model-deployments/{id}/health` 查询。两种引擎的拉取、加载和卸载请求返回 501。[vLLM 管理接口](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/) · [SGLang HTTP 服务](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py)
@@ -1021,10 +1048,13 @@ python3 -m venv /tmp/sluice-browser-venv
 /tmp/sluice-browser-venv/bin/python -B tests/user_portal.py
 ```
 
-管理 MCP 的兼容性验收使用官方 Python SDK。
+管理 MCP 与业务 MCP 的兼容性验收使用官方 Python SDK，业务 MCP 的双节点准入用例需要 `redis-server`。
 
 ```bash
 python3.13 -m venv /tmp/sluice-mcp-sdk-venv
 /tmp/sluice-mcp-sdk-venv/bin/python -m pip install mcp==1.29.0
 /tmp/sluice-mcp-sdk-venv/bin/python -B tests/admin_mcp.py
+/tmp/sluice-mcp-sdk-venv/bin/python -B tests/business_mcp.py
 ```
+
+业务 MCP 调用记录的迁移演练需要上一版本二进制（`TEST_BUSINESS_MCP_LEGACY_BINARY`），PostgreSQL 部分另需 `TEST_PG_DSN`、`psql` 和 `redis-server`：`python3 -B tests/business_mcp_migration.py`。

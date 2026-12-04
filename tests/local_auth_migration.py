@@ -304,7 +304,7 @@ class LocalAuthSqliteMigration(Drill):
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         current, port = self.start(BINARY, db=db, oidc=True)
         with sqlite3.connect(db) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 20)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 21)
             checks = connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE (name LIKE 'identity_local_%' OR name='identity_oidc_reauth') "
                                         "AND type='table' AND upper(sql) NOT LIKE '%CHECK%'").fetchone()[0]
             self.assertEqual(checks, 8)
@@ -325,7 +325,7 @@ class LocalAuthSqliteMigration(Drill):
         self.assertFalse(self.wait_ready(process, port, log), "the previous release opened an upgraded database")
         self.assertNotEqual(process.returncode, 0)
         with sqlite3.connect(db) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 20)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 21)
             self.assertEqual(connection.execute("SELECT (SELECT COUNT(*) FROM identity_local_credentials),(SELECT COUNT(*) FROM usage_requests)").fetchone(), counts)
         restored = self.root / "restored"
         result = subprocess.run([LEGACY, "restore", str(backup), str(restored)], cwd=ROOT, env=self.environment(legacy_config),

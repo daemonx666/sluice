@@ -32,6 +32,7 @@ pub struct Config {
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
     pub egress: Option<crate::egress::Config>,
+    pub business_mcp: Option<crate::business_mcp::Config>,
     pub telemetry: Option<crate::telemetry::Config>,
     #[serde(default)]
     pub extensions: bool,
@@ -147,6 +148,7 @@ impl Config {
             && self.gemini_cache == other.gemini_cache
             && self.distributed_traffic == other.distributed_traffic
             && self.egress == other.egress
+            && self.business_mcp == other.business_mcp
             && self.telemetry == other.telemetry
             && self.extensions == other.extensions
             && self.deployments == other.deployments
@@ -286,6 +288,9 @@ impl Config {
                     .check_url(&target.base_url()?)
                     .map_err(|error| format!("model deployment {id}: {error}"))?;
             }
+        }
+        if let Some(business) = &self.business_mcp {
+            business.validate(self, &has_secret)?;
         }
         if let Some(egress) = &self.egress {
             egress.validate()?;

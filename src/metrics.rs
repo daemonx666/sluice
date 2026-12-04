@@ -76,6 +76,7 @@ struct Metrics {
     traffic_hits: BTreeMap<(&'static str, &'static str, bool), u64>,
     websocket_event_rejections: BTreeMap<(&'static str, &'static str), u64>,
     websocket_lifecycle: BTreeMap<&'static str, u64>,
+    business_mcp_calls: BTreeMap<&'static str, u64>,
     inflight: u64,
     protocols: BTreeMap<&'static str, ProtocolMetrics>,
 }
@@ -160,6 +161,13 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "sluice_websocket_event_rejections_total{{scope=\"{scope}\",kind=\"{kind}\"}} {count}"
+            );
+        }
+        out.push_str("# HELP sluice_business_mcp_calls_total Business MCP tool calls by terminal status.\n# TYPE sluice_business_mcp_calls_total counter\n");
+        for (status, count) in &self.business_mcp_calls {
+            let _ = writeln!(
+                out,
+                "sluice_business_mcp_calls_total{{status=\"{status}\"}} {count}"
             );
         }
         out.push_str("# HELP sluice_websocket_lifecycle_total WebSocket audio and steering lifecycle events.\n# TYPE sluice_websocket_lifecycle_total counter\n");
@@ -277,6 +285,12 @@ pub fn websocket_event_rejected(scope: &'static str, kind: &'static str) {
         .websocket_event_rejections
         .entry((scope, kind))
         .or_default();
+    *count = count.saturating_add(1);
+}
+
+pub fn business_mcp_call(status: &'static str) {
+    let mut metrics = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = metrics.business_mcp_calls.entry(status).or_default();
     *count = count.saturating_add(1);
 }
 

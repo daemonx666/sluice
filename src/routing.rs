@@ -879,6 +879,16 @@ impl Routing {
         }
     }
 
+    /// Admits one request that has no model or account (business MCP calls)
+    /// against the local caller, IP and identity-rule limits.
+    pub fn admit_request(&self, caller: &str, admission: &mut Admission) -> Result<(), Limited> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut traffic = state.traffic.transaction();
+        traffic.check_protocol_request(caller, admission)?;
+        traffic.commit_protocol_request(caller, admission);
+        Ok(())
+    }
+
     pub fn admit_fixed(
         &self,
         caller: &str,

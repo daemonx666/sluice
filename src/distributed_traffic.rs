@@ -1,5 +1,7 @@
 mod desired_config;
 pub(crate) use desired_config::{DesiredRevision, MAX_GENERATION, RevisionConflict};
+mod request;
+pub(crate) use request::SharedRequest;
 
 use crate::traffic::{Limited, Limits, TrafficConfig};
 use redis::{Client, Script, aio::ConnectionManager};
