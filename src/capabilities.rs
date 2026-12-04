@@ -446,7 +446,7 @@ impl Requirements {
             Some("input_file") => {
                 self.inputs.insert(Input::File);
             }
-            Some("function_call" | "function_call_output") => {
+            Some("function_call" | "function_call_output" | "mcp_approval_response") => {
                 self.tools = true;
                 if let Some(output) = item.get("output") {
                     match output {

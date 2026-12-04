@@ -2832,6 +2832,7 @@ dependencies = [
  "aws-sigv4",
  "aws-smithy-eventstream",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "httpdate",

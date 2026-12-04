@@ -3,11 +3,14 @@ import asyncio
 import json
 import os
 import signal
+import shutil
 import sqlite3
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import uuid
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -21,9 +24,25 @@ ACCOUNT = "responses-ws-private-account"
 
 class ResponsesWS(LocalRedis, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        scoped_pg_dsn = None
+        if self._testMethodName.startswith("test_event_mode_redis_steer_pg_"):
+            dsn = os.environ.get("TEST_PG_DSN")
+            psql = shutil.which("psql")
+            if not dsn or not psql:
+                self.skipTest("TEST_PG_DSN and psql are required")
+            parsed = urlsplit(dsn)
+            params = parse_qsl(parsed.query, keep_blank_values=True)
+            if parsed.scheme not in ("postgres", "postgresql") or parsed.hostname not in ("127.0.0.1", "localhost", "::1") or any(k in ("options", "host", "hostaddr", "service") for k, _ in params):
+                self.skipTest("TEST_PG_DSN must be a loopback PostgreSQL URL without search_path overrides")
+            schema = "sluice_test_" + uuid.uuid4().hex
+            result = subprocess.run([psql, dsn, "-X", "-v", "ON_ERROR_STOP=1", "-c", f'CREATE SCHEMA "{schema}"'], capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, "could not create isolated schema")
+            params = [(k, v) for k, v in params if k != "sslmode"]
+            params.extend([("sslmode", "disable"), ("options", "-csearch_path=" + schema)])
+            scoped_pg_dsn = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), parsed.fragment))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        if self._testMethodName.startswith("test_event_mode_redis_"):
+        if self._testMethodName.startswith(("test_event_mode_redis_", "test_native_usage_redis_")):
             self.start_redis()
         self.handshakes = []
         self.traceparents = []
@@ -73,8 +92,12 @@ max_concurrent = 1
 ''')
         if self._testMethodName.startswith("test_event_mode_"):
             contents = path.read_text().replace('[traffic.models.voice]', '[traffic]\nwebsocket_events = true\n[traffic.models.voice]\nrequests_per_minute = 2')
-            if self._testMethodName == "test_event_mode_out_of_order_lanes":
+            if self._testMethodName == "test_event_mode_out_of_order_lanes" or self._testMethodName.startswith(("test_event_mode_steer_two_", "test_event_mode_redis_steer_")):
                 contents = contents.replace("requests_per_minute = 2\nmax_concurrent = 1", "requests_per_minute = 4\nmax_concurrent = 2")
+            if self._testMethodName.startswith("test_event_mode_steer_capacity_"):
+                contents = contents.replace("requests_per_minute = 2\nmax_concurrent = 1", "requests_per_minute = 100\nmax_concurrent = 40")
+            if self._testMethodName.startswith("test_event_mode_usage_"):
+                contents = contents.replace("requests_per_minute = 2", "requests_per_minute = 100", 1)
             if self._testMethodName == "test_event_mode_redis_revoke_during_pending_admission":
                 contents = contents.replace("requests_per_minute = 2\n", "")
             path.write_text(contents)
@@ -93,9 +116,23 @@ redacted_literals = ["secret-ws-example"]
             self.token_usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
             with path.open("a") as config:
                 config.write('\n[[traffic.rules]]\nid = "event-tokens"\ntokens = { input_per_minute = 5, reserve_input = 4, reserve_output = 1 }\n')
-        if self._testMethodName.startswith("test_event_mode_redis_"):
+        if self._testMethodName == "test_event_mode_redis_steer_malformed_failed_retains_tokens":
+            with path.open("a") as config:
+                config.write('\n[[traffic.rules]]\nid = "event-tokens"\ntokens = { input_per_minute = 9, reserve_input = 4, reserve_output = 1 }\n')
+        if self._testMethodName.startswith("test_event_mode_usage_"):
+            with path.open("a") as config:
+                config.write('\n[[traffic.rules]]\nid = "responses-usage-test"\ntokens = { input_per_minute = 7, reserve_input = 4, reserve_output = 1 }\n')
+                config.write('\n[usage]\npath = ' + json.dumps(str(Path(self.temp.name) / "usage.sqlite")) + '\n[usage.pricing]\ncurrency = "USD"\n[usage.pricing.sales.voice]\nversion = "sale-1"\ntiers = [{ min_input_tokens = 0, input_micros_per_million = 1, output_micros_per_million = 1 }]\n[usage.budget.callers.a]\ndaily_limit_micros = 5\nreservation_micros = 5\n')
+        if self._testMethodName.startswith("test_native_usage_"):
+            with path.open("a") as config:
+                config.write('\n[[traffic.rules]]\nid = "responses-usage-test"\ntokens = { input_per_minute = 7, reserve_input = 4, reserve_output = 1 }\n')
+                config.write('\n[usage]\npath = ' + json.dumps(str(Path(self.temp.name) / "usage.sqlite")) + '\n[usage.pricing]\ncurrency = "USD"\n[usage.pricing.sales.voice]\nversion = "sale-1"\ntiers = [{ min_input_tokens = 0, input_micros_per_million = 1, output_micros_per_million = 1 }]\n')
+        if self._testMethodName.startswith(("test_event_mode_redis_", "test_native_usage_redis_")):
             with path.open("a") as config:
                 config.write('\n[distributed_traffic]\nurl_env = "TEST_WS_REDIS"\nnamespace = "ws-events"\n')
+        if scoped_pg_dsn:
+            contents = path.read_text().replace('[response_store]\npath = ' + json.dumps(str(Path(self.temp.name) / "responses.sqlite")), '[response_store]\nshared_postgres = true', 1)
+            path.write_text(contents + '\n[usage]\nbackend = "postgres"\npostgres_url_env = "TEST_PG_DSN"\n')
         if hasattr(self, "telemetry_config"):
             with path.open("a") as config:
                 config.write(self.telemetry_config)
@@ -103,8 +140,10 @@ redacted_literals = ["secret-ws-example"]
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), RESPONSES_WS_ACCOUNT=ACCOUNT,
                    RESPONSES_WS_CALLER=CALLER, RESPONSES_WS_OTHER=OTHER)
-        if self._testMethodName.startswith("test_event_mode_redis_"):
+        if self._testMethodName.startswith(("test_event_mode_redis_", "test_native_usage_redis_")):
             env["TEST_WS_REDIS"] = f"redis://127.0.0.1:{self.redis_port}/0"
+        if scoped_pg_dsn:
+            env["TEST_PG_DSN"] = scoped_pg_dsn
         self.gateway_env = env
         self.gateway_config = path
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
@@ -172,6 +211,10 @@ redacted_literals = ["secret-ws-example"]
                 self.sequence += 1
                 result = {"id": "provider_http_" + str(self.sequence), "object": "response", "model": "responses-real",
                           "created_at": 1, "status": "completed", "output": []}
+                if method in ("GET", "DELETE"):
+                    result["id"] = path.rsplit("/", 1)[-1]
+                if method == "DELETE":
+                    result = {"id": result["id"], "object": "response.deleted", "deleted": True}
                 payload = json.dumps(result).encode()
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
                 await writer.drain()
@@ -199,11 +242,12 @@ redacted_literals = ["secret-ws-example"]
                 self.sequence += 1
                 upstream_id = "provider_ws_" + str(self.sequence)
                 lane = frame.get("stream_id")
+                item_id = "fc_" + str(self.sequence)
                 response = {"id": upstream_id, "object": "response", "created_at": 1, "status": "in_progress",
-                            "model": "responses-real", "output": []}
+                            "model": "responses-real", "output": [{"id": item_id, "type": "function_call", "call_id": "call_" + str(self.sequence)}]}
                 events = [
                     {"type": "response.created", "response": response},
-                    {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": "{}"},
+                    {"type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": 0, "delta": "{}"},
                     {"type": "response.completed", "response": {**response, "status": "completed"}},
                 ]
                 if self.token_usage is not None:

@@ -40,6 +40,7 @@ mod prompt_cache;
 mod protocol;
 mod provider_bill_feeds;
 mod provider_bills_http;
+mod realtime_audio;
 mod realtime_transport;
 mod referral_http;
 mod response_cache;

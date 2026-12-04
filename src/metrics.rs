@@ -75,6 +75,7 @@ struct Metrics {
     response_cache: BTreeMap<&'static str, u64>,
     traffic_hits: BTreeMap<(&'static str, &'static str, bool), u64>,
     websocket_event_rejections: BTreeMap<(&'static str, &'static str), u64>,
+    websocket_lifecycle: BTreeMap<&'static str, u64>,
     inflight: u64,
     protocols: BTreeMap<&'static str, ProtocolMetrics>,
 }
@@ -159,6 +160,13 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "sluice_websocket_event_rejections_total{{scope=\"{scope}\",kind=\"{kind}\"}} {count}"
+            );
+        }
+        out.push_str("# HELP sluice_websocket_lifecycle_total WebSocket audio and steering lifecycle events.\n# TYPE sluice_websocket_lifecycle_total counter\n");
+        for (event, count) in &self.websocket_lifecycle {
+            let _ = writeln!(
+                out,
+                "sluice_websocket_lifecycle_total{{event=\"{event}\"}} {count}"
             );
         }
         out.push_str("# HELP sluice_requests_in_flight Requests currently being handled.\n# TYPE sluice_requests_in_flight gauge\n");
@@ -270,6 +278,20 @@ pub fn websocket_event_rejected(scope: &'static str, kind: &'static str) {
         .entry((scope, kind))
         .or_default();
     *count = count.saturating_add(1);
+}
+
+pub fn websocket_lifecycle(event: &'static str) {
+    let mut metrics = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = metrics.websocket_lifecycle.entry(event).or_default();
+    *count = count.saturating_add(1);
+}
+
+pub fn websocket_lifecycle_status() -> BTreeMap<&'static str, u64> {
+    metrics()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .websocket_lifecycle
+        .clone()
 }
 
 pub fn traffic_hit(scope: &'static str, kind: &'static str, shadow: bool) {

@@ -11,6 +11,94 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TerminalUsage {
+    pub input: u64,
+    pub output: u64,
+    pub total: u64,
+    pub cached: Option<u64>,
+    pub cache_write: Option<u64>,
+}
+
+pub(crate) fn validated_usage(usage: &Value) -> Option<TerminalUsage> {
+    let number = |key: &str| {
+        usage
+            .get(key)
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= i64::MAX as u64)
+    };
+    let input = number("prompt_tokens")?;
+    let output = number("completion_tokens")?;
+    let total = input
+        .checked_add(output)
+        .filter(|v| *v <= i64::MAX as u64)?;
+    if usage
+        .get("total_tokens")
+        .is_some_and(|v| v.as_u64() != Some(total))
+    {
+        return None;
+    }
+    let optional = |key: &str| -> Result<Option<u64>, ()> {
+        usage
+            .get(key)
+            .map(|v| v.as_u64().filter(|n| *n <= i64::MAX as u64).ok_or(()))
+            .transpose()
+    };
+    let cached = optional("cached_input_tokens").ok()?;
+    let cache_write = optional("cache_write_input_tokens").ok()?;
+    if cached
+        .unwrap_or(0)
+        .checked_add(cache_write.unwrap_or(0))
+        .is_none_or(|n| n > input)
+    {
+        return None;
+    }
+    Some(TerminalUsage {
+        input,
+        output,
+        total,
+        cached,
+        cache_write,
+    })
+}
+
+pub(crate) fn validated_websocket_usage(raw: &Value) -> Option<TerminalUsage> {
+    let object = raw.as_object()?;
+    let mut normalized = serde_json::Map::new();
+    for (source, target) in [
+        ("input_tokens", "prompt_tokens"),
+        ("output_tokens", "completion_tokens"),
+        ("total_tokens", "total_tokens"),
+        ("cache_write_input_tokens", "cache_write_input_tokens"),
+    ] {
+        if let Some(value) = object.get(source) {
+            normalized.insert(target.into(), value.clone());
+        }
+    }
+    let mut cached: Option<&Value> = None;
+    for field in ["input_token_details", "input_tokens_details"] {
+        if let Some(details) = object.get(field).filter(|value| !value.is_null()) {
+            let details = details.as_object()?;
+            if let Some(value) = details.get("cached_tokens") {
+                if cached.is_some_and(|old| old != value) {
+                    return None;
+                }
+                cached = Some(value);
+            }
+        }
+    }
+    if let Some(value) = object.get("cached_input_tokens") {
+        if cached.is_some_and(|old| old != value) {
+            return None;
+        }
+        cached = Some(value);
+    }
+    if let Some(value) = cached {
+        normalized.insert("cached_input_tokens".into(), value.clone());
+    }
+    validated_usage(&Value::Object(normalized))
+}
+
 #[derive(Clone)]
 pub struct Trace {
     pub id: String,
@@ -245,6 +333,7 @@ pub struct Audit {
     cache_write: Option<u64>,
     pricing: Option<Arc<Pricing>>,
     response_cache_hit: bool,
+    financial_usage_unknown: Option<&'static str>,
     price_team: Option<String>,
     total: Option<u64>,
     finished: bool,
@@ -291,6 +380,7 @@ impl Audit {
             cache_write: None,
             pricing: None,
             response_cache_hit: false,
+            financial_usage_unknown: None,
             price_team: None,
             total: None,
             finished: false,
@@ -334,6 +424,10 @@ impl Audit {
             self.cached = update(self.cached, "cached_input_tokens");
             self.total = update(self.total, "total_tokens");
         }
+    }
+
+    pub(crate) fn mark_financial_usage_unknown(&mut self, reason: &'static str) {
+        self.financial_usage_unknown.get_or_insert(reason);
     }
 
     pub fn enable_pricing(&mut self, pricing: Option<Arc<Pricing>>, team: Option<String>) {
@@ -475,56 +569,14 @@ impl Audit {
         {
             return;
         }
-        let Some(prompt) = usage
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .filter(|v| *v <= i64::MAX as u64)
-        else {
+        let Some(valid) = validated_usage(usage) else {
             return;
         };
-        let Some(completion) = usage
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .filter(|v| *v <= i64::MAX as u64)
-        else {
-            return;
-        };
-        let Some(sum) = prompt
-            .checked_add(completion)
-            .filter(|v| *v <= i64::MAX as u64)
-        else {
-            return;
-        };
-        if usage
-            .get("total_tokens")
-            .is_some_and(|v| v.as_u64() != Some(sum))
-        {
-            return;
-        }
-        let optional = |key: &str| -> Result<Option<u64>, ()> {
-            usage
-                .get(key)
-                .map(|v| v.as_u64().filter(|n| *n <= i64::MAX as u64).ok_or(()))
-                .transpose()
-        };
-        let (Ok(cached), Ok(write)) = (
-            optional("cached_input_tokens"),
-            optional("cache_write_input_tokens"),
-        ) else {
-            return;
-        };
-        if cached
-            .unwrap_or(0)
-            .checked_add(write.unwrap_or(0))
-            .is_none_or(|n| n > prompt)
-        {
-            return;
-        }
-        self.prompt = Some(prompt);
-        self.completion = Some(completion);
-        self.total = Some(sum);
-        self.cached = cached;
-        self.cache_write = write;
+        self.prompt = Some(valid.input);
+        self.completion = Some(valid.output);
+        self.total = Some(valid.total);
+        self.cached = valid.cached;
+        self.cache_write = valid.cache_write;
         self.validated_terminal_usage = true;
     }
 
@@ -631,7 +683,7 @@ impl Audit {
         self.end_attempt(status, outcome);
         let verified_failure =
             status != 200 && outcome != "cancelled" && self.validated_terminal_usage;
-        if status == 200 || verified_failure {
+        if (status == 200 || verified_failure) && self.financial_usage_unknown.is_none() {
             self.admission.settle_tokens(self.prompt, self.completion);
             self.shared_admission
                 .settle_tokens(self.prompt, self.completion);
@@ -651,13 +703,17 @@ impl Audit {
             .or_else(|| self.prompt?.checked_add(self.completion?))
             .filter(|tokens| *tokens <= i64::MAX as u64);
         let (currency, charge, upstream_cost_micros) = if let Some(pricing) = &self.pricing {
-            let metered = UsageTokens {
-                prompt: self.prompt,
-                completion: self.completion,
-                cached: self.cached,
-                cache_write: self.cache_write,
+            let metered = if self.financial_usage_unknown.is_some() {
+                UsageTokens::default()
+            } else {
+                UsageTokens {
+                    prompt: self.prompt,
+                    completion: self.completion,
+                    cached: self.cached,
+                    cache_write: self.cache_write,
+                }
             };
-            let charge = if status == 200 {
+            let mut charge = if status == 200 {
                 pricing.sale(
                     SaleScope {
                         alias: &self.alias,
@@ -678,6 +734,11 @@ impl Audit {
             } else {
                 None
             };
+            if let Some(reason) = self.financial_usage_unknown
+                && let Some(quote) = &mut charge
+            {
+                quote.reason = Some(reason.into());
+            }
             let last = self.attempt_rows.len();
             for (index, attempt) in self.attempt_rows.iter_mut().enumerate() {
                 if attempt.dispatched {
@@ -754,7 +815,8 @@ impl Audit {
             attempts=self.attempts, protocol=?self.protocol, status, outcome, first_byte_ms=self.first_ms,
             duration_ms=elapsed, prompt_tokens=self.prompt,
             completion_tokens=self.completion, cached_input_tokens=self.cached,
-            cache_write_input_tokens=self.cache_write, total_tokens);
+            cache_write_input_tokens=self.cache_write, total_tokens,
+            financial_usage_unknown_reason=?self.financial_usage_unknown);
         completion
     }
 }
@@ -769,6 +831,33 @@ impl Drop for Audit {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn websocket_terminal_usage_requires_complete_consistent_bounded_counts() {
+        let valid = serde_json::json!({"input_tokens":5,"output_tokens":2,"input_tokens_details":{"cached_tokens":2},"cache_write_input_tokens":1});
+        let parsed = validated_websocket_usage(&valid).unwrap();
+        assert_eq!(
+            (
+                parsed.input,
+                parsed.output,
+                parsed.total,
+                parsed.cached,
+                parsed.cache_write
+            ),
+            (5, 2, 7, Some(2), Some(1))
+        );
+        for bad in [
+            serde_json::json!({"input_tokens":0,"output_tokens":0,"total_tokens":5}),
+            serde_json::json!({"input_tokens":i64::MAX,"output_tokens":1}),
+            serde_json::json!({"input_tokens":5,"output_tokens":0,"input_tokens_details":{"cached_tokens":6}}),
+            serde_json::json!({"input_tokens":5,"output_tokens":0,"input_token_details":{"cached_tokens":3},"cache_write_input_tokens":3}),
+            serde_json::json!({"input_tokens":5,"output_tokens":0,"input_tokens_details":{"cached_tokens":null}}),
+            serde_json::json!({"input_tokens":5,"output_tokens":0,"input_token_details":{"cached_tokens":1},"input_tokens_details":{"cached_tokens":2}}),
+            serde_json::json!({"input_tokens":5,"total_tokens":5}),
+        ] {
+            assert!(validated_websocket_usage(&bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn explicitly_unknown_usage_clears_stale_partial_counts() {

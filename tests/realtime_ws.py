@@ -24,6 +24,8 @@ class RealtimeWS(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        if self._testMethodName.startswith(("test_event_mode_redis_", "test_native_usage_redis_")):
+            self.start_redis()
         self.handshakes = []
         self.traceparents = []
         self.tracestates = []
@@ -94,10 +96,18 @@ reservation_micros = 5
 ''')
         if self._testMethodName.startswith("test_event_mode_"):
             contents = path.read_text().replace('[traffic.models.voice]', '[traffic]\nwebsocket_events = true\n[traffic.models.voice]\nrequests_per_minute = 2')
+            if self._testMethodName.startswith("test_event_mode_usage_"):
+                contents = contents.replace("requests_per_minute = 2", "requests_per_minute = 100", 1)
             path.write_text(contents)
+        if self._testMethodName.startswith(("test_event_mode_usage_", "test_native_usage_")):
+            with path.open("a") as config:
+                config.write('\n[[traffic.rules]]\nid = "audio-usage-test"\ntokens = { input_per_minute = 7, reserve_input = 4, reserve_output = 1 }\n')
         if self._testMethodName == "test_event_mode_ip_limit":
             with path.open("a") as config:
                 config.write('\n[traffic.ip]\nrequests_per_minute = 1\n')
+        if self._testMethodName.startswith(("test_event_mode_redis_", "test_native_usage_redis_")):
+            with path.open("a") as config:
+                config.write('\n[distributed_traffic]\nurl_env = "TEST_WS_REDIS"\nnamespace = "audio-events"\n')
         if self._testMethodName.startswith("test_request_policy_"):
             with path.open("a") as config:
                 config.write('''
@@ -116,6 +126,10 @@ redacted_literals = ["secret-ws-example"]
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), REALTIME_ACCOUNT=ACCOUNT, REALTIME_CALLER=CALLER, REALTIME_OTHER=OTHER, REALTIME_BUDGET=BUDGET)
+        if self._testMethodName.startswith(("test_event_mode_redis_", "test_native_usage_redis_")):
+            env["TEST_WS_REDIS"] = f"redis://127.0.0.1:{self.redis_port}/0"
+        self.gateway_env = env
+        self.gateway_config = path
         self.proc = subprocess.Popen([str(BINARY)], cwd=ROOT, env=env, stdout=self.log, stderr=self.log)
         self.addCleanup(self.stop_process)
         async def wait_ready():
@@ -159,8 +173,11 @@ redacted_literals = ["secret-ws-example"]
         self.handshakes.append((path, auth))
         await self.accepted.put((path, auth))
         model = parse_qs(urlsplit(path).query).get("model", [""])[0]
-        session = {"id": "sess_local", "object": "realtime.session", "model": model}
+        session = {"id": "sess_local", "object": "realtime.session", "model": model,
+                   "turn_detection": {"type": "server_vad", "create_response": True, "interrupt_response": True},
+                   "input_audio_transcription": None}
         turn = 0
+        update_count = 0
         try:
             await ws.send(json.dumps({"type": "session.created", "event_id": "evt_1", "session": session}))
             async for raw in ws:
@@ -173,7 +190,9 @@ redacted_literals = ["secret-ws-example"]
                 self.frames.append(event)
                 await self.received.put(event)
                 if event["type"] == "session.update":
-                    await ws.send(json.dumps({"type": "session.updated", "event_id": "evt_2", "session": session}))
+                    session.update(event.get("session", {}))
+                    update_count += 1
+                    await ws.send(json.dumps({"type": "session.updated", "event_id": f"evt_update_{update_count}", "session": session}))
                 elif event["type"] == "response.create":
                     if self.abort_on_response:
                         ws.transport.abort()
@@ -205,6 +224,12 @@ redacted_literals = ["secret-ws-example"]
         event = json.loads(await asyncio.wait_for(ws.recv(), 3))
         self.assertEqual(event["type"], "session.created")
         self.assertEqual(event["session"]["model"], alias)
+        if self._testMethodName.startswith("test_event_mode_") and alias in ("voice", "grok"):
+            control = await asyncio.wait_for(self.received.get(), 3)
+            self.assertEqual(control["type"], "session.update")
+            self.assertIs(control["session"]["turn_detection"]["create_response"], False)
+            self.assertIs(control["session"]["turn_detection"]["interrupt_response"], False)
+        return event
 
     async def test_event_mode_each_response_consumes_rate_and_handshake_is_free(self):
         ws = await self.connect()
@@ -316,10 +341,9 @@ redacted_literals = ["secret-ws-example"]
         error = json.loads(await asyncio.wait_for(ws.recv(), 3))
         self.assertEqual(error["error"]["code"], "realtime_response_in_progress")
 
-    async def test_event_mode_rejects_audio_and_vad_before_upstream(self):
-        await self.check_blocked_frame("model=voice", {"type": "response.create", "response": {"input": [{"type": "message", "role": "user", "content": [{"type": "input_audio", "audio": "AQID"}]}]}}, "voice")
-        await self.check_blocked_frame("model=voice", {"type": "input_audio_buffer.append", "audio": "AQID"}, "voice")
-        await self.check_blocked_frame("model=voice", {"type": "session.update", "session": {"turn_detection": {"type": "server_vad"}}}, "voice")
+    async def test_event_mode_rejects_invalid_audio_idle_and_binary(self):
+        await self.check_blocked_frame("model=voice", {"type": "input_audio_buffer.append", "audio": "A==="}, "voice")
+        await self.check_blocked_frame("model=voice", {"type": "session.update", "session": {"turn_detection": {"type": "server_vad", "idle_timeout_ms": 1000}}}, "voice")
         ws = await self.connect("model=grok")
         await self.initial(ws, "grok")
         before = len(self.frames)
