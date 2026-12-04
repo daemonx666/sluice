@@ -59,6 +59,18 @@ pub struct Target {
     pub context_group: Option<String>,
     #[serde(default)]
     pub convert_from: Option<Protocol>,
+    #[serde(default)]
+    pub canary: Option<Canary>,
+}
+
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Canary {
+    pub percent: u8,
+    #[serde(default)]
+    pub teams: BTreeSet<String>,
+    #[serde(default)]
+    pub keys: BTreeSet<String>,
 }
 
 fn default_weight() -> NonZeroU16 {
@@ -98,7 +110,20 @@ fn valid_env_name(value: &str) -> bool {
 impl Config {
     pub fn same_non_account_config(&self, other: &Self) -> bool {
         self.same_outside_accounts_and_models(other)
-            && self.models == other.models
+            && self.models.len() == other.models.len()
+            && self.models.iter().all(|(alias, targets)| {
+                other.models.get(alias).is_some_and(|other| {
+                    targets.len() == other.len()
+                        && targets.iter().zip(other).all(|(a, b)| {
+                            a.upstream == b.upstream
+                                && a.model == b.model
+                                && a.priority == b.priority
+                                && a.weight == b.weight
+                                && a.context_group == b.context_group
+                                && a.convert_from == b.convert_from
+                        })
+                })
+            })
             && self
                 .upstreams
                 .iter()
@@ -513,9 +538,31 @@ impl Config {
             if !valid_id(alias) || targets.is_empty() {
                 return Err(format!("invalid or empty model alias '{alias}'"));
             }
+            if targets.iter().all(|target| target.canary.is_some()) {
+                return Err(format!("models.{alias} requires a non-canary target"));
+            }
             let mut seen = BTreeSet::new();
             let mut profiled = None;
             for target in targets {
+                if let Some(canary) = &target.canary
+                    && (canary.percent > 100
+                        || canary
+                            .teams
+                            .iter()
+                            .any(|team| !crate::usage_store::valid_identity_id(team))
+                        || canary.keys.iter().any(|key| {
+                            if let Some(caller) = key.strip_prefix("caller:") {
+                                !self.callers.contains_key(caller)
+                            } else {
+                                key.len() != 64
+                                    || !key
+                                        .bytes()
+                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            }
+                        }))
+                {
+                    return Err(format!("invalid canary in models.{alias}"));
+                }
                 if !self.upstreams.contains_key(&target.upstream)
                     || target.model.trim().is_empty()
                     || !seen.insert((&target.upstream, &target.model))

@@ -11,8 +11,100 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone)]
+pub struct Trace {
+    pub id: String,
+    pub parent: Option<String>,
+    pub span: String,
+    pub flags: String,
+}
+
+impl Trace {
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
+        let mut values = headers.get_all("traceparent").iter();
+        let incoming = values.next().and_then(|value| value.to_str().ok());
+        let incoming = if values.next().is_none() {
+            incoming
+        } else {
+            None
+        };
+        let parsed = incoming.and_then(|value| {
+            let parts: Vec<_> = value.split('-').collect();
+            let hex = |s: &str| {
+                s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if parts.len() != 4
+                || parts[0] != "00"
+                || parts[1].len() != 32
+                || parts[2].len() != 16
+                || parts[3].len() != 2
+                || !hex(parts[1])
+                || !hex(parts[2])
+                || !hex(parts[3])
+                || parts[1].bytes().all(|b| b == b'0')
+                || parts[2].bytes().all(|b| b == b'0')
+            {
+                return None;
+            }
+            Some((
+                parts[1].to_owned(),
+                parts[2].to_owned(),
+                parts[3].to_owned(),
+            ))
+        });
+        let (id, parent, flags) = match parsed {
+            Some((id, parent, flags)) => (id, Some(parent), flags),
+            None => (Uuid::new_v4().simple().to_string(), None, "00".to_owned()),
+        };
+        Self {
+            id,
+            parent,
+            span: new_span(),
+            flags,
+        }
+    }
+
+    pub fn traceparent(&self, span: &str) -> String {
+        format!("00-{}-{}-{}", self.id, span, self.flags)
+    }
+}
+
+fn new_span() -> String {
+    Uuid::new_v4().simple().to_string()[..16].to_owned()
+}
+
+pub async fn trace_middleware(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let trace = Trace::from_headers(req.headers());
+    let started = Instant::now();
+    req.headers_mut().insert(
+        "traceparent",
+        trace
+            .traceparent(&trace.span)
+            .parse()
+            .expect("generated traceparent"),
+    );
+    req.headers_mut().remove("tracestate");
+    tracing::info!(event="trace_request", trace_id=%trace.id, span_id=%trace.span, parent_span_id=trace.parent.as_deref());
+    let mut response = next.run(req).await;
+    tracing::info!(event="trace_response_headers_ready", trace_id=%trace.id, span_id=%trace.span,
+        parent_span_id=trace.parent.as_deref(), status=response.status().as_u16(),
+        duration_ms=started.elapsed().as_millis() as u64);
+    response
+        .headers_mut()
+        .insert("x-trace-id", trace.id.parse().expect("generated trace id"));
+    response
+}
+
 pub struct Audit {
     pub id: String,
+    pub trace: Trace,
+    pub route_revision: String,
+    attempt_span: Option<String>,
+    attempt_started: Option<Instant>,
     pub caller: String,
     pub alias: String,
     pub upstream: String,
@@ -44,6 +136,10 @@ impl Audit {
         crate::metrics::start();
         Self {
             id: Uuid::new_v4().to_string(),
+            trace: Trace::from_headers(&axum::http::HeaderMap::new()),
+            route_revision: String::new(),
+            attempt_span: None,
+            attempt_started: None,
             caller: String::new(),
             alias: String::new(),
             upstream: String::new(),
@@ -71,6 +167,17 @@ impl Audit {
             finished: false,
             protocol: crate::capabilities::Protocol::ChatCompletions,
         }
+    }
+
+    pub fn with_headers(headers: &axum::http::HeaderMap) -> Self {
+        let mut audit = Self::new();
+        audit.trace = Trace::from_headers(headers);
+        audit
+    }
+
+    pub fn outbound_traceparent(&self) -> String {
+        self.trace
+            .traceparent(self.attempt_span.as_deref().unwrap_or(&self.trace.span))
     }
 
     pub fn first_byte(&mut self) {
@@ -117,6 +224,11 @@ impl Audit {
     }
 
     pub fn begin_attempt(&mut self) {
+        self.attempt_span = Some(new_span());
+        self.attempt_started = Some(Instant::now());
+        tracing::info!(event="trace_attempt_started", trace_id=%self.trace.id, span_id=self.attempt_span.as_deref(),
+            parent_span_id=%self.trace.span, request_id=%self.id, route_revision=%self.route_revision, attempt=self.attempts,
+            upstream=%self.upstream, model=%self.model, account=%self.account);
         if self.usage_permit.is_some() {
             self.attempt_rows.push(AttemptRecord {
                 index: self.attempts,
@@ -164,6 +276,7 @@ impl Audit {
     }
 
     pub fn attempt(&mut self, reason: &str, status: u16, cooldown: Option<u64>) {
+        self.end_attempt(status, reason);
         if let Some(attempt) = self.attempt_rows.last_mut() {
             attempt.reason = reason.into();
             attempt.status = Some(status);
@@ -178,6 +291,14 @@ impl Audit {
         tracing::info!(event="upstream_attempt", request_id=%self.id, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, model=%self.model, account=%self.account,
             attempt=self.attempts, reason, status, cooldown_seconds=cooldown, resume_unix=restore_at);
+    }
+
+    fn end_attempt(&mut self, status: u16, outcome: &str) {
+        if let Some(started) = self.attempt_started.take() {
+            tracing::info!(event="trace_attempt_completed", trace_id=%self.trace.id,
+                span_id=self.attempt_span.as_deref(), parent_span_id=%self.trace.span, request_id=%self.id,
+                route_revision=%self.route_revision, attempt=self.attempts, status, outcome, duration_ms=started.elapsed().as_millis() as u64);
+        }
     }
 
     pub fn finish(&mut self, status: u16, outcome: &str) {
@@ -203,6 +324,7 @@ impl Audit {
             return None;
         }
         self.finished = true;
+        self.end_attempt(status, outcome);
         if status == 200 {
             self.admission.settle_tokens(self.prompt, self.completion);
             self.shared_admission
@@ -291,7 +413,8 @@ impl Audit {
                 attempts: std::mem::take(&mut self.attempt_rows),
             })
         });
-        tracing::info!(event="request_completed", request_id=%self.id, caller=%self.caller,
+        tracing::info!(event="request_completed", trace_id=%self.trace.id, span_id=%self.trace.span,
+            parent_span_id=self.trace.parent.as_deref(), request_id=%self.id, route_revision=%self.route_revision, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, account=%self.account, model=%self.model,
             attempts=self.attempts, protocol=?self.protocol, status, outcome, first_byte_ms=self.first_ms,
             duration_ms=elapsed, prompt_tokens=self.prompt,
@@ -304,5 +427,38 @@ impl Audit {
 impl Drop for Audit {
     fn drop(&mut self) {
         self.finish(499, "cancelled");
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn validates_traceparent_and_ignores_invalid_or_duplicate_values() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            "00-12345678901234567890123456789012-1234567890123456-01"
+                .parse()
+                .unwrap(),
+        );
+        let trace = Trace::from_headers(&headers);
+        assert_eq!(trace.id, "12345678901234567890123456789012");
+        assert_eq!(trace.parent.as_deref(), Some("1234567890123456"));
+        headers.append(
+            "traceparent",
+            "00-12345678901234567890123456789012-1234567890123456-01"
+                .parse()
+                .unwrap(),
+        );
+        assert!(Trace::from_headers(&headers).parent.is_none());
+        headers.insert(
+            "traceparent",
+            "00-00000000000000000000000000000000-1234567890123456-01"
+                .parse()
+                .unwrap(),
+        );
+        assert!(Trace::from_headers(&headers).parent.is_none());
     }
 }

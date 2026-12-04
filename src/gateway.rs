@@ -47,6 +47,16 @@ const MEDIA_FIRST: Duration = Duration::from_secs(120);
 const MEDIA_TOTAL: Duration = Duration::from_secs(180);
 const MAX_IMAGE_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
+async fn identity_with_deadline<F>(
+    deadline: Instant,
+    future: F,
+) -> Result<crate::traffic::Identity, ()>
+where
+    F: std::future::Future<Output = Result<crate::traffic::Identity, ()>>,
+{
+    timeout_at(deadline, future).await.map_err(|_| ())?
+}
+
 pub struct Gateway {
     pub(crate) config: Config,
     pub(crate) auth: Auth,
@@ -420,7 +430,8 @@ fn traffic_rejection(audit: &mut Audit, limit: Limited) -> Response {
 }
 
 pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
-    let mut audit = Audit::new();
+    let mut audit = Audit::with_headers(&headers);
+    audit.route_revision = g.routing.current_revision();
     let Some(name) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
@@ -621,11 +632,9 @@ pub async fn gemini(
     req: Request,
 ) -> Response {
     let Some((alias, operation)) = Operation::parse_model_action(&action) else {
-        return reject(
-            &mut Audit::new(),
-            StatusCode::NOT_FOUND,
-            "unknown_model_operation",
-        );
+        let mut audit = Audit::with_headers(req.headers());
+        audit.route_revision = g.routing.current_revision();
+        return reject(&mut audit, StatusCode::NOT_FOUND, "unknown_model_operation");
     };
     forward(&g, req, operation, Some(alias)).await
 }
@@ -636,7 +645,8 @@ async fn forward(
     operation: Operation,
     path_model: Option<&str>,
 ) -> Response {
-    let mut audit = Audit::new();
+    let mut audit = Audit::with_headers(req.headers());
+    audit.route_revision = g.routing.current_revision();
     audit.protocol = operation.protocol();
     let (first_timeout, total_timeout) =
         if operation == Operation::ImageGenerate || operation.is_upload() {
@@ -656,8 +666,13 @@ async fn forward(
     let dispatch = g
         .auth
         .dispatcher(g.auth.issued_key_digest(req.headers(), key_header));
-    if !g.config.traffic.rules.is_empty() {
-        audit.admission.identity = match g.auth.traffic_identity(name, dispatch.digest()).await {
+    {
+        audit.admission.identity = match identity_with_deadline(
+            deadline,
+            g.auth.traffic_identity(name, dispatch.digest()),
+        )
+        .await
+        {
             Ok(identity) => identity,
             Err(()) => {
                 return reject(
@@ -1430,20 +1445,22 @@ async fn forward(
                 g.client.post(endpoint).json(&input)
             }
         };
-        let mut outbound = outbound.header(
-            header::ACCEPT,
-            if operation == Operation::BedrockInvokeStream {
-                crate::bedrock_stream::CONTENT_TYPE
-            } else if streaming && operation != Operation::BedrockConverseStream {
-                "text/event-stream"
-            } else if operation == Operation::Speech {
-                "audio/*, application/octet-stream"
-            } else if transcript_type.is_some() {
-                "text/plain, text/vtt, application/x-subrip"
-            } else {
-                "application/json"
-            },
-        );
+        let mut outbound = outbound
+            .header("traceparent", audit.outbound_traceparent())
+            .header(
+                header::ACCEPT,
+                if operation == Operation::BedrockInvokeStream {
+                    crate::bedrock_stream::CONTENT_TYPE
+                } else if streaming && operation != Operation::BedrockConverseStream {
+                    "text/event-stream"
+                } else if operation == Operation::Speech {
+                    "audio/*, application/octet-stream"
+                } else if transcript_type.is_some() {
+                    "text/plain, text/vtt, application/x-subrip"
+                } else {
+                    "application/json"
+                },
+            );
         if operation == Operation::BedrockInvokeStream {
             outbound = outbound.header("x-amzn-bedrock-accept", "application/json");
         }
@@ -1814,6 +1831,8 @@ async fn next_candidate(
         }
     }
     let mut excluded_accounts = tried.clone();
+    tracing::info!(event="trace_admission_started", trace_id=%audit.trace.id, span_id=%audit.trace.span,
+        request_id=%audit.id, route_revision=%audit.route_revision, caller=route.caller, alias=route.alias, attempt=tried.len()+1);
     let mut account_limit = None;
     loop {
         let decision = if let Some(order) = audit.shared_order {
@@ -1823,10 +1842,11 @@ async fn next_candidate(
             g.routing
                 .next(route, &excluded_accounts, &mut audit.admission)
         };
+        audit.route_revision.clone_from(&decision.revision);
         for (index, reason) in decision.excluded {
             let target = &g.config.models[route.alias][index];
-            tracing::info!(event="route_excluded", request_id=%audit.id, caller=route.caller, alias=route.alias,
-                upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
+            tracing::info!(event="route_excluded", trace_id=%audit.trace.id, span_id=%audit.trace.span, request_id=%audit.id, caller=route.caller, alias=route.alias,
+                route_revision=%audit.route_revision, upstream=%target.upstream, model=%target.model, attempt=tried.len()+1, reason);
         }
         let candidate = decision.candidate.map_err(|error| {
             let (status, code) = match error {
@@ -1845,6 +1865,9 @@ async fn next_candidate(
             };
             Box::new(reject(audit, status, code))
         })?;
+        tracing::info!(event="trace_route_selected", trace_id=%audit.trace.id, span_id=%audit.trace.span,
+            request_id=%audit.id, caller=route.caller, alias=route.alias, attempt=tried.len()+1,
+            route_revision=%candidate.revision, upstream=%candidate.upstream, model=%candidate.model, account=%candidate.account);
         let Some(shared) = &g.distributed_traffic else {
             return Ok(candidate);
         };
@@ -1923,8 +1946,10 @@ pub(crate) async fn require_shared_usage(
     next: axum::middleware::Next,
 ) -> Response {
     if request.uri().path() != "/healthz" && !g.shared_usage_ready().await {
+        let mut audit = Audit::with_headers(request.headers());
+        audit.route_revision = g.routing.current_revision();
         return reject(
-            &mut Audit::new(),
+            &mut audit,
             StatusCode::SERVICE_UNAVAILABLE,
             "shared_usage_unavailable",
         );
@@ -2035,6 +2060,7 @@ fn start_attempt(audit: &mut Audit, tried: &mut HashSet<(String, String)>, candi
     audit.upstream.clone_from(&candidate.upstream);
     audit.model.clone_from(&candidate.model);
     audit.account.clone_from(&candidate.account);
+    audit.route_revision.clone_from(&candidate.revision);
     audit.begin_attempt();
 }
 
@@ -2688,6 +2714,27 @@ async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn identity_lookup_deadline_rejects_unfinished_and_failed_queries() {
+        let pending = std::future::pending::<Result<crate::traffic::Identity, ()>>();
+        assert!(
+            identity_with_deadline(Instant::now(), pending)
+                .await
+                .is_err()
+        );
+        assert!(
+            identity_with_deadline(Instant::now() + FIRST, async { Err(()) })
+                .await
+                .is_err()
+        );
+        assert!(
+            identity_with_deadline(Instant::now() + FIRST, async {
+                Ok(crate::traffic::Identity::default())
+            })
+            .await
+            .is_ok()
+        );
+    }
     #[test]
     fn rate_backoff_accepts_seconds_and_handles_invalid_headers() {
         let mut headers = HeaderMap::new();

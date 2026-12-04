@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -21,6 +22,21 @@ impl SessionKey {
             id: id.into(),
         }
     }
+
+    pub fn canary_bucket(&self, identity_key: &str) -> u8 {
+        canary_bucket(identity_key, &self.alias, Some(&self.id))
+    }
+}
+
+pub fn canary_bucket(identity_key: &str, alias: &str, session: Option<&str>) -> u8 {
+    let mut hash = Sha256::new();
+    hash.update(b"sluice-canary-v1\0");
+    for part in [identity_key, alias, session.unwrap_or("")] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    (u64::from_be_bytes(digest[..8].try_into().unwrap()) % 100) as u8
 }
 
 #[derive(Clone)]
@@ -105,6 +121,17 @@ pub fn weighted(choices: &[Choice], credits: &mut [i64]) -> Choice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_is_stable_and_length_delimited() {
+        let bucket = canary_bucket("key", "chat", Some("session"));
+        assert_eq!(bucket, canary_bucket("key", "chat", Some("session")));
+        assert!(bucket < 100);
+        let spread = (0..1000)
+            .filter(|i| canary_bucket("key", "chat", Some(&i.to_string())) < 25)
+            .count();
+        assert!((180..320).contains(&spread));
+    }
 
     #[test]
     fn weights_share_only_the_highest_priority_tier() {

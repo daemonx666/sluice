@@ -60,7 +60,8 @@ pub async fn list(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let mut audit = Audit::new();
+    let mut audit = Audit::with_headers(&headers);
+    audit.route_revision = g.routing.current_revision();
     audit.protocol = Protocol::Gemini;
     let Some(caller) = g
         .auth

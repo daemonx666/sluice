@@ -398,6 +398,41 @@ redirect_uri = "http://127.0.0.1:{self.port}/v1/auth/oidc/callback"
         finally:
             conn.close()
 
+    def test_canary_team_and_managed_key_audiences(self):
+        self.stop_process()
+        config = self.path.read_text().replace(
+            'chat = [{ upstream = "provider", model = "real-model" }]',
+            'chat = [{ upstream = "provider", model = "real-model" }, { upstream = "provider", model = "canary-model" }]')
+        config = config.replace('[callers.a]', '[upstreams.provider.models.canary-model]\n'
+                                'protocols = ["chat_completions"]\ninputs = ["text"]\n'
+                                'tools = true\nstreaming = true\n[callers.a]')
+        self.path.write_text(config)
+        self.start_process()
+        session, _ = self.complete()
+        self.bind_caller("alpha", "alice", "a")
+        key, _ = self.issue_key(session)
+        sibling, _ = self.issue_key(session, label="sibling")
+        status, _, raw = self.http("GET", "/admin/v1/status", key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        revision = json.loads(raw)["revision"]
+        team_config = config.replace('model = "canary-model" }',
+            'model = "canary-model", canary = { percent = 100, teams = ["alpha"] } }')
+        status, _, raw = self.http("POST", "/admin/v1/config/apply", {"revision": revision, "toml": team_config}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self.chat(key)[0], 200)
+        self.assertEqual(self.server.calls[-1][2]["model"], "canary-model")
+        status, _, raw = self.http("GET", "/admin/v1/status", key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        key_config = config.replace('model = "canary-model" }',
+            'model = "canary-model", canary = { percent = 100, keys = ["' + digest + '"] } }')
+        status, _, raw = self.http("POST", "/admin/v1/config/apply", {"revision": json.loads(raw)["revision"], "toml": key_config}, key=OPERATOR)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(self.chat(key)[0], 200)
+        self.assertEqual(self.server.calls[-1][2]["model"], "canary-model")
+        self.assertEqual(self.chat(sibling)[0], 200)
+        self.assertEqual(self.server.calls[-1][2]["model"], "real-model")
+
     def test_self_service_key_bearer_native_independent_revoke_and_restart(self):
         self.stop_process()
         config = self.path.read_text().replace('protocols = ["chat_completions"]', 'protocols = ["chat_completions", "messages"]')

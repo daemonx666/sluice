@@ -18,6 +18,7 @@ pub struct Candidate {
     pub credential: Arc<Credential>,
     pub generation: Option<String>,
     pub converted: bool,
+    pub revision: String,
     probe_version: u64,
     pending_session: Option<PendingSessionBinding>,
 }
@@ -85,6 +86,8 @@ struct State {
     credits: BTreeMap<String, Vec<i64>>,
     sessions: Sessions,
     traffic: Traffic,
+    canaries: BTreeMap<String, Vec<Option<crate::config::Canary>>>,
+    revision: String,
 }
 
 pub struct Routing {
@@ -114,6 +117,7 @@ pub enum NoRoute {
 pub struct Decision {
     pub candidate: Result<Candidate, NoRoute>,
     pub excluded: Vec<(usize, &'static str)>,
+    pub revision: String,
 }
 
 // When several alternate accounts are full, expose the earliest known release.
@@ -226,6 +230,16 @@ impl Routing {
         }
         Ok(Self {
             state: Mutex::new(State {
+                canaries: config
+                    .models
+                    .iter()
+                    .map(|(alias, targets)| {
+                        (
+                            alias.clone(),
+                            targets.iter().map(|target| target.canary.clone()).collect(),
+                        )
+                    })
+                    .collect(),
                 traffic: if config.distributed_traffic.is_some() {
                     Traffic::default()
                 } else {
@@ -257,11 +271,13 @@ impl Routing {
         admission.release_account();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
+        let revision = state.revision.clone();
         let mut traffic = state.traffic.transaction();
         if let Err(limit) = traffic.check_request(request.caller, request.alias, admission) {
             return Decision {
                 candidate: Err(NoRoute::Traffic(limit)),
                 excluded: Vec::new(),
+                revision,
             };
         }
         let mut account_limit = None;
@@ -279,6 +295,7 @@ impl Routing {
                 return Decision {
                     candidate: Err(NoRoute::SessionCapacity),
                     excluded: denied,
+                    revision,
                 };
             }
         };
@@ -288,6 +305,7 @@ impl Routing {
                 return Decision {
                     candidate: Err(NoRoute::ContextConflict),
                     excluded: denied,
+                    revision,
                 };
             }
             if let Some(binding) = &binding {
@@ -305,6 +323,7 @@ impl Routing {
                     return Decision {
                         candidate: Err(NoRoute::ContextConflict),
                         excluded: denied,
+                        revision,
                     };
                 }
             }
@@ -317,6 +336,26 @@ impl Routing {
         let mut context_compatible = false;
         let mut owner_found = false;
         for (index, target) in targets.iter().enumerate() {
+            if binding.is_none()
+                && request.pinned.is_none()
+                && let Some(canary) = &state.canaries[request.alias][index]
+            {
+                let identity = &admission.identity;
+                let audience = (canary.teams.is_empty() && canary.keys.is_empty())
+                    || identity
+                        .team
+                        .as_ref()
+                        .is_some_and(|team| canary.teams.contains(team))
+                    || canary.keys.contains(&identity.key);
+                let bucket = request.session.as_ref().map_or_else(
+                    || crate::routing_policy::canary_bucket(&identity.key, request.alias, None),
+                    |session| session.canary_bucket(&identity.key),
+                );
+                if !audience || bucket >= canary.percent {
+                    denied.push((index, "canary_not_selected"));
+                    continue;
+                }
+            }
             if let Some(pin) = request.pinned
                 && (target.upstream != pin.upstream
                     || target.model != pin.model
@@ -434,9 +473,18 @@ impl Routing {
             return Decision {
                 candidate: Err(cause),
                 excluded: denied,
+                revision,
             };
         }
         let selected = pinned.unwrap_or_else(|| {
+            if binding.is_none()
+                && request.pinned.is_none()
+                && choices
+                    .iter()
+                    .any(|choice| state.canaries[request.alias][choice.target].is_some())
+            {
+                choices.retain(|choice| state.canaries[request.alias][choice.target].is_some());
+            }
             if choices.iter().any(|choice| !conversions[choice.target]) {
                 choices.retain(|choice| !conversions[choice.target]);
             }
@@ -459,6 +507,7 @@ impl Routing {
             .candidate(&target.upstream, &target.model)
             .expect("eligible account has credentials");
         candidate.converted = conversions[selected.target];
+        candidate.revision.clone_from(&state.revision);
         traffic.commit(
             request.caller,
             request.alias,
@@ -482,6 +531,7 @@ impl Routing {
         Decision {
             candidate: Ok(candidate),
             excluded: denied,
+            revision,
         }
     }
 
@@ -583,6 +633,16 @@ accounts = { c = "unused" }
             Routing {
                 state: Mutex::new(State {
                     upstreams,
+                    canaries: config
+                        .models
+                        .iter()
+                        .map(|(alias, targets)| {
+                            (
+                                alias.clone(),
+                                targets.iter().map(|target| target.canary.clone()).collect(),
+                            )
+                        })
+                        .collect(),
                     ..State::default()
                 }),
                 oauth_client: None,
@@ -601,6 +661,232 @@ accounts = { c = "unused" }
             pinned: None,
             converted_requirements: None,
         }
+    }
+
+    #[test]
+    fn canary_is_preferred_but_existing_session_and_fallback_are_preserved() {
+        let (routing, config) = fixture();
+        let canary = crate::config::Canary {
+            percent: 100,
+            teams: Default::default(),
+            keys: Default::default(),
+        };
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .canaries
+            .get_mut("chat")
+            .unwrap()[1] = Some(canary);
+        let mut admission = Admission::default();
+        admission.identity.key = "caller:team".into();
+        let key = SessionKey::new("team", "chat", "session");
+        let mut route = plain(&config);
+        route.session = Some(key);
+        let candidate = routing
+            .next(&route, &HashSet::new(), &mut admission)
+            .candidate
+            .unwrap();
+        assert_eq!(candidate.upstream, "second");
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .canaries
+            .get_mut("chat")
+            .unwrap()[1] = None;
+        assert_eq!(
+            routing
+                .next(&route, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "second"
+        );
+        let route = plain(&config);
+        let tried = [("second".to_owned(), "c".to_owned())]
+            .into_iter()
+            .collect();
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .canaries
+            .get_mut("chat")
+            .unwrap()[1] = Some(crate::config::Canary {
+            percent: 100,
+            teams: Default::default(),
+            keys: Default::default(),
+        });
+        assert_eq!(
+            routing
+                .next(&route, &tried, &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "first"
+        );
+    }
+
+    #[test]
+    fn canary_requires_matching_audience_and_respects_zero_percent() {
+        let (routing, config) = fixture();
+        let mut rule = crate::config::Canary {
+            percent: 100,
+            teams: ["alpha".to_owned()].into_iter().collect(),
+            keys: ["caller:other".to_owned()].into_iter().collect(),
+        };
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .canaries
+            .get_mut("chat")
+            .unwrap()[1] = Some(rule.clone());
+        let mut admission = Admission::default();
+        admission.identity.key = "caller:team".into();
+        let route = plain(&config);
+        assert_eq!(
+            routing
+                .next(&route, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "first"
+        );
+        admission.identity.team = Some("alpha".into());
+        assert_eq!(
+            routing
+                .next(&route, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "second"
+        );
+        admission.identity.team = None;
+        admission.identity.key = "caller:other".into();
+        assert_eq!(
+            routing
+                .next(&route, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "second"
+        );
+        rule.percent = 0;
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .canaries
+            .get_mut("chat")
+            .unwrap()[1] = Some(rule);
+        assert_eq!(
+            routing
+                .next(&route, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "first"
+        );
+    }
+
+    #[test]
+    fn existing_stable_session_ignores_new_canary_and_nodes_share_bucket() {
+        let (first, config) = fixture();
+        let (second, _) = fixture();
+        let rule = crate::config::Canary {
+            percent: 37,
+            teams: Default::default(),
+            keys: Default::default(),
+        };
+        let mut admission = Admission::default();
+        admission.identity.key = "caller:team".into();
+        let mut bound = plain(&config);
+        bound.session = Some(SessionKey::new("team", "chat", "stable"));
+        assert_eq!(
+            first
+                .next(&bound, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "first"
+        );
+        for node in [&first, &second] {
+            node.state.lock().unwrap().canaries.get_mut("chat").unwrap()[1] = Some(rule.clone());
+        }
+        assert_eq!(
+            first
+                .next(&bound, &HashSet::new(), &mut admission)
+                .candidate
+                .unwrap()
+                .upstream,
+            "first"
+        );
+        for i in 0..100 {
+            let mut route = plain(&config);
+            route.session = Some(SessionKey::new("team", "chat", &format!("session-{i}")));
+            let mut a = Admission::default();
+            let mut b = Admission::default();
+            a.identity.key = "caller:team".into();
+            b.identity.key = "caller:team".into();
+            assert_eq!(
+                first
+                    .next(&route, &HashSet::new(), &mut a)
+                    .candidate
+                    .unwrap()
+                    .upstream,
+                second
+                    .next(&route, &HashSet::new(), &mut b)
+                    .candidate
+                    .unwrap()
+                    .upstream
+            );
+        }
+    }
+
+    #[test]
+    fn failed_decision_carries_locked_revision() {
+        let (routing, config) = fixture();
+        routing.set_initial_revision("active-revision".into());
+        let tried = [
+            ("first".to_owned(), "a".to_owned()),
+            ("first".to_owned(), "b".to_owned()),
+            ("second".to_owned(), "c".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let decision = routing.next(&plain(&config), &tried, &mut Admission::default());
+        assert!(decision.candidate.is_err());
+        assert_eq!(decision.revision, "active-revision");
+    }
+
+    #[test]
+    fn canary_status_revision_and_rules_are_one_snapshot() {
+        let (routing, _) = fixture();
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.revision = "old".into();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..1000 {
+                    let mut state = routing.state.lock().unwrap();
+                    let enabled = i % 2 == 0;
+                    state.revision = if enabled { "new" } else { "old" }.into();
+                    state.canaries.get_mut("chat").unwrap()[1] =
+                        enabled.then(|| crate::config::Canary {
+                            percent: 100,
+                            teams: Default::default(),
+                            keys: Default::default(),
+                        });
+                }
+            });
+            for _ in 0..1000 {
+                let (revision, canaries) = routing.canary_status();
+                assert_eq!(revision == "new", canaries["chat"][1].is_some());
+            }
+        });
     }
 
     #[test]

@@ -223,6 +223,23 @@ models = ["chat"]
             self.assertEqual(self.request(port, "GET", "/v1/wallet")[0], 503)
         self.assertEqual(self.calls(), [])
 
+    def test_shared_authority_loss_preserves_trace_on_rejection(self):
+        self.stop_redis()
+        trace_id = "12345678901234567890123456789012"
+        conn = http.client.HTTPConnection("127.0.0.1", self.ports[0], timeout=10)
+        conn.request("GET", "/v1/wallet", headers={"Authorization": "Bearer " + CALLER_A,
+            "traceparent": f"00-{trace_id}-1234567890123456-01"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 503)
+        self.assertEqual(response.getheader("x-trace-id"), trace_id)
+        response.read()
+        conn.close()
+        self.logs[0].flush()
+        self.logs[0].seek(0)
+        rows = [json.loads(line)["fields"] for line in self.logs[0].read().splitlines()]
+        completed = [row for row in rows if row.get("outcome") == "shared_usage_unavailable"]
+        self.assertEqual(completed[-1]["trace_id"], trace_id)
+
     def test_distributed_mode_without_shared_flag_still_accepts_distinct_databases(self):
         first = self.start_gateway(self.root / "unshared-a.sqlite", "nonshared-cluster", shared=False)
         second = self.start_gateway(self.root / "unshared-b.sqlite", "nonshared-cluster", shared=False)

@@ -21,6 +21,7 @@ class ResponsesWS(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.handshakes = []
+        self.traceparents = []
         self.frames = []
         self.http_calls = []
         self.accepted = asyncio.Queue()
@@ -150,6 +151,7 @@ redacted_literals = ["secret-ws-example"]
                 pass
 
     async def provider(self, ws):
+        self.traceparents.append(ws.request.headers.get("traceparent"))
         self.handshakes.append((ws.request.path, ws.request.headers.get("Authorization")))
         await self.accepted.put(True)
         try:
@@ -222,6 +224,17 @@ redacted_literals = ["secret-ws-example"]
             pass
         self.assertEqual((len(self.handshakes), len(self.frames)), before)
         await ws.close()
+
+    async def test_traceparent_propagates_to_upstream(self):
+        trace_id = "12345678901234567890123456789012"
+        ws = await websockets.connect(f"ws://127.0.0.1:{self.port}/v1/responses",
+            additional_headers={"Authorization": "Bearer " + CALLER,
+                "traceparent": f"00-{trace_id}-1234567890123456-01"}, proxy=None)
+        self.addAsyncCleanup(ws.close)
+        self.assertEqual(ws.response.headers.get("x-trace-id"), trace_id)
+        await ws.send(json.dumps(self.frame()))
+        await self.result(ws)
+        self.assertRegex(self.traceparents[-1], rf"^00-{trace_id}-[0-9a-f]{{16}}-01$")
 
     async def test_request_policy_first_frame_blocks_before_upstream_handshake(self):
         ws = await self.connect()

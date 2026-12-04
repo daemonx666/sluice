@@ -410,6 +410,7 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
         .map(|(id, caller)| json!({"id":id,"models":caller.models}))
         .collect();
     let accounts = g.routing.account_status();
+    let (routing_revision, canaries) = g.routing.canary_status();
     let discovery = model_discovery(&g.config, &accounts);
     let mut admin = json!({"id":actor,"role":role});
     if role == Role::Operator
@@ -426,7 +427,7 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some()}),
     )
 }
 

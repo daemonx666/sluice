@@ -24,6 +24,7 @@ class RealtimeWS(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.handshakes = []
+        self.traceparents = []
         self.frames = []
         self.accepted = asyncio.Queue()
         self.received = asyncio.Queue()
@@ -141,6 +142,7 @@ redacted_literals = ["secret-ws-example"]
     async def upstream(self, ws):
         path = ws.request.path
         auth = ws.request.headers.get("Authorization")
+        self.traceparents.append(ws.request.headers.get("traceparent"))
         self.handshakes.append((path, auth))
         await self.accepted.put((path, auth))
         model = parse_qs(urlsplit(path).query).get("model", [""])[0]
@@ -188,6 +190,16 @@ redacted_literals = ["secret-ws-example"]
         event = json.loads(await asyncio.wait_for(ws.recv(), 3))
         self.assertEqual(event["type"], "session.created")
         self.assertEqual(event["session"]["model"], alias)
+
+    async def test_traceparent_propagates_to_upstream(self):
+        trace_id = "12345678901234567890123456789012"
+        ws = await websockets.connect(self.uri(), additional_headers={
+            "Authorization": "Bearer " + CALLER,
+            "traceparent": f"00-{trace_id}-1234567890123456-01"}, proxy=None)
+        self.addAsyncCleanup(ws.close)
+        await self.initial(ws)
+        self.assertEqual(ws.response.headers.get("x-trace-id"), trace_id)
+        self.assertRegex(self.traceparents[-1], rf"^00-{trace_id}-[0-9a-f]{{16}}-01$")
 
     async def test_request_policy_masks_session_response_and_conversation_text(self):
         ws = await self.connect()

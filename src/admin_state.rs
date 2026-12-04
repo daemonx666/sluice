@@ -218,7 +218,8 @@ impl AdminState {
             atomic_write(&self.path, source.as_bytes(), &mut installed)
         };
         if installed && !preview.restart_required {
-            g.routing.apply_accounts(prepared);
+            g.routing
+                .apply_accounts(prepared.revision(preview.revision.clone()));
             active_revision.clone_from(&preview.revision);
             if let Some(cluster) = &g.cluster {
                 cluster.applied(source);
@@ -279,7 +280,8 @@ impl AdminState {
         if !g.config.same_non_account_config(&config) {
             return Err("non-account configuration changed; restart required".into());
         }
-        g.routing.reload_accounts(&config)?;
+        g.routing
+            .reload_accounts(&config, revision(source.as_bytes()))?;
         *active = revision(source.as_bytes());
         if let Some(cluster) = &g.cluster {
             cluster.applied(source);

@@ -55,7 +55,11 @@ pub async fn connect(
         .map_err(|_| ConnectError::Transport)?;
     for (name, value) in req.headers() {
         let name_str = name.as_str();
-        if name_str == "authorization" || name_str == "date" || name_str.starts_with("x-amz-") {
+        if name_str == "authorization"
+            || name_str == "date"
+            || name_str == "traceparent"
+            || name_str.starts_with("x-amz-")
+        {
             request.headers_mut().append(name.clone(), value.clone());
         }
     }

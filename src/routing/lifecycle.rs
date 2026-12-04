@@ -6,7 +6,18 @@ use crate::{
 };
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
-pub(crate) struct PreparedAccounts(BTreeMap<String, Vec<Account>>);
+pub(crate) struct PreparedAccounts {
+    accounts: BTreeMap<String, Vec<Account>>,
+    canaries: BTreeMap<String, Vec<Option<crate::config::Canary>>>,
+    revision: Option<String>,
+}
+
+impl PreparedAccounts {
+    pub(crate) fn revision(mut self, revision: String) -> Self {
+        self.revision = Some(revision);
+        self
+    }
+}
 
 #[derive(serde::Serialize)]
 pub struct AccountStatus {
@@ -62,6 +73,7 @@ impl Account {
             generation: self.generation.clone(),
             probe_version: self.probe_version,
             converted: false,
+            revision: String::new(),
             pending_session: None,
         })
     }
@@ -103,8 +115,8 @@ pub(super) fn load_accounts(
 }
 
 impl Routing {
-    pub fn reload_accounts(&self, config: &Config) -> Result<(), String> {
-        let loaded = self.prepare_accounts(config)?;
+    pub fn reload_accounts(&self, config: &Config, revision: String) -> Result<(), String> {
+        let loaded = self.prepare_accounts(config)?.revision(revision);
         self.apply_accounts(loaded);
         Ok(())
     }
@@ -138,12 +150,29 @@ impl Routing {
                 }
             }
         }
-        Ok(PreparedAccounts(loaded))
+        Ok(PreparedAccounts {
+            accounts: loaded,
+            canaries: config
+                .models
+                .iter()
+                .map(|(alias, targets)| {
+                    (
+                        alias.clone(),
+                        targets.iter().map(|target| target.canary.clone()).collect(),
+                    )
+                })
+                .collect(),
+            revision: None,
+        })
     }
 
-    pub(crate) fn apply_accounts(&self, PreparedAccounts(loaded): PreparedAccounts) {
+    pub(crate) fn apply_accounts(&self, prepared: PreparedAccounts) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for (name, accounts) in loaded {
+        state.canaries = prepared.canaries;
+        if let Some(revision) = prepared.revision {
+            state.revision = revision;
+        }
+        for (name, accounts) in prepared.accounts {
             let pool = state
                 .upstreams
                 .get_mut(&name)
@@ -179,6 +208,26 @@ impl Routing {
                 .and_then(|id| pool.accounts.iter().position(|a| a.name == id))
                 .unwrap_or(0);
         }
+    }
+
+    pub fn set_initial_revision(&self, revision: String) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision = revision;
+    }
+
+    pub fn canary_status(&self) -> (String, BTreeMap<String, Vec<Option<crate::config::Canary>>>) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.revision.clone(), state.canaries.clone())
+    }
+
+    pub fn current_revision(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+            .clone()
     }
 
     pub fn account_status(&self) -> Vec<AccountStatus> {

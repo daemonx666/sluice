@@ -1,6 +1,6 @@
 use super::{
-    FIRST, Gateway, MAX_ATTEMPTS, next_candidate, reject, reserve_caller_budget, start_attempt,
-    tagged,
+    FIRST, Gateway, MAX_ATTEMPTS, identity_with_deadline, next_candidate, reject,
+    reserve_caller_budget, start_attempt, tagged,
 };
 use crate::{
     audit::Audit,
@@ -33,24 +33,27 @@ pub async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let mut audit = Audit::new();
+    let mut audit = Audit::with_headers(&headers);
+    audit.route_revision = g.routing.current_revision();
     audit.protocol = Operation::Realtime.protocol();
+    let deadline = Instant::now() + FIRST * 2;
     let Some(caller) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = caller.to_owned();
     let issued = g.auth.issued_key_digest(&headers, None);
-    if !g.config.traffic.rules.is_empty() {
-        audit.admission.identity = match g.auth.traffic_identity(caller, issued).await {
-            Ok(identity) => identity,
-            Err(()) => {
-                return reject(
-                    &mut audit,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "identity_unavailable",
-                );
-            }
-        };
+    {
+        audit.admission.identity =
+            match identity_with_deadline(deadline, g.auth.traffic_identity(caller, issued)).await {
+                Ok(identity) => identity,
+                Err(()) => {
+                    return reject(
+                        &mut audit,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "identity_unavailable",
+                    );
+                }
+            };
     }
     let Some(alias) = requested_alias(uri.query()) else {
         return reject(
@@ -63,7 +66,6 @@ pub async fn upgrade(
         return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
     }
     audit.alias.clone_from(&alias);
-    let deadline = Instant::now() + FIRST * 2;
     let route = RouteRequest {
         config: &g.config,
         alias: &alias,
@@ -163,7 +165,12 @@ pub(super) async fn connect_upstream(
                 "upstream_egress_denied",
             )));
         }
-        let Ok(mut request) = g.client.get(endpoint).build() else {
+        let Ok(mut request) = g
+            .client
+            .get(endpoint)
+            .header("traceparent", audit.outbound_traceparent())
+            .build()
+        else {
             return Err(Box::new(reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,

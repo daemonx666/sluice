@@ -1,4 +1,4 @@
-use super::{FIRST, Gateway, realtime, reject, tagged};
+use super::{FIRST, Gateway, identity_with_deadline, realtime, reject, tagged};
 use crate::{
     audit::Audit,
     capabilities::{Protocol, Requirements},
@@ -27,15 +27,22 @@ pub async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let mut audit = Audit::new();
+    let mut audit = Audit::with_headers(&headers);
+    audit.route_revision = g.routing.current_revision();
     audit.protocol = Protocol::ResponsesWebSocket;
+    let identity_deadline = Instant::now() + FIRST * 2;
     let Some(caller) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     audit.caller = caller.to_owned();
     let issued = g.auth.issued_key_digest(&headers, None);
-    if !g.config.traffic.rules.is_empty() {
-        audit.admission.identity = match g.auth.traffic_identity(caller, issued).await {
+    {
+        audit.admission.identity = match identity_with_deadline(
+            identity_deadline,
+            g.auth.traffic_identity(caller, issued),
+        )
+        .await
+        {
             Ok(identity) => identity,
             Err(()) => {
                 return reject(

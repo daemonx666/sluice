@@ -98,6 +98,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         gateway::Gateway::new(config).map_err(|error| error.to_string())
     })
     .await??;
+    gateway
+        .routing
+        .set_initial_revision(admin_state::revision(source.as_bytes()));
     gateway.cluster = node;
     if gateway.management.is_some() {
         gateway.admin_state = Some(admin_state::AdminState::new(path.clone(), &source));
@@ -318,7 +321,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             gateway::require_shared_usage,
         ));
     }
-    let app = app.with_state(state);
+    let app = app
+        .layer(axum::middleware::from_fn(audit::trace_middleware))
+        .with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
@@ -501,7 +506,8 @@ fn start_reload(
                 if !g.config.same_non_account_config(&config) {
                     return Err("non-account configuration changed; restart required".to_string());
                 }
-                g.routing.reload_accounts(&config)?;
+                g.routing
+                    .reload_accounts(&config, admin_state::revision(source.as_bytes()))?;
                 if let Some(cluster) = &g.cluster {
                     cluster.applied(&source);
                 }
