@@ -34,6 +34,18 @@ pub async fn upgrade(
     };
     audit.caller = caller.to_owned();
     let issued = g.auth.issued_key_digest(&headers, None);
+    if !g.config.traffic.rules.is_empty() {
+        audit.admission.identity = match g.auth.traffic_identity(caller, issued).await {
+            Ok(identity) => identity,
+            Err(()) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_unavailable",
+                );
+            }
+        };
+    }
     if uri.query().is_some() {
         return reject(
             &mut audit,

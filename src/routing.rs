@@ -364,6 +364,13 @@ impl Routing {
                 continue;
             }
             context_compatible = true;
+            if let Err(limit) =
+                traffic.check_upstream(request.caller, request.alias, &target.upstream, admission)
+            {
+                remember_limit(&mut account_limit, limit);
+                denied.push((index, limit.code()));
+                continue;
+            }
             let pool = &state.upstreams[&target.upstream];
             let bound = request.pinned.map(|pin| pin.account.as_str()).or_else(|| {
                 binding

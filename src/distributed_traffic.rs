@@ -55,7 +55,50 @@ for i=1,3 do
     if concurrent > 0 and not redis.call('ZSCORE',ckey,id) and redis.call('ZCARD',ckey) >= concurrent then return {i,2,0} end
   end
 end
+local count=tonumber(ARGV[10])
+local hits={}
+for i=1,count do
+  local k=10+(i-1)*4
+  local a=11+(i-1)*9
+  local rate,concurrent=tonumber(ARGV[a]),tonumber(ARGV[a+1])
+  local shadow,per_attempt=ARGV[a+2]=='1',ARGV[a+3]=='1'
+  redis.call('ZREMRANGEBYSCORE',KEYS[k],'-inf',now-60000)
+  redis.call('ZREMRANGEBYSCORE',KEYS[k+1],'-inf',now)
+  do
+    local kind,seconds=0,0
+    if (not charged or per_attempt) and rate>0 and redis.call('ZCARD',KEYS[k])>=rate then
+      local first=redis.call('ZRANGE',KEYS[k],0,0,'WITHSCORES')
+      kind=1; seconds=math.max(1,math.ceil((tonumber(first[2])+60000-now)/1000))
+    elseif (not charged or per_attempt) and concurrent>0 and not redis.call('ZSCORE',KEYS[k+1],id) and redis.call('ZCARD',KEYS[k+1])>=concurrent then kind=2 end
+    if kind==0 and tonumber(ARGV[a+4])>0 then
+      local expired=redis.call('ZRANGEBYSCORE',KEYS[k+2],'-inf',now)
+      for _,token in ipairs(expired) do redis.call('HDEL',KEYS[k+3],token) end
+      redis.call('ZREMRANGEBYSCORE',KEYS[k+2],'-inf',now)
+      local input,output=tonumber(ARGV[a+4]),tonumber(ARGV[a+5])
+      local entries=redis.call('ZRANGE',KEYS[k+2],0,-1)
+      if #entries>=65536 then return {5,0,0} end
+      for _,token in ipairs(entries) do
+        local value=redis.call('HGET',KEYS[k+3],token)
+        if not value then return {5,0,0} end
+        local x,y=string.match(value,'^(%d+),(%d+)$')
+        if not x then return {5,0,0} end
+        input=input+tonumber(x); output=output+tonumber(y)
+      end
+      local mi,mo,mt=tonumber(ARGV[a+6]),tonumber(ARGV[a+7]),tonumber(ARGV[a+8])
+      if (mi>0 and input>mi) or (mo>0 and output>mo) or (mt>0 and input+output>mt) then kind=3; seconds=60 end
+    end
+    if kind>0 then
+      if not shadow then return {6+i,kind,seconds} end
+      table.insert(hits,i); table.insert(hits,kind); table.insert(hits,seconds)
+    end
+  end
+end
 if charged and KEYS[7] ~= KEYS[6] then redis.call('ZREM',KEYS[7],id) end
+for k=10+count*4,#KEYS do
+  local keep=false
+  for i=1,count do if KEYS[k]==KEYS[11+(i-1)*4] then keep=true end end
+  if not keep then redis.call('ZREM',KEYS[k],id) end
+end
 for i=1,3 do
   if not charged or i == 3 then
     local rate=tonumber(ARGV[3+i*2-1]); local concurrent=tonumber(ARGV[3+i*2])
@@ -63,9 +106,37 @@ for i=1,3 do
     if concurrent > 0 then redis.call('ZADD',KEYS[i*2],now+ttl,id); redis.call('PEXPIRE',KEYS[i*2],ttl+60000) end
   end
 end
-return {0,0,0}
+for i=1,count do
+  local k=10+(i-1)*4
+  local a=11+(i-1)*9
+  local rate,concurrent=tonumber(ARGV[a]),tonumber(ARGV[a+1])
+  if not charged or ARGV[a+3]=='1' then
+    if rate>0 then
+      redis.call('ZADD',KEYS[k],now,attempt)
+      local excess=redis.call('ZCARD',KEYS[k])-rate
+      if excess>0 then redis.call('ZREMRANGEBYRANK',KEYS[k],0,excess-1) end
+      redis.call('PEXPIRE',KEYS[k],61000)
+    end
+    if concurrent>0 then redis.call('ZADD',KEYS[k+1],now+ttl,id); redis.call('PEXPIRE',KEYS[k+1],ttl+60000) end
+  end
+  if tonumber(ARGV[a+4])>0 then
+    redis.call('HSET',KEYS[k+3],attempt,ARGV[a+4]..','..ARGV[a+5])
+    redis.call('ZADD',KEYS[k+2],now+ttl,attempt)
+    redis.call('PEXPIRE',KEYS[k+2],ttl+60000); redis.call('PEXPIRE',KEYS[k+3],ttl+60000)
+  end
+end
+local result={0,0,0}
+for _,v in ipairs(hits) do table.insert(result,v) end
+return result
 "#;
 const RELEASE: &str = r#"for i=1,#KEYS do redis.call('ZREM',KEYS[i],ARGV[1]) end return 1"#;
+const SETTLE_TOKENS: &str = r#"
+if not redis.call('ZSCORE',KEYS[1],ARGV[1]) then return 0 end
+local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000)
+if ARGV[2]~='' then redis.call('HSET',KEYS[2],ARGV[1],ARGV[2]) end
+redis.call('ZADD',KEYS[1],now+60000,ARGV[1])
+return 1
+"#;
 const ROTATION: &str =
     r#"local n=redis.call('INCR',KEYS[1]); redis.call('PEXPIRE',KEYS[1],3600000); return n-1"#;
 const COOLDOWN: &str = r#"
@@ -201,6 +272,7 @@ pub(crate) fn valid_revision(value: &str) -> bool {
 }
 
 pub struct Ticket<'a> {
+    pub identity: &'a crate::traffic::Identity,
     pub id: &'a str,
     pub caller: &'a str,
     pub alias: &'a str,
@@ -329,6 +401,8 @@ impl Drop for SharedResourceLease {
 
 #[derive(Default)]
 pub struct SharedAdmission {
+    token_receipts: Vec<TokenReceipt>,
+    extra_keys: Vec<String>,
     manager: Option<ConnectionManager>,
     releases: Option<TaskTracker>,
     id: String,
@@ -339,6 +413,58 @@ pub struct SharedAdmission {
     account_key: String,
     attempts: u64,
     charged: bool,
+}
+
+struct TokenReceipt {
+    manager: ConnectionManager,
+    tasks: TaskTracker,
+    keys: (String, String),
+    id: String,
+    actual: String,
+}
+
+impl SharedAdmission {
+    pub fn settle_tokens(&mut self, input: Option<u64>, output: Option<u64>) {
+        if let (Some(input), Some(output)) = (input, output) {
+            for receipt in &mut self.token_receipts {
+                receipt.actual = format!("{input},{output}");
+            }
+        }
+    }
+}
+
+impl Drop for TokenReceipt {
+    fn drop(&mut self) {
+        let mut manager = self.manager.clone();
+        let keys = self.keys.clone();
+        let id = self.id.clone();
+        let actual = self.actual.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(event = "traffic_token_settlement_failed");
+            return;
+        };
+        self.tasks.spawn_on(
+            async move {
+                let script = Script::new(SETTLE_TOKENS);
+                if !matches!(
+                    timeout(
+                        OP_TIMEOUT,
+                        script
+                            .key(keys.0)
+                            .key(keys.1)
+                            .arg(id)
+                            .arg(actual)
+                            .invoke_async::<i64>(&mut manager)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    tracing::warn!(event = "traffic_token_settlement_failed");
+                }
+            },
+            &handle,
+        );
+    }
 }
 
 fn hashed(parts: &[&str]) -> String {
@@ -747,6 +873,7 @@ impl DistributedTraffic {
         ticket: Ticket<'_>,
         held: &mut SharedAdmission,
     ) -> Result<(), SharedError> {
+        held.token_receipts.clear();
         if [
             ticket.id,
             ticket.caller,
@@ -792,6 +919,29 @@ impl DistributedTraffic {
                 .get(ticket.upstream)
                 .and_then(|v| v.get(ticket.account)),
         );
+        let rules: Vec<_> = config
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.matches(
+                    ticket.caller,
+                    ticket.alias,
+                    Some(ticket.upstream),
+                    ticket.identity,
+                )
+            })
+            .collect();
+        let rule_keys: Vec<_> = rules
+            .iter()
+            .map(|rule| {
+                (
+                    self.key("policy", &[&rule.id], "rate"),
+                    self.key("policy", &[&rule.id], "concurrency"),
+                    self.key("policy", &[&rule.id], "tokens"),
+                    self.key("policy", &[&rule.id], "token-amounts"),
+                )
+            })
+            .collect();
         let script = Script::new(ACQUIRE);
         let mut invoke = script.prepare_invoke();
         for key in [
@@ -807,35 +957,78 @@ impl DistributedTraffic {
         ] {
             invoke.key(key);
         }
+        for (rate, concurrent, tokens, amounts) in &rule_keys {
+            invoke.key(rate).key(concurrent).key(tokens).key(amounts);
+        }
+        for key in &held.extra_keys {
+            invoke.key(key);
+        }
         invoke
             .arg(&id)
-            .arg(attempt)
+            .arg(&attempt)
             .arg(if held.charged { 1 } else { 0 })
             .arg(cr)
             .arg(cc)
             .arg(mr)
             .arg(mc)
             .arg(ar)
-            .arg(ac);
+            .arg(ac)
+            .arg(rules.len());
+        for rule in &rules {
+            let (rate, concurrent) = limits(Some(&rule.limits));
+            invoke
+                .arg(rate)
+                .arg(concurrent)
+                .arg(u8::from(rule.shadow))
+                .arg(u8::from(rule.upstream.is_some()));
+            let (reserve, maximums) = rule.tokens.as_ref().map_or(([0; 3], [0; 3]), |limits| {
+                (limits.reserves(), limits.maximums())
+            });
+            invoke
+                .arg(reserve[0])
+                .arg(reserve[1])
+                .arg(maximums[0])
+                .arg(maximums[1])
+                .arg(maximums[2]);
+        }
+        let mut pending_keys: Vec<_> = rule_keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !held.charged || rules[*index].upstream.is_some())
+            .map(|(_, (_, key, _, _))| key.clone())
+            .collect();
+        pending_keys.push(account_c.clone());
+        if !held.charged {
+            pending_keys.extend([caller_c.clone(), model_c.clone()]);
+        }
         let mut pending = PendingRelease {
             manager: manager.clone(),
             tracker: self.releases.clone(),
             id: id.clone(),
-            keys: Some(if held.charged {
-                vec![account_c.clone()]
-            } else {
-                vec![caller_c.clone(), model_c.clone(), account_c.clone()]
-            }),
+            keys: Some(pending_keys),
         };
-        let result = timeout(
-            OP_TIMEOUT,
-            invoke.invoke_async::<(u8, u8, u64)>(&mut manager),
-        )
-        .await;
-        let (scope, kind, seconds) = match result {
-            Ok(Ok(value)) => value,
+        let result = timeout(OP_TIMEOUT, invoke.invoke_async::<Vec<u64>>(&mut manager)).await;
+        let result = match result {
+            Ok(Ok(value)) if value.len() >= 3 => value,
             _ => return Err(SharedError::Unavailable),
         };
+        let (scope, kind, seconds) = (result[0], result[1], result[2]);
+        for hit in result[3..].as_chunks::<3>().0 {
+            if let Some(rule) = hit[0].checked_sub(1).and_then(|i| rules.get(i as usize)) {
+                tracing::info!(event="traffic_policy_hit", policy=%rule.id, scope=rule.scope(), kind=if hit[1]==1 {"rate"} else if hit[1]==3 {"token"} else {"concurrency"}, shadow=true, request_id=ticket.id);
+                crate::metrics::traffic_hit(
+                    rule.scope(),
+                    if hit[1] == 1 {
+                        "rate"
+                    } else if hit[1] == 3 {
+                        "token"
+                    } else {
+                        "concurrency"
+                    },
+                    true,
+                );
+            }
+        }
         pending.keys = None;
         if scope == 4 {
             return match kind {
@@ -855,11 +1048,30 @@ impl DistributedTraffic {
                 1 => "caller",
                 2 => "model",
                 3 => "account",
+                value if value >= 7 => {
+                    let rule = rules
+                        .get((value - 7) as usize)
+                        .ok_or(SharedError::Unavailable)?;
+                    tracing::info!(event="traffic_policy_hit", policy=%rule.id, scope=rule.scope(), shadow=false, request_id=ticket.id);
+                    crate::metrics::traffic_hit(
+                        rule.scope(),
+                        if kind == 1 {
+                            "rate"
+                        } else if kind == 3 {
+                            "token"
+                        } else {
+                            "concurrency"
+                        },
+                        false,
+                    );
+                    rule.scope()
+                }
                 _ => return Err(SharedError::Unavailable),
             };
             let (kind, retry_after) = match kind {
                 1 => ("rate", Some(seconds)),
                 2 => ("concurrency", None),
+                3 => ("token", Some(seconds)),
                 _ => return Err(SharedError::Unavailable),
             };
             return Err(SharedError::Limited(Limited {
@@ -876,6 +1088,18 @@ impl DistributedTraffic {
         held.caller_key = caller_c;
         held.model_key = model_c;
         held.account_key = account_c;
+        for (rule, (_, _, tokens, amounts)) in rules.iter().zip(&rule_keys) {
+            if rule.tokens.is_some() {
+                held.token_receipts.push(TokenReceipt {
+                    manager: held.manager.as_ref().unwrap().clone(),
+                    tasks: self.releases.clone(),
+                    keys: (tokens.clone(), amounts.clone()),
+                    id: attempt.clone(),
+                    actual: String::new(),
+                });
+            }
+        }
+        held.extra_keys = rule_keys.into_iter().map(|(_, key, _, _)| key).collect();
         held.attempts = number;
         held.charged = true;
         Ok(())
@@ -964,11 +1188,12 @@ impl Drop for PendingRelease {
 impl Drop for SharedAdmission {
     fn drop(&mut self) {
         if let (Some(manager), Some(tasks)) = (self.manager.take(), self.releases.as_ref()) {
-            let keys = vec![
+            let mut keys = vec![
                 self.caller_key.clone(),
                 self.model_key.clone(),
                 self.account_key.clone(),
             ];
+            keys.append(&mut self.extra_keys);
             release(manager, tasks, keys, hashed(&[&self.id]));
         }
     }

@@ -141,6 +141,8 @@ models = ["chat"]
 key_env = "LOCAL_SHARED_CALLER_B"
 models = ["chat"]
 ''')
+        if self._testMethodName == "test_team_traffic_aggregates_members_across_nodes":
+            path.write_text(path.read_text() + '\n[[traffic.rules]]\nid="team"\nteam="alpha"\nlimits={requests_per_minute=1}\n')
         log = open(self.root / f"pg-gateway-{port}.log", "w+")
         self.logs.append(log)
         if binary is None:
@@ -200,6 +202,20 @@ models = ["chat"]
         for path in (base, base + "/members/alice", base + "/members/alice/keys/a"):
             self.assertEqual(self.request(port, "PUT", path, key=OPERATOR)[0], 204)
         return base
+
+    def test_team_traffic_aggregates_members_across_nodes(self):
+        first, second = self.ports
+        base = self.bind(first)
+        for path in (base + "/members/bob", base + "/members/bob/keys/b"):
+            self.assertEqual(self.request(first, "PUT", path, key=OPERATOR)[0], 204)
+        credit = {"caller": "a", "reference": "traffic-credit", "delta_micros": 20}
+        self.assertEqual(self.request(first, "POST", "/admin/v1/wallet/adjustments", credit, OPERATOR)[0], 200)
+        self.assertEqual(self.chat(first)[0], 200)
+        before = len(self.calls())
+        status, _, raw = self.chat(second, CALLER_B)
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "team")
+        self.assertEqual(len(self.calls()), before)
 
     def test_shared_reservation_reconciliation_and_revocation(self):
         first, second = self.ports

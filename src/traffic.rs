@@ -1,4 +1,7 @@
 use serde::Deserialize;
+mod policy;
+mod tokens;
+pub use policy::{Identity, Rule};
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{
@@ -10,6 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrafficConfig {
+    pub rules: Vec<Rule>,
     pub callers: BTreeMap<String, Limits>,
     pub models: BTreeMap<String, Limits>,
     pub accounts: BTreeMap<String, BTreeMap<String, Limits>>,
@@ -30,6 +34,7 @@ impl Limits {
 
 impl TrafficConfig {
     pub fn validate(&self, cfg: &crate::config::Config) -> Result<(), String> {
+        self.validate_rules(cfg)?;
         for (name, limits) in &self.callers {
             if !cfg.callers.contains_key(name) || limits.empty() {
                 return Err(format!("unknown caller or empty traffic policy: {name}"));
@@ -63,6 +68,7 @@ impl TrafficConfig {
 }
 
 struct Entry {
+    tokens: tokens::TokenWindow,
     limits: Limits,
     requests: VecDeque<Instant>,
     active: Arc<AtomicU32>,
@@ -71,6 +77,7 @@ struct Entry {
 impl Entry {
     fn new(limits: &Limits) -> Self {
         Self {
+            tokens: tokens::TokenWindow::default(),
             limits: limits.clone(),
             requests: VecDeque::new(),
             active: Arc::new(AtomicU32::new(0)),
@@ -110,7 +117,10 @@ impl Entry {
     }
 
     fn commit(&mut self, now: Instant) -> Option<Permit> {
-        if self.limits.requests_per_minute.is_some() {
+        if let Some(rate) = self.limits.requests_per_minute {
+            if self.requests.len() >= rate.get() as usize {
+                self.requests.pop_front();
+            }
             self.requests.push_back(now);
         }
         if self.limits.max_concurrent.is_some() {
@@ -130,6 +140,10 @@ impl Drop for Permit {
 
 #[derive(Default)]
 pub struct Admission {
+    token_permits: Vec<tokens::TokenPermit>,
+    pub identity: Identity,
+    rules: Vec<Permit>,
+    upstream_rules: Vec<Permit>,
     request_charged: bool,
     caller: Option<Permit>,
     model: Option<Permit>,
@@ -137,7 +151,14 @@ pub struct Admission {
 }
 impl Admission {
     pub fn release_account(&mut self) {
+        self.token_permits.clear();
         self.account = None;
+        self.upstream_rules.clear();
+    }
+    pub fn settle_tokens(&self, input: Option<u64>, output: Option<u64>) {
+        for permit in &self.token_permits {
+            permit.settle(input, output);
+        }
     }
 }
 
@@ -150,7 +171,9 @@ pub struct Limited {
 
 impl Limited {
     pub fn code(self) -> &'static str {
-        if self.kind == "rate" {
+        if self.kind == "token" {
+            "local_token_limit"
+        } else if self.kind == "rate" {
             "local_rate_limit"
         } else {
             "local_concurrency_limit"
@@ -160,6 +183,7 @@ impl Limited {
 
 #[derive(Default)]
 pub struct Traffic {
+    rules: Vec<(Rule, Entry)>,
     callers: BTreeMap<String, Entry>,
     models: BTreeMap<String, Entry>,
     accounts: BTreeMap<String, BTreeMap<String, Entry>>,
@@ -179,6 +203,11 @@ impl Traffic {
                 .collect()
         };
         Self {
+            rules: config
+                .rules
+                .iter()
+                .map(|r| (r.clone(), Entry::new(&r.limits)))
+                .collect(),
             callers: entries(&config.callers),
             models: entries(&config.models),
             accounts: config
@@ -204,13 +233,52 @@ impl Transaction<'_> {
         admission: &Admission,
     ) -> Result<(), Limited> {
         if admission.request_charged {
-            return Ok(());
+            return self.check_rules(caller, alias, None, admission);
         }
         if let Some(entry) = self.state.callers.get_mut(caller) {
             entry.check(self.now, "caller")?;
         }
         if let Some(entry) = self.state.models.get_mut(alias) {
             entry.check(self.now, "model")?;
+        }
+        self.check_rules(caller, alias, None, admission)?;
+        Ok(())
+    }
+    pub fn check_upstream(
+        &mut self,
+        caller: &str,
+        alias: &str,
+        upstream: &str,
+        admission: &Admission,
+    ) -> Result<(), Limited> {
+        self.check_rules(caller, alias, Some(upstream), admission)
+    }
+    fn check_rules(
+        &mut self,
+        caller: &str,
+        alias: &str,
+        upstream: Option<&str>,
+        admission: &Admission,
+    ) -> Result<(), Limited> {
+        for (rule, entry) in &mut self.state.rules {
+            if rule.upstream.is_some() == upstream.is_some()
+                && rule.matches(caller, alias, upstream, &admission.identity)
+                && let Err(limit) = (if admission.request_charged && upstream.is_none() {
+                    Ok(())
+                } else {
+                    entry.check(self.now, rule.scope())
+                })
+                .and_then(|()| match &rule.tokens {
+                    Some(limits) => entry.tokens.check(limits, self.now, rule.scope()),
+                    None => Ok(()),
+                })
+            {
+                tracing::info!(event="traffic_policy_hit", policy=%rule.id, scope=limit.scope, kind=limit.kind, shadow=rule.shadow);
+                crate::metrics::traffic_hit(limit.scope, limit.kind, rule.shadow);
+                if !rule.shadow {
+                    return Err(limit);
+                }
+            }
         }
         Ok(())
     }
@@ -237,7 +305,22 @@ impl Transaction<'_> {
             admission.account.is_none(),
             "release account permit before retry"
         );
+        for (rule, entry) in &mut self.state.rules {
+            if rule.matches(caller, alias, Some(upstream), &admission.identity)
+                && let Some(limits) = &rule.tokens
+            {
+                admission.token_permits.push(entry.tokens.reserve(limits));
+            }
+        }
         if !admission.request_charged {
+            for (rule, entry) in &mut self.state.rules {
+                if rule.upstream.is_none()
+                    && rule.matches(caller, alias, None, &admission.identity)
+                    && let Some(permit) = entry.commit(self.now)
+                {
+                    admission.rules.push(permit);
+                }
+            }
             admission.caller = self
                 .state
                 .callers
@@ -258,6 +341,14 @@ impl Transaction<'_> {
         {
             admission.account = entry.commit(self.now);
         }
+        for (rule, entry) in &mut self.state.rules {
+            if rule.upstream.is_some()
+                && rule.matches(caller, alias, Some(upstream), &admission.identity)
+                && let Some(permit) = entry.commit(self.now)
+            {
+                admission.upstream_rules.push(permit);
+            }
+        }
     }
 }
 
@@ -272,6 +363,7 @@ mod tests {
     }
     fn traffic() -> Traffic {
         Traffic::new(&TrafficConfig {
+            rules: Vec::new(),
             callers: [("c".into(), limit(Some(2), Some(1)))].into(),
             models: [("m".into(), limit(Some(2), None))].into(),
             accounts: [(
@@ -383,5 +475,72 @@ mod tests {
         assert!(tc.validate(&cfg).is_err());
         assert!(toml::from_str::<TrafficConfig>("[callers.team-a]\nmax_concurrent = 0\n").is_err());
         assert!(toml::from_str::<TrafficConfig>("[callers.team-a]\ntypo = 1\n").is_err());
+    }
+
+    #[test]
+    fn team_rules_aggregate_keys_and_release_on_cancel() {
+        let cfg: TrafficConfig =
+            toml::from_str("[[rules]]\nid='team'\nteam='shared'\nlimits={max_concurrent=1}\n")
+                .unwrap();
+        let mut traffic = Traffic::new(&cfg);
+        let mut first = Admission::default();
+        first.identity.team = Some("shared".into());
+        let mut second = Admission::default();
+        second.identity.team = Some("shared".into());
+        let mut tx = traffic.transaction();
+        tx.check_request("a", "m", &first).unwrap();
+        tx.commit("a", "m", "u", "x", &mut first);
+        assert_eq!(
+            tx.check_request("b", "m", &second).unwrap_err().scope,
+            "team"
+        );
+        assert!(tx.check_request("c", "m", &Admission::default()).is_ok());
+        drop(first);
+        tx.check_request("b", "m", &second).unwrap();
+    }
+
+    #[test]
+    fn shadow_tracks_hits_without_bypassing_enforced_rules() {
+        let cfg: TrafficConfig = toml::from_str("[[rules]]\nid='observe'\nshadow=true\nlimits={requests_per_minute=1}\n[[rules]]\nid='enforce'\ncaller='b'\nmodel='m'\nlimits={requests_per_minute=1}\n").unwrap();
+        let mut traffic = Traffic::new(&cfg);
+        for caller in ["a", "a", "b"] {
+            let mut admission = Admission::default();
+            let mut tx = traffic.transaction();
+            tx.check_request(caller, "m", &admission).unwrap();
+            tx.commit(caller, "m", "u", "x", &mut admission);
+        }
+        assert_eq!(
+            traffic
+                .transaction()
+                .check_request("b", "m", &Admission::default())
+                .unwrap_err()
+                .scope,
+            "caller_model"
+        );
+        assert_eq!(traffic.rules[0].1.requests.len(), 1);
+    }
+
+    #[test]
+    fn upstream_rule_is_shared_across_accounts_and_retries_release() {
+        let cfg: TrafficConfig =
+            toml::from_str("[[rules]]\nid='upstream'\nupstream='u'\nlimits={max_concurrent=1}\n")
+                .unwrap();
+        let mut traffic = Traffic::new(&cfg);
+        let mut first = Admission::default();
+        let mut tx = traffic.transaction();
+        tx.check_upstream("a", "m", "u", &first).unwrap();
+        tx.commit("a", "m", "u", "x", &mut first);
+        assert_eq!(
+            tx.check_upstream("b", "m", "u", &Admission::default())
+                .unwrap_err()
+                .scope,
+            "upstream"
+        );
+        first.release_account();
+        tx.check_upstream("a", "m", "u", &first).unwrap();
+        tx.commit("a", "m", "u", "y", &mut first);
+        drop(first);
+        tx.check_upstream("b", "m", "u", &Admission::default())
+            .unwrap();
     }
 }

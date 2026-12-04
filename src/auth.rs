@@ -44,6 +44,26 @@ pub struct Auth {
 }
 
 impl Auth {
+    pub async fn traffic_identity(
+        &self,
+        caller: &str,
+        issued: Option<IssuedKeyDigest>,
+    ) -> Result<crate::traffic::Identity, ()> {
+        let owner = match &self.identity {
+            Some(store) => store.identity_owner(caller).await.map_err(|_| ())?,
+            None => None,
+        };
+        let key = match issued {
+            Some(digest) => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            None => format!("caller:{caller}"),
+        };
+        Ok(crate::traffic::Identity {
+            team: owner.as_ref().map(|owner| owner.team.clone()),
+            member: owner.map(|owner| owner.member),
+            key,
+        })
+    }
+
     pub fn load(config: &Config, usage: Option<&Store>) -> Result<Self, String> {
         let mut credentials: Vec<(String, String)> = Vec::new();
         for (name, caller) in &config.callers {

@@ -364,6 +364,60 @@ max_concurrent = 1'''
         self.eventually_success()
 
 
+class AggregateGlobal(TrafficFixture):
+    traffic = '[[traffic.rules]]\nid="global"\nlimits={requests_per_minute=1}'
+
+    def test_global_shared_by_callers_and_models(self):
+        self.assertEqual(self.chat()[0], 200)
+        before = len(self.calls())
+        self.rejected(self.chat("second", key=OTHER_CALLER), "global", "rate")
+        self.assertEqual(len(self.calls()), before)
+
+
+class AggregateUpstream(TrafficFixture):
+    two_accounts = True
+    traffic = '[[traffic.rules]]\nid="primary"\nupstream="primary"\nlimits={max_concurrent=1}'
+
+    def test_all_accounts_share_capacity_and_cancel_releases(self):
+        self.held_stream_rejects_and_releases("upstream", "second", OTHER_CALLER)
+
+
+class AggregateKeyModel(TrafficFixture):
+    traffic = '[[traffic.rules]]\nid="key-model"\nkey="caller:team-a"\nmodel="first"\nlimits={requests_per_minute=1}'
+
+    def test_legacy_key_and_model_intersection(self):
+        self.assertEqual(self.chat()[0], 200)
+        before = len(self.calls())
+        self.rejected(self.chat(), "key_model", "rate")
+        self.assertEqual(len(self.calls()), before)
+        self.assertEqual(self.chat("second")[0], 200)
+        self.assertEqual(self.chat(key=OTHER_CALLER)[0], 200)
+
+
+class TokenRules(TrafficFixture):
+    traffic = '[[traffic.rules]]\nid="tokens"\ntokens={input_per_minute=6,output_per_minute=4,total_per_minute=10,reserve_input=3,reserve_output=2}'
+
+    def test_actual_tokens_exhaust_quota_before_dispatch(self):
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(self.chat(key=OTHER_CALLER)[0], 200)
+        before = len(self.calls())
+        self.rejected(self.chat(), "global", "token")
+        self.assertEqual(len(self.calls()), before)
+
+
+class ShadowRules(TrafficFixture):
+    traffic = '[[traffic.rules]]\nid="preview"\nshadow=true\nlimits={requests_per_minute=1,max_concurrent=1}'
+
+    def test_shadow_allows_and_logs_would_block(self):
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(self.chat(key=OTHER_CALLER)[0], 200)
+        self.assertEqual(len(self.calls()), 2)
+        self.log.flush()
+        self.log.seek(0)
+        records = [json.loads(line)["fields"] for line in self.log.read().splitlines() if line.startswith("{")]
+        self.assertTrue(any(r.get("event") == "traffic_policy_hit" and r.get("shadow") is True for r in records))
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

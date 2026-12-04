@@ -25,6 +25,10 @@ class Identity(unittest.TestCase):
     def start_process(self):
         if not hasattr(self, "identity_configured"):
             config = self.path.read_text()
+            if self._testMethodName.startswith("test_traffic_"):
+                config += '\n[[traffic.rules]]\nid="alpha-team"\nteam="alpha"\nlimits={requests_per_minute=1}\n'
+                if self._testMethodName == "test_traffic_member_aggregates_legacy_keys":
+                    config = config.replace('id="alpha-team"\nteam="alpha"', 'id="alpha-member"\nteam="alpha"\nmember="alice"')
             if self._testMethodName.startswith("test_team_pricing_"):
                 start = config.index("[usage.pricing.sales.chat]")
                 end = config.index("[usage.pricing.costs.provider.real-model]")
@@ -98,6 +102,27 @@ models = ["chat"]
         status, _, raw = self.request("GET", "/v1/identity", key=key)
         self.assertEqual(status, 200, raw)
         return json.loads(raw)
+
+    def test_traffic_team_aggregates_members(self):
+        self.create_binding("alpha", "alice", "a")
+        self.create_binding("alpha", "bob", "b")
+        self.assertEqual(self.chat(CALLER_A)[0], 200)
+        before = len(self.server.calls)
+        status, _, raw = self.chat(CALLER_B)
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "team")
+        self.assertEqual(len(self.server.calls), before)
+        self.assertEqual(self.chat(LEGACY)[0], 200)
+
+    def test_traffic_member_aggregates_legacy_keys(self):
+        self.create_binding("alpha", "alice", "a")
+        self.create_binding("alpha", "alice", "b")
+        self.assertEqual(self.chat(CALLER_A)[0], 200)
+        before = len(self.server.calls)
+        status, _, raw = self.chat(CALLER_B)
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["scope"], "member")
+        self.assertEqual(len(self.server.calls), before)
 
     def denied(self, key):
         before = len(self.server.calls)

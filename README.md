@@ -769,6 +769,42 @@ SLUICE_CONFIG=/etc/sluice/sluice.toml ./target/debug/sluice backup /var/backups/
 
 ## 计划与验证
 
+多级限流在原有 `traffic.callers`、`traffic.models` 和 `traffic.accounts` 上叠加 `traffic.rules`。每条规则对所有选择条件的交集共用一份 RPM 和并发额度，无选择条件时作用于全局。`team` 和 `member` 使用身份库归属，成员规则须同时指定团队。`key` 使用托管 Key 的小写 SHA-256 摘要，历史配置 Key 使用 `caller:<调用方名称>`。`model` 指公开模型别名。指定 `upstream` 的规则按上游尝试计数，其余规则在重试间保留请求级名额。
+
+```toml
+[[traffic.rules]]
+id = "global"
+limits = { requests_per_minute = 6000, max_concurrent = 200 }
+
+[[traffic.rules]]
+id = "engineering"
+team = "engineering"
+limits = { requests_per_minute = 600, max_concurrent = 20 }
+
+[[traffic.rules]]
+id = "member-preview"
+team = "engineering"
+member = "alice"
+shadow = true
+limits = { requests_per_minute = 60, max_concurrent = 4 }
+
+[[traffic.rules]]
+id = "primary-total"
+upstream = "primary"
+limits = { max_concurrent = 50 }
+```
+
+`shadow = true` 继续统计请求和并发，并在达到额度时记录 `traffic_policy_hit`。影子判定可通过 `sluice_traffic_policy_hits_total` 按范围、类型和 shadow 标签观测。其他正式规则继续生效。每份配置最多 128 条聚合规则，规则 ID 在同一配置内唯一。Redis 模式在同一 Lua 准入中检查所有规则，取消后沿用现有异步释放流程。部署含新规则的配置前先将同一命名空间的所有节点升级到支持该配置的版本。
+
+规则可以增加 `tokens`，分别设置输入、输出、总 Token 的分钟额度。`reserve_input` 和 `reserve_output` 是管理员按模型设置的单次尝试预估额度，均须大于零。每次上游尝试先预留，成功响应有完整输入和输出用量时按实际值结算。缺失用量、取消及失败保留预留额度。实际用量超过预估时会计入后续准入，配置预估值时应覆盖目标请求的常用上限。Token 额度在结算后保留 60 秒，尚未完成的尝试持续占用。Redis 的异常退出保留沿用 31 分钟准入租期，结算失败会记录告警。该控制使用预估和实际用量结算。
+
+```toml
+[[traffic.rules]]
+id = "engineering-tokens"
+team = "engineering"
+tokens = { input_per_minute = 100000, output_per_minute = 20000, total_per_minute = 120000, reserve_input = 8000, reserve_output = 2000 }
+```
+
 [后续开发计划](docs/plans/2026-12-03-roadmap.md) · [七阶段计划](docs/plans/2026-12-03-gateway.md) · [New API 与 Sub2API 功能对照](docs/plans/upstream-coverage.md)
 
 完整验收使用本地模拟上游。以下命令从仓库根目录执行，最后一步使用官方 OpenAI Python SDK。

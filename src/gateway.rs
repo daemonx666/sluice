@@ -656,6 +656,18 @@ async fn forward(
     let dispatch = g
         .auth
         .dispatcher(g.auth.issued_key_digest(req.headers(), key_header));
+    if !g.config.traffic.rules.is_empty() {
+        audit.admission.identity = match g.auth.traffic_identity(name, dispatch.digest()).await {
+            Ok(identity) => identity,
+            Err(()) => {
+                return reject(
+                    &mut audit,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_unavailable",
+                );
+            }
+        };
+    }
     let anthropic_headers = (key_header == Some("x-api-key")).then(|| {
         (
             req.headers().get("anthropic-version").cloned(),
@@ -1837,6 +1849,7 @@ async fn next_candidate(
             return Ok(candidate);
         };
         let ticket = Ticket {
+            identity: &audit.admission.identity,
             id: &audit.id,
             caller: route.caller,
             alias: route.alias,
@@ -1860,7 +1873,9 @@ async fn next_candidate(
                 }
                 return Ok(candidate);
             }
-            Ok(Err(SharedError::Limited(limit))) if limit.scope == "account" => {
+            Ok(Err(SharedError::Limited(limit)))
+                if matches!(limit.scope, "account" | "upstream") =>
+            {
                 account_limit = Some(limit);
                 excluded_accounts.insert((candidate.upstream, candidate.account));
             }

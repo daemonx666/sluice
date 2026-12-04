@@ -88,6 +88,8 @@ class MockUpstream(BaseHTTPRequestHandler):
             self.server.release.wait(8)
         result = {"id": "local", "object": "chat.completion", "model": body["model"],
                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+        if mode == "metered":
+            result["usage"] = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
         data = json.dumps(result).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -177,7 +179,7 @@ class DistributedTraffic(LocalRedis, unittest.TestCase):
         for log in self.logs:
             log.close()
 
-    def start_gateway(self, namespace, drift=False, probe_generation=None, distributed=True):
+    def start_gateway(self, namespace, drift=False, probe_generation=None, distributed=True, rules=""):
         port = free_port()
         upstream = self.server.server_address[1]
         config = f'''listen = "127.0.0.1:{port}"
@@ -257,6 +259,7 @@ streaming = true
 """
         if drift:
             config = config.replace("[traffic.models.model-limit]\nrequests_per_minute = 1", "[traffic.models.model-limit]\nrequests_per_minute = 2")
+        config += rules
         path = Path(self.temp.name) / ("gateway-" + str(port) + ".toml")
         path.write_text(config)
         log = open(Path(self.temp.name) / ("gateway-" + str(port) + ".log"), "w+")
@@ -687,6 +690,57 @@ streaming = true
         self.assertEqual(self.chat(self.ports[1], "model-limit")[0], 429)
         isolated = self.start_gateway("cluster-two")
         self.assertEqual(self.chat(isolated, "model-limit")[0], 200)
+        self.assertEqual(len(self.calls()), 2)
+
+
+    def test_aggregate_global_rate_is_atomic_across_nodes(self):
+        rules = '\n[[traffic.rules]]\nid="global"\nlimits={requests_per_minute=1}\n'
+        ports = [self.start_gateway("aggregate-rate", rules=rules) for _ in range(2)]
+        barrier = threading.Barrier(2)
+        def send(port):
+            barrier.wait(timeout=5)
+            return self.chat(port, "caller-model")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(send, ports))
+        self.assertEqual(sorted(result[0] for result in results), [200, 429])
+        rejected = next(result for result in results if result[0] == 429)
+        self.assertEqual(json.loads(rejected[2])["error"]["scope"], "global")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_aggregate_shadow_counts_across_nodes_without_rejection(self):
+        rules = '\n[[traffic.rules]]\nid="shadow"\nshadow=true\nlimits={requests_per_minute=1}\n'
+        ports = [self.start_gateway("aggregate-shadow", rules=rules) for _ in range(2)]
+        for port in ports:
+            self.assertEqual(self.chat(port, "caller-model")[0], 200)
+        self.assertEqual(len(self.calls()), 2)
+        metrics = self.request(ports[1], "GET", "/admin/v1/metrics", key=VIEWER)
+        self.assertEqual(metrics[0], 200, metrics)
+        self.assertIn(b'sluice_traffic_policy_hits_total{scope="global",kind="rate",shadow="true"} 1', metrics[2])
+
+    def test_aggregate_tokens_reserve_across_nodes_with_unknown_usage(self):
+        rules = '\n[[traffic.rules]]\nid="tokens"\ntokens={total_per_minute=2,reserve_input=1,reserve_output=1}\n'
+        ports = [self.start_gateway("aggregate-tokens", rules=rules) for _ in range(2)]
+        self.assertEqual(self.chat(ports[0], "caller-model")[0], 200)
+        status, headers, raw = self.chat(ports[1], "caller-model")
+        self.assertEqual(status, 429, raw)
+        self.assertEqual(json.loads(raw)["error"]["code"], "local_token_limit")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_actual_token_settlement_restores_shared_capacity(self):
+        self.server.mode = "metered"
+        rules = '\n[[traffic.rules]]\nid="tokens"\ntokens={total_per_minute=55,reserve_input=25,reserve_output=25}\n'
+        ports = [self.start_gateway("token-settlement", rules=rules) for _ in range(2)]
+        self.assertEqual(self.chat(ports[0], "caller-model")[0], 200)
+        deadline = time.monotonic() + 5
+        while True:
+            result = self.chat(ports[1], "caller-model")
+            if result[0] == 200:
+                break
+            self.assertEqual(result[0], 429, result)
+            if time.monotonic() >= deadline:
+                self.fail("shared token reservation was not reconciled")
+            time.sleep(0.05)
+        self.assertEqual(self.chat(ports[0], "caller-model")[0], 429)
         self.assertEqual(len(self.calls()), 2)
 
 

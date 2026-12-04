@@ -203,6 +203,11 @@ impl Audit {
             return None;
         }
         self.finished = true;
+        if status == 200 {
+            self.admission.settle_tokens(self.prompt, self.completion);
+            self.shared_admission
+                .settle_tokens(self.prompt, self.completion);
+        }
         self.admission = Admission::default();
         self.shared_admission = SharedAdmission::default();
         let elapsed = self.started.elapsed().as_millis() as u64;
