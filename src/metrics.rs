@@ -66,6 +66,8 @@ struct ProtocolMetrics {
 
 #[derive(Clone, Default)]
 struct Metrics {
+    telemetry_queued: u64,
+    telemetry_events: BTreeMap<&'static str, u64>,
     response_cache: BTreeMap<&'static str, u64>,
     traffic_hits: BTreeMap<(&'static str, &'static str, bool), u64>,
     websocket_event_rejections: BTreeMap<(&'static str, &'static str), u64>,
@@ -106,6 +108,15 @@ impl Metrics {
 
     fn render(&self) -> String {
         let mut out = String::new();
+        out.push_str("# HELP sluice_telemetry_queued Spans waiting for export.\n# TYPE sluice_telemetry_queued gauge\n");
+        let _ = writeln!(out, "sluice_telemetry_queued {}", self.telemetry_queued);
+        out.push_str("# HELP sluice_telemetry_events_total OTLP exporter events and span counts.\n# TYPE sluice_telemetry_events_total counter\n");
+        for (event, count) in &self.telemetry_events {
+            let _ = writeln!(
+                out,
+                "sluice_telemetry_events_total{{event=\"{event}\"}} {count}"
+            );
+        }
         out.push_str("# HELP sluice_response_cache_events_total Exact response cache lookup and eviction events.\n# TYPE sluice_response_cache_events_total counter\n");
         for (event, count) in &self.response_cache {
             let _ = writeln!(
@@ -163,6 +174,38 @@ impl Metrics {
 fn metrics() -> &'static Mutex<Metrics> {
     static METRICS: OnceLock<Mutex<Metrics>> = OnceLock::new();
     METRICS.get_or_init(|| Mutex::new(Metrics::default()))
+}
+
+pub(crate) fn telemetry_event(event: &'static str, amount: u64) {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = state.telemetry_events.entry(event).or_default();
+    *count = count.saturating_add(amount);
+}
+
+pub(crate) fn telemetry_enqueue() {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    state.telemetry_queued = state.telemetry_queued.saturating_add(1);
+    let count = state.telemetry_events.entry("accepted").or_default();
+    *count = count.saturating_add(1);
+}
+
+pub(crate) fn telemetry_dequeue() {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    state.telemetry_queued = state.telemetry_queued.saturating_sub(1);
+}
+
+pub(crate) fn telemetry_shutdown_failure(
+    drop_event: &'static str,
+    failure_event: &'static str,
+    dropped: u64,
+    queued: u64,
+) {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    state.telemetry_queued = state.telemetry_queued.saturating_sub(queued);
+    let count = state.telemetry_events.entry(drop_event).or_default();
+    *count = count.saturating_add(dropped);
+    let count = state.telemetry_events.entry(failure_event).or_default();
+    *count = count.saturating_add(1);
 }
 
 pub fn response_cache_event(event: &'static str) {

@@ -17,6 +17,7 @@ pub struct Trace {
     pub parent: Option<String>,
     pub span: String,
     pub flags: String,
+    pub state: Option<String>,
 }
 
 impl Trace {
@@ -57,16 +58,95 @@ impl Trace {
             Some((id, parent, flags)) => (id, Some(parent), flags),
             None => (Uuid::new_v4().simple().to_string(), None, "00".to_owned()),
         };
+        let state = parent.as_ref().and_then(|_| parse_tracestate(headers));
         Self {
             id,
             parent,
             span: new_span(),
             flags,
+            state,
         }
     }
 
     pub fn traceparent(&self, span: &str) -> String {
         format!("00-{}-{}-{}", self.id, span, self.flags)
+    }
+
+    fn child(&self, span: String) -> Self {
+        Self {
+            id: self.id.clone(),
+            parent: Some(self.span.clone()),
+            span,
+            flags: self.flags.clone(),
+            state: self.state.clone(),
+        }
+    }
+}
+
+fn parse_tracestate(headers: &axum::http::HeaderMap) -> Option<String> {
+    let mut keys = std::collections::HashSet::new();
+    let mut members = Vec::new();
+    for header in headers.get_all("tracestate") {
+        let value = header.to_str().ok()?;
+        for member in value.split(',') {
+            let member = member.trim_matches([' ', '\t']);
+            if member.is_empty() {
+                continue;
+            }
+            let (key, value) = member.split_once('=')?;
+            let valid_chars = |s: &str| {
+                s.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b'*' | b'/')
+                })
+            };
+            let valid_first = |s: &str, digits: bool| {
+                s.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_lowercase() || (digits && b.is_ascii_digit()))
+            };
+            let valid_key = match key.split_once('@') {
+                Some((tenant, system)) => {
+                    tenant.len() <= 241
+                        && system.len() <= 14
+                        && valid_first(tenant, true)
+                        && valid_first(system, false)
+                        && valid_chars(tenant)
+                        && valid_chars(system)
+                }
+                None => key.len() <= 256 && valid_first(key, false) && valid_chars(key),
+            };
+            if !valid_key
+                || value.is_empty()
+                || value.len() > 256
+                || !value
+                    .bytes()
+                    .all(|b| (0x20..=0x7e).contains(&b) && b != b',' && b != b'=')
+                || value.ends_with(' ')
+                || !keys.insert(key.to_owned())
+                || keys.len() > 32
+            {
+                return None;
+            }
+            members.push(member);
+        }
+    }
+    if members.is_empty() {
+        None
+    } else {
+        Some(members.join(","))
+    }
+}
+
+tokio::task_local! { static EXPORTER: Option<crate::telemetry::Exporter>; }
+
+struct ServerSpan(Option<crate::telemetry::Span>);
+impl Drop for ServerSpan {
+    fn drop(&mut self) {
+        if let Some(span) = self.0.take() {
+            span.end(vec![("outcome", "cancelled".into())], None, true);
+        }
     }
 }
 
@@ -75,11 +155,31 @@ fn new_span() -> String {
 }
 
 pub async fn trace_middleware(
+    axum::extract::State(g): axum::extract::State<Arc<crate::gateway::Gateway>>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let trace = Trace::from_headers(req.headers());
+    let mut trace = Trace::from_headers(req.headers());
+    let exporter = g.telemetry.clone();
+    if trace.parent.is_none()
+        && let Some(exporter) = &exporter
+    {
+        let sample =
+            u64::from_str_radix(&trace.id[..16], 16).unwrap_or(0) as f64 / (u64::MAX as f64);
+        trace.flags = if exporter.ratio >= 1.0 || (exporter.ratio > 0.0 && sample < exporter.ratio)
+        {
+            "01"
+        } else {
+            "00"
+        }
+        .into();
+    }
     let started = Instant::now();
+    let mut server = ServerSpan(
+        exporter
+            .clone()
+            .and_then(|e| crate::telemetry::Span::start(e, trace.clone(), "http.server", 2)),
+    );
     req.headers_mut().insert(
         "traceparent",
         trace
@@ -88,8 +188,19 @@ pub async fn trace_middleware(
             .expect("generated traceparent"),
     );
     req.headers_mut().remove("tracestate");
+    if let Some(state) = &trace.state {
+        req.headers_mut()
+            .insert("tracestate", state.parse().expect("validated tracestate"));
+    }
     tracing::info!(event="trace_request", trace_id=%trace.id, span_id=%trace.span, parent_span_id=trace.parent.as_deref());
-    let mut response = next.run(req).await;
+    let mut response = EXPORTER.scope(exporter, next.run(req)).await;
+    if let Some(span) = server.0.take() {
+        span.end(
+            vec![("status", response.status().as_u16().to_string())],
+            Some(response.status().as_u16()),
+            false,
+        );
+    }
     tracing::info!(event="trace_response_headers_ready", trace_id=%trace.id, span_id=%trace.span,
         parent_span_id=trace.parent.as_deref(), status=response.status().as_u16(),
         duration_ms=started.elapsed().as_millis() as u64);
@@ -106,6 +217,9 @@ pub struct Audit {
     pub route_revision: String,
     attempt_span: Option<String>,
     attempt_started: Option<Instant>,
+    telemetry_span: Option<crate::telemetry::Span>,
+    telemetry_attempt: Option<crate::telemetry::Span>,
+    telemetry: Option<crate::telemetry::Exporter>,
     pub caller: String,
     pub alias: String,
     pub upstream: String,
@@ -144,6 +258,9 @@ impl Audit {
             route_revision: String::new(),
             attempt_span: None,
             attempt_started: None,
+            telemetry_span: None,
+            telemetry_attempt: None,
+            telemetry: None,
             caller: String::new(),
             alias: String::new(),
             upstream: String::new(),
@@ -178,6 +295,10 @@ impl Audit {
     pub fn with_headers(headers: &axum::http::HeaderMap) -> Self {
         let mut audit = Self::new();
         audit.trace = Trace::from_headers(headers);
+        audit.telemetry = EXPORTER.try_with(Clone::clone).ok().flatten();
+        audit.telemetry_span = audit.telemetry.clone().and_then(|e| {
+            crate::telemetry::Span::start(e, audit.trace.clone(), "gateway.request", 1)
+        });
         audit
     }
 
@@ -243,6 +364,15 @@ impl Audit {
         self.dispatch_intent_acknowledged = false;
         self.attempt_span = Some(new_span());
         self.attempt_started = Some(Instant::now());
+        self.telemetry_attempt = self.telemetry.clone().and_then(|e| {
+            crate::telemetry::Span::start(
+                e,
+                self.trace
+                    .child(self.attempt_span.clone().expect("attempt span")),
+                "upstream.attempt",
+                3,
+            )
+        });
         tracing::info!(event="trace_attempt_started", trace_id=%self.trace.id, span_id=self.attempt_span.as_deref(),
             parent_span_id=%self.trace.span, request_id=%self.id, route_revision=%self.route_revision, attempt=self.attempts,
             upstream=%self.upstream, model=%self.model, account=%self.account);
@@ -325,6 +455,22 @@ impl Audit {
     }
 
     fn end_attempt(&mut self, status: u16, outcome: &str) {
+        if let Some(span) = self.telemetry_attempt.take() {
+            span.end(
+                vec![
+                    ("protocol", self.protocol.name().into()),
+                    ("alias", self.alias.clone()),
+                    ("upstream", self.upstream.clone()),
+                    ("model", self.model.clone()),
+                    ("revision", self.route_revision.clone()),
+                    ("attempt", self.attempts.to_string()),
+                    ("status", status.to_string()),
+                    ("outcome", outcome.to_owned()),
+                ],
+                Some(status),
+                outcome == "cancelled",
+            );
+        }
         if let Some(started) = self.attempt_started.take() {
             tracing::info!(event="trace_attempt_completed", trace_id=%self.trace.id,
                 span_id=self.attempt_span.as_deref(), parent_span_id=%self.trace.span, request_id=%self.id,
@@ -333,17 +479,49 @@ impl Audit {
     }
 
     pub fn finish(&mut self, status: u16, outcome: &str) {
-        self.record_completion(status, outcome);
+        if !self.finished {
+            self.record_completion(status, outcome);
+            self.end_telemetry(status, outcome);
+        }
     }
 
     pub async fn finish_durable(&mut self, status: u16, outcome: &str) -> Result<(), ()> {
+        if self.finished {
+            return Ok(());
+        }
         let Some(pending) = self.record_completion(status, outcome) else {
+            self.end_telemetry(status, outcome);
             return Ok(());
         };
-        tokio::time::timeout(std::time::Duration::from_secs(6), pending)
+        let result = tokio::time::timeout(std::time::Duration::from_secs(6), pending)
             .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?
+            .map_err(|_| ())
+            .and_then(|result| result.map_err(|_| ()))
+            .and_then(|result| result);
+        if result.is_ok() {
+            self.end_telemetry(status, outcome);
+        } else {
+            self.end_telemetry(503, "usage_commit_failed");
+        }
+        result
+    }
+
+    fn end_telemetry(&mut self, status: u16, outcome: &str) {
+        if let Some(span) = self.telemetry_span.take() {
+            span.end(
+                vec![
+                    ("protocol", self.protocol.name().into()),
+                    ("alias", self.alias.clone()),
+                    ("upstream", self.upstream.clone()),
+                    ("model", self.model.clone()),
+                    ("revision", self.route_revision.clone()),
+                    ("status", status.to_string()),
+                    ("outcome", outcome.to_owned()),
+                ],
+                Some(status),
+                outcome == "cancelled",
+            );
+        }
     }
 
     fn record_completion(
@@ -487,12 +665,79 @@ impl Audit {
 impl Drop for Audit {
     fn drop(&mut self) {
         self.finish(499, "cancelled");
+        self.end_telemetry(499, "cancelled");
     }
 }
 
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[test]
+    fn tracestate_validates_members_and_preserves_parent() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            "traceparent",
+            "00-12345678901234567890123456789012-1234567890123456-01"
+                .parse()
+                .unwrap(),
+        );
+        h.append(
+            "tracestate",
+            " ,vendor=abc,1tenant@system=opaque value,,"
+                .parse()
+                .unwrap(),
+        );
+        h.append("tracestate", " other=two ".parse().unwrap());
+        let trace = Trace::from_headers(&h);
+        assert_eq!(
+            trace.state.as_deref(),
+            Some("vendor=abc,1tenant@system=opaque value,other=two")
+        );
+        for invalid in [
+            "A=x",
+            "1simple=x",
+            "a@1system=x",
+            "a@b@c=x",
+            "a=",
+            "a=x=y",
+            "a=hi\tthere",
+            "a=1,a=2",
+        ] {
+            h.remove("tracestate");
+            h.insert("tracestate", invalid.parse().unwrap());
+            let trace = Trace::from_headers(&h);
+            assert!(trace.state.is_none(), "{invalid}");
+            assert!(trace.parent.is_some(), "{invalid}");
+        }
+        h.insert(
+            "tracestate",
+            format!(
+                "a={},b={},c={}",
+                "x".repeat(256),
+                "y".repeat(256),
+                "z".repeat(3)
+            )
+            .parse()
+            .unwrap(),
+        );
+        assert!(Trace::from_headers(&h).state.unwrap().len() > 512);
+        h.insert(
+            "tracestate",
+            (0..33)
+                .map(|n| format!("a{n}=v"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .parse()
+                .unwrap(),
+        );
+        assert!(Trace::from_headers(&h).state.is_none());
+        h.insert("traceparent", "invalid".parse().unwrap());
+        h.insert("tracestate", "a=b".parse().unwrap());
+        let trace = Trace::from_headers(&h);
+        assert!(trace.parent.is_none());
+        assert!(trace.state.is_none());
+    }
 
     #[test]
     fn validates_traceparent_and_ignores_invalid_or_duplicate_values() {

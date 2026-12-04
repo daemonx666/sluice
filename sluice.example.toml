@@ -13,3 +13,13 @@ team-a = "SLUICE_PRIMARY_KEY"
 [callers.team-a]
 key_env = "SLUICE_CALLER_KEY"
 models = ["team-chat"]
+# Optional OTLP/HTTP tracing. Enable by uncommenting all of these lines.
+# [telemetry.otlp]
+# endpoint = "https://collector.example.com/v1/traces"
+# service_name = "sluice"
+# root_sample_ratio = 1.0
+# credential_env = "SLUICE_OTLP_AUTHORIZATION"
+# [telemetry.otlp.egress]
+# allowed_hosts = ["collector.example.com"]
+# allow_private = false
+# allow_http = false

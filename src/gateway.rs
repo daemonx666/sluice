@@ -80,6 +80,7 @@ pub struct Gateway {
     pub(crate) cluster: Option<Arc<crate::cluster::Cluster>>,
     pub(crate) client: reqwest::Client,
     pub(crate) egress: Option<crate::egress::Policy>,
+    pub(crate) telemetry: Option<crate::telemetry::Exporter>,
     pub(crate) stripe: Option<crate::stripe::Stripe>,
     pub(crate) oidc: Option<crate::oidc::Oidc>,
     pub(crate) login_attempts: crate::oidc_http::LoginAttempts,
@@ -341,6 +342,7 @@ impl Gateway {
             cluster: None,
             client,
             egress,
+            telemetry: None,
             stripe,
             oidc,
             login_attempts: crate::oidc_http::LoginAttempts::default(),
@@ -1689,6 +1691,9 @@ async fn forward(
                     "application/json"
                 },
             );
+        if let Some(state) = &audit.trace.state {
+            outbound = outbound.header("tracestate", state);
+        }
         if operation == Operation::BedrockInvokeStream {
             outbound = outbound.header("x-amzn-bedrock-accept", "application/json");
         }

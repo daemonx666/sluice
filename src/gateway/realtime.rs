@@ -169,12 +169,14 @@ pub(super) async fn connect_upstream(
                 "upstream_egress_denied",
             )));
         }
-        let Ok(mut request) = g
+        let mut outbound = g
             .client
             .get(endpoint)
-            .header("traceparent", audit.outbound_traceparent())
-            .build()
-        else {
+            .header("traceparent", audit.outbound_traceparent());
+        if let Some(state) = &audit.trace.state {
+            outbound = outbound.header("tracestate", state);
+        }
+        let Ok(mut request) = outbound.build() else {
             return Err(Box::new(reject(
                 &mut audit,
                 StatusCode::BAD_GATEWAY,

@@ -58,6 +58,7 @@ pub async fn connect(
         if name_str == "authorization"
             || name_str == "date"
             || name_str == "traceparent"
+            || name_str == "tracestate"
             || name_str.starts_with("x-amz-")
         {
             request.headers_mut().append(name.clone(), value.clone());

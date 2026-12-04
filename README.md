@@ -172,7 +172,13 @@ max_entry_bytes = 262144
 
 灰度可给现有目标配置 `canary = { percent = 10, teams = ["team-a"], keys = ["caller:legacy"] }`。百分比为 0–100；team 和 key 取并集，均省略时匹配所有调用方。托管 Key 使用其小写 SHA-256 摘要，旧配置 Key 使用 `caller:<调用方名称>`，不填明文 Key。以身份、别名和可选会话标识计算稳定分桶；命中后优先可用灰度目标，再按现有规则回退普通目标。会话在首次选路时绑定，即使首次建连失败也保留绑定；要允许会话在灰度和普通目标之间回退，必须先确认其上下文互通，再为这些目标配置相同 `context_group`。未配置同组时不会跨目标回退。每个别名至少保留一个普通目标；原有会话绑定及 Responses 资源归属优先。灰度规则、目标增删和顺序调整可通过配置管理或 SIGHUP 热更新。状态 API 的 `canaries` 按模型目标顺序显示当前生效规则，`routing_revision` 与该规则来自同一快照；`active_revision` 是配置管理的运行版本 SHA-256，若状态读取时发生并发更新，两者可能短暂不同。多节点应分别应用并检查版本一致。
 
-网关接受 W3C `traceparent` 版本 `00`，无效或重复的值会开启新链路。响应的 `X-Trace-Id` 可用于关联结构化日志。HTTP 和 WebSocket 上游请求传递各次尝试独立的 `traceparent`，日志记录准入、候选、尝试和完成的状态、耗时及路由版本。本批追踪输出为结构化日志，跨服务上下文使用 `traceparent`。流式及 WebSocket 的完整生命周期以请求完成事件为准，调用方和上游账号使用配置标识关联。
+网关接受 W3C `traceparent` 版本 `00`，无效或重复的值会开启新链路。有效父上下文的 `tracestate` 按 W3C 校验并按原顺序传播；无效状态不影响有效父上下文。响应的 `X-Trace-Id` 可用于关联结构化日志。HTTP 和 WebSocket 上游请求传递各次尝试独立的 `traceparent`。流式及 WebSocket 的完整生命周期以请求完成事件为准。
+
+可选配置 `[telemetry.otlp]` 启用 OTLP/HTTP JSON trace 导出，默认不启用，无需 Collector。`endpoint` 是完整的 HTTP(S) trace 接收地址，按配置原样发送；常见路径为 `/v1/traces`，也支持自定义路径。独立的 `[telemetry.otlp.egress]` 使用与上游相同的主机、DNS、私网、HTTP 和代理策略。`credential_env` 可指定保存完整 Authorization 值的环境变量。配置变更需要重启。已有父链路的采样位会被保留，新链路按 `root_sample_ratio` 独立采样；关闭导出时新链路继续使用 `00`。采样算法不保证与其他 SDK 对同一 trace ID 的决策一致。
+
+OTLP 配置代理时必须显式设置 `allow_private = true`：代理解析目标域名，部署方须使用受信代理并由代理执行目标地址访问策略；网关仍检查目标主机白名单和代理配置。
+
+入口 SERVER span 在响应头或 WebSocket 握手响应就绪时结束；其 INTERNAL 子 span 覆盖请求、流或 WebSocket 的完整生命周期，包括需要等待的账本提交，每次上游尝试是独立的 CLIENT 子 span。导出仅包含协议、别名、上游、模型、版本、尝试、状态和结果等有限属性，不包含请求内容、认证或完整地址。队列容量 1024、批次最大 64，刷新间隔 500 毫秒。单次 HTTP 超时 3 秒，每批最多尝试 3 次且总预算 5 秒；`Retry-After` 超出剩余预算时停止重试。部分接收和非法响应不整批重发，响应正文上限 4 MiB。Collector 离线不阻塞请求；关闭时最多等待 6 秒清空队列，未确认的剩余 span 计为丢弃。`/admin/v1/metrics` 提供队列和导出事件指标。`tracestate` 支持超过 512 字节的合法状态，限制为最多 32 项及每项的 W3C 长度上限。
 
 ## 上游账号管理与探测
 

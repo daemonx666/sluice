@@ -27,6 +27,7 @@ class ResponsesWS(LocalRedis, unittest.IsolatedAsyncioTestCase):
             self.start_redis()
         self.handshakes = []
         self.traceparents = []
+        self.tracestates = []
         self.frames = []
         self.http_calls = []
         self.accepted = asyncio.Queue()
@@ -95,6 +96,9 @@ redacted_literals = ["secret-ws-example"]
         if self._testMethodName.startswith("test_event_mode_redis_"):
             with path.open("a") as config:
                 config.write('\n[distributed_traffic]\nurl_env = "TEST_WS_REDIS"\nnamespace = "ws-events"\n')
+        if hasattr(self, "telemetry_config"):
+            with path.open("a") as config:
+                config.write(self.telemetry_config)
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), RESPONSES_WS_ACCOUNT=ACCOUNT,
@@ -182,6 +186,7 @@ redacted_literals = ["secret-ws-example"]
 
     async def provider(self, ws):
         self.traceparents.append(ws.request.headers.get("traceparent"))
+        self.tracestates.append(ws.request.headers.get("tracestate"))
         self.handshakes.append((ws.request.path, ws.request.headers.get("Authorization")))
         await self.accepted.put(True)
         try:

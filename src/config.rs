@@ -31,6 +31,7 @@ pub struct Config {
     pub gemini_cache: Option<crate::response_store::ResponseStoreConfig>,
     pub distributed_traffic: Option<crate::distributed_traffic::DistributedConfig>,
     pub egress: Option<crate::egress::Config>,
+    pub telemetry: Option<crate::telemetry::Config>,
     #[serde(default)]
     pub extensions: bool,
     #[serde(default)]
@@ -130,6 +131,7 @@ impl Config {
             && self.gemini_cache == other.gemini_cache
             && self.distributed_traffic == other.distributed_traffic
             && self.egress == other.egress
+            && self.telemetry == other.telemetry
             && self.extensions == other.extensions
             && self.deployments == other.deployments
             && self.deployment_jobs == other.deployment_jobs
@@ -180,6 +182,9 @@ impl Config {
     }
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.validate(&has_secret)?;
+        }
         self.traffic.validate(self)?;
         self.network.validate(self)?;
         crate::portal_http::Announcement::validate_all(&self.portal_announcements, |caller| {

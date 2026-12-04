@@ -26,6 +26,7 @@ class RealtimeWS(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.handshakes = []
         self.traceparents = []
+        self.tracestates = []
         self.frames = []
         self.accepted = asyncio.Queue()
         self.received = asyncio.Queue()
@@ -109,6 +110,9 @@ protocols = ["realtime"]
 blocked_literals = ["blocked-ws-example"]
 redacted_literals = ["secret-ws-example"]
 ''')
+        if hasattr(self, "telemetry_config"):
+            with path.open("a") as config:
+                config.write(self.telemetry_config)
         self.log = open(Path(self.temp.name) / "gateway.log", "w+")
         self.addCleanup(self.log.close)
         env = dict(os.environ, SLUICE_CONFIG=str(path), REALTIME_ACCOUNT=ACCOUNT, REALTIME_CALLER=CALLER, REALTIME_OTHER=OTHER, REALTIME_BUDGET=BUDGET)
@@ -151,6 +155,7 @@ redacted_literals = ["secret-ws-example"]
         path = ws.request.path
         auth = ws.request.headers.get("Authorization")
         self.traceparents.append(ws.request.headers.get("traceparent"))
+        self.tracestates.append(ws.request.headers.get("tracestate"))
         self.handshakes.append((path, auth))
         await self.accepted.put((path, auth))
         model = parse_qs(urlsplit(path).query).get("model", [""])[0]

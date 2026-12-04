@@ -55,6 +55,7 @@ mod stripe_http;
 mod subscription_http;
 mod system_one;
 mod team_members_http;
+mod telemetry;
 mod traffic;
 mod usage_http;
 mod usage_store;
@@ -100,6 +101,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         gateway::Gateway::new(config).map_err(|error| error.to_string())
     })
     .await??;
+    gateway.telemetry = gateway
+        .config
+        .telemetry
+        .as_ref()
+        .and_then(|config| config.otlp.as_ref())
+        .map(telemetry::Exporter::start)
+        .transpose()?;
     gateway
         .routing
         .set_initial_revision(admin_state::revision(source.as_bytes()));
@@ -127,6 +135,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let usage = state.usage.clone();
     let distributed = state.distributed_traffic.clone();
     let realtime_tasks = state.realtime_tasks.clone();
+    let telemetry = state.telemetry.clone();
     let realtime_shutdown = state.realtime_cancel.clone();
     let heartbeat = state
         .cluster
@@ -329,7 +338,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Arc::clone(&state),
             network::middleware,
         ))
-        .layer(axum::middleware::from_fn(audit::trace_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            audit::trace_middleware,
+        ))
         .with_state(state);
     axum::serve(
         listener,
@@ -349,6 +361,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         worker.await?;
     }
     realtime_tasks.wait().await;
+    if let Some(telemetry) = telemetry {
+        telemetry.shutdown().await;
+    }
     if let Some(heartbeat) = heartbeat {
         let _ = heartbeat.await;
     }
