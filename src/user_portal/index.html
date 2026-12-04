@@ -130,6 +130,21 @@
             <p id="passkeys-empty" class="muted" hidden>尚未添加 Passkey</p>
           </div>
         </section>
+        <section id="team-manage" class="security" aria-labelledby="manage-title" hidden>
+          <h3 id="manage-title">团队成员</h3>
+          <p class="muted">经理可以创建本团队成员、签发邀请和撤销普通成员。</p>
+          <form id="manage-create">
+            <label for="manage-member">新成员 ID</label>
+            <input id="manage-member" name="member" required maxlength="128" pattern="[A-Za-z0-9._\-]+" autocomplete="off" autocapitalize="none" spellcheck="false">
+            <button type="submit">创建成员</button>
+          </form>
+          <div id="manage-invite" class="secret-panel" hidden>
+            <p id="manage-invite-label"></p>
+            <pre id="manage-invite-value" tabindex="0"></pre>
+            <button id="manage-invite-hide" type="button">已保存</button>
+          </div>
+          <ul id="manage-list" class="key-list"></ul>
+        </section>
         <form id="key-create" method="post" action="/v1/auth/keys" aria-labelledby="key-title">
           <h3 id="key-title">创建 API Key</h3>
           <label for="key-caller">调用方</label>
@@ -233,5 +248,13 @@
       </div>
     </div>
   </main>
+  <dialog id="manage-confirm" aria-labelledby="manage-confirm-title">
+    <h2 id="manage-confirm-title">撤销成员？</h2>
+    <p id="manage-confirm-detail"></p>
+    <form method="dialog" class="actions">
+      <button value="cancel" autofocus>取消</button>
+      <button value="confirm" class="primary">撤销</button>
+    </form>
+  </dialog>
 </body>
 </html>

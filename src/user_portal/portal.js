@@ -412,9 +412,12 @@ const TEAM_ERRORS = {
   identity_login_unavailable: "登录服务暂时不可用，请稍后重试。",
   recent_authentication_required: "请先重新验证身份，验证后 5 分钟内有效。",
   identity_factor_required: "至少需要保留一种验证方式。",
-  identity_conflict: "该成员已设置本地登录。",
+  identity_conflict: "状态冲突：成员已存在、已撤销或已设置登录方式。",
   invalid_password: "密码需要 12 到 1024 个字节。",
   invalid_login_origin: "请求来源无效，请在门户页面中操作。",
+  insufficient_team_role: "只有团队经理可以管理成员。",
+  identity_not_found: "成员不存在或不属于本团队。",
+  invalid_identity: "成员 ID 只能使用字母、数字、点、下划线和连字符。",
 };
 
 async function teamApi(path, { method = "GET", body } = {}) {
@@ -446,6 +449,9 @@ function clearTeam() {
   byId("passkey-list").replaceChildren();
   byId("local-factors").hidden = true;
   byId("oidc-security").hidden = true;
+  byId("team-manage").hidden = true;
+  byId("manage-list").replaceChildren();
+  hideInvite();
   byId("team-session").hidden = true;
   byId("key-list").replaceChildren();
   byId("key-caller").replaceChildren();
@@ -498,6 +504,7 @@ async function loadTeamSession() {
     text("team-identity", info.team + " · " + info.member);
     void loadTeamKeys(epoch);
     if (localEnabled) void loadFactors(epoch);
+    if (info.role === "manager") void loadMembers(epoch);
   } catch (error) {
     if (epoch !== teamEpoch) return;
     clearTeam();
@@ -897,3 +904,80 @@ void (async () => {
   }
   await loadTeamSession();
 })();
+
+// Team managers administer ordinary members of their own team only; the
+// server scopes every call to the session's team and re-checks the role.
+let manageTarget = null;
+const memberPath = (member) => "/v1/auth/team/members/" + encodeURIComponent(member);
+
+function hideInvite() {
+  text("manage-invite-label", "");
+  text("manage-invite-value", "");
+  byId("manage-invite").hidden = true;
+}
+
+async function loadMembers(epoch) {
+  try {
+    const result = await (await teamApi("/v1/auth/team/members")).json();
+    if (!teamActive || epoch !== teamEpoch) return;
+    byId("team-manage").hidden = false;
+    const rows = result.data.map((member) => {
+      const row = element("li");
+      const status = member.revoked_at ? "已撤销" : member.role === "manager" ? "经理" : "成员";
+      row.append(element("span", member.id + " · " + status));
+      if (!member.revoked_at && member.role !== "manager") {
+        const actions = element("div", undefined, "actions");
+        const invite = element("button", "签发邀请");
+        invite.type = "button";
+        invite.setAttribute("aria-label", "为 " + member.id + " 签发邀请");
+        invite.addEventListener("click", () => void runLocal(invite, async () => {
+          const issued = await (await teamApi(memberPath(member.id) + "/invitation", { method: "POST" })).json();
+          text("manage-invite-label", "成员 " + member.id + " 的邀请码，24 小时内有效，只显示一次。");
+          text("manage-invite-value", issued.invitation);
+          byId("manage-invite").hidden = false;
+          byId("manage-invite-value").focus();
+        }));
+        const revoke = element("button", "撤销");
+        revoke.type = "button";
+        revoke.setAttribute("aria-label", "撤销成员 " + member.id);
+        revoke.addEventListener("click", () => {
+          manageTarget = { id: member.id, button: revoke };
+          text("manage-confirm-detail", "成员 " + member.id + " 的会话和调用方 Key 将立即失效，撤销不能恢复。");
+          byId("manage-confirm").returnValue = "";
+          byId("manage-confirm").showModal();
+        });
+        actions.append(invite, revoke);
+        row.append(actions);
+      }
+      return row;
+    });
+    byId("manage-list").replaceChildren(...rows);
+  } catch (error) {
+    if (!teamActive || epoch !== teamEpoch) return;
+    byId("team-manage").hidden = true;
+    if (error.status !== 403) text("team-result", error.message);
+  }
+}
+
+byId("manage-create").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void runLocal(event.submitter, async () => {
+    const id = byId("manage-member").value.trim();
+    await teamApi(memberPath(id), { method: "PUT" });
+    event.target.reset();
+    await loadMembers(teamEpoch);
+    text("team-result", "成员 " + id + " 已创建。");
+  });
+});
+byId("manage-invite-hide").addEventListener("click", hideInvite);
+byId("manage-confirm").addEventListener("close", () => {
+  const target = manageTarget;
+  manageTarget = null;
+  if (byId("manage-confirm").returnValue !== "confirm" || !target) return;
+  void runLocal(target.button, async () => {
+    await teamApi(memberPath(target.id) + "/revoke", { method: "POST" });
+    hideInvite();
+    await loadMembers(teamEpoch);
+    text("team-result", "成员 " + target.id + " 已撤销。");
+  });
+});

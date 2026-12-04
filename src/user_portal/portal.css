@@ -192,6 +192,10 @@ form.paper button[type="submit"] { justify-self: start; }
 #local-mfa, .security { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
 #local-mfa > button { margin-block: .4rem; }
 .security h4 { margin-block: 1rem .2rem; }
+#manage-list li span { overflow-wrap: anywhere; }
+#manage-confirm { width: min(100% - 2rem, 28rem); border: 1px solid var(--line); border-radius: .45rem; padding: 1.25rem; color: inherit; background: var(--paper, Canvas); }
+#manage-confirm::backdrop { background: rgb(0 0 0 / 55%); }
+#manage-confirm .actions { justify-content: end; margin-top: 1rem; }
 /* One-time secrets share the API key panel so they read as "save this now". */
 .secret-panel { border: 1px solid var(--accent); padding: 1rem; margin-block: 1rem; overflow-wrap: anywhere; }
 .secret-panel p { margin-block: 0 .5rem; }

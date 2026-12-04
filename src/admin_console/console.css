@@ -56,12 +56,25 @@ table { border-collapse: separate; border-spacing: 0; width: 100%; text-align: s
 thead { position: sticky; inset-block-start: 0; z-index: 1; }
 th, td { padding: .65rem .78rem; text-align: start; vertical-align: top; border-bottom: 1px solid var(--line); }
 thead th { color: var(--dim); background: var(--depth); white-space: nowrap; font-size: .8125rem; }
-tbody th { position: sticky; inset-inline-start: 0; background: var(--surface); font-weight: 650; }
+tbody th { position: sticky; inset-inline-start: 0; background: var(--surface); font-weight: 650; overflow-wrap: anywhere; max-width: min(18rem, 45vw); }
 tbody tr:last-child > * { border-bottom: 0; }
 td { min-width: 5rem; max-width: 40rem; overflow-wrap: anywhere; }
 td.warn { color: var(--warn); }
 .form-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) auto; align-items: end; gap: .55rem; max-width: 48rem; }
 #usage-table, .config-actions { margin-block-start: .6rem; }
+.form-row.compact { grid-template-columns: minmax(0, 1fr) auto; max-width: 32rem; }
+#team-form, #member-form, #binding-form { margin-block-end: .9rem; }
+h3 { margin: 1.6rem 0 .6rem; font-size: 1.05rem; letter-spacing: -.01em; }
+.team-detail { margin-block-start: 1.5rem; border-top: 1px solid var(--line); }
+.row-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.row-actions button { min-height: 2.25rem; padding: .25rem .6rem; font-size: .875rem; }
+.one-time { margin-block-start: 1rem; border: 1px solid var(--accent); border-radius: .35rem; padding: 1rem; background: var(--depth); }
+.one-time pre { margin: .6rem 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; font: .875rem/1.6 "IBM Plex Mono", Menlo, monospace; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .6rem 1rem; margin: 0 0 .5rem; }
+.facts div { border-inline-start: 2px solid var(--line); padding-inline-start: .7rem; }
+.facts dt { color: var(--dim); font-size: .8125rem; }
+.facts dd { margin: 0; font-weight: 650; overflow-wrap: anywhere; }
+.note { font-size: .8125rem; }
 [role="status"]:empty { display: none; }
 dialog { width: min(100% - 2rem, 30rem); border: 1px solid var(--line); border-radius: .4rem; padding: 1.5rem; color: var(--text); background: var(--surface); }
 dialog:modal { overscroll-behavior: contain; }

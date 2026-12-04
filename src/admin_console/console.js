@@ -22,26 +22,113 @@ const errors = {
   revision_conflict: "配置版本已变更，请刷新状态后重新预览。",
   restart_required: "此配置需要重启才能生效。",
   invalid_usage_query: "查询条件无效。",
+  insufficient_admin_scope: "当前管理 Key 没有这项写入范围。",
+  identity_not_found: "团队或成员不存在。",
+  identity_conflict: "状态冲突：对象已存在、已绑定或已撤销。",
+  invalid_identity: "标识无效，只能使用字母、数字、点、下划线和连字符。",
+  identity_unavailable: "身份存储暂时不可用，请稍后重试。",
+  identity_login_disabled: "未启用对应的登录方式。",
 };
 
-async function api(path, { body, current = session } = {}) {
+// Mirrors the server's write-scope map so the console can explain disabled
+// actions; the server still enforces every write and answers 403 on mismatch.
+const WRITE_SCOPES = {
+  preview: "configuration",
+  cluster_desired_revision: "configuration",
+  // Raw TOML apply, staging and rollback need an operator without write_scopes.
+  apply: null,
+  stage: null,
+  rollback: null,
+  identity_team_create: "identity_teams",
+  identity_team_revoke: "identity_teams",
+  identity_member_create: "identity_members",
+  identity_member_revoke: "identity_members",
+  identity_key_bind: "identity_keys",
+  identity_key_revoke: "identity_keys",
+  identity_invitation_issue: "identity_invitations",
+  identity_team_role_set: "identity_roles",
+  identity_recovery_issue: "identity_recovery",
+};
+let selectedTeam = null;
+let identitySequence = 0;
+let teamSequence = 0;
+let identityBusy = false;
+
+async function api(path, { body, method, current = session } = {}) {
   const headers = { Authorization: `Bearer ${current.key}` };
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch(`/admin/v1/${path}`, {
     headers,
-    method: body ? "POST" : "GET",
+    method: method || (body ? "POST" : "GET"),
     body: body ? JSON.stringify(body) : undefined,
     cache: "no-store",
     redirect: "error",
     signal: current.controller.signal,
   });
-  const result = await response.json();
+  const result = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
     const suffix = response.headers.get("x-request-id");
-    const message = errors[result.error?.code] || `请求失败（${response.status}）。`;
-    throw new Error(suffix ? `${message} 请求 ID ${suffix}` : message);
+    const message = errors[result?.error?.code] || `请求失败（${response.status}）。`;
+    const error = new Error(suffix ? `${message} 请求 ID ${suffix}` : message);
+    error.status = response.status;
+    error.code = result?.error?.code;
+    throw error;
   }
   return result;
+}
+
+function canWrite(action) {
+  if (snapshot?.admin.role !== "operator") return false;
+  const scopes = snapshot.admin.write_scopes;
+  if (!scopes) return true;
+  const scope = WRITE_SCOPES[action];
+  return Boolean(scope) && (scopes.includes(scope) || (scope.startsWith("identity_") && scopes.includes("identity")));
+}
+
+function scopeText(admin) {
+  if (admin.role !== "operator") return "只读管理员";
+  if (!admin.write_scopes) return "写入范围：全部";
+  return admin.write_scopes.length ? `写入范围：${admin.write_scopes.join("、")}` : "写入范围：无（只读）";
+}
+
+function applyScopes() {
+  for (const element of document.querySelectorAll("[data-scope]")) {
+    const allowed = canWrite(element.dataset.scope);
+    const form = element.closest("form");
+    if (form) {
+      form.hidden = !allowed || form.dataset.locked === "1";
+      element.disabled = identityBusy;
+    } else {
+      element.hidden = snapshot?.admin.role !== "operator";
+      element.disabled = !allowed || identityBusy;
+      element.title = allowed ? "" : "当前管理 Key 没有这项写入范围";
+    }
+  }
+}
+
+function table(selector, data, build, columns) {
+  const body = document.querySelector(`${selector} tbody`);
+  const fragment = document.createDocumentFragment();
+  for (const entry of data) {
+    const row = document.createElement("tr");
+    build(entry).forEach((value, index) => {
+      const cell = document.createElement(index === 0 ? "th" : "td");
+      if (index === 0) cell.scope = "row";
+      if (value instanceof Node) cell.append(value);
+      else cell.textContent = display(value);
+      row.append(cell);
+    });
+    fragment.append(row);
+  }
+  if (!data.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = columns;
+    cell.textContent = "暂无记录";
+    row.append(cell);
+    fragment.append(row);
+  }
+  body.replaceChildren(fragment);
 }
 
 function rows(selector, data, values, columns) {
@@ -110,6 +197,7 @@ function render(data) {
   if (snapshot?.revision !== data.revision) setPreview(null);
   snapshot = data;
   text("identity", `${data.admin.id} · ${data.admin.role}`);
+  text("admin-scopes", scopeText(data.admin));
   text("revision", data.active_revision);
   text("staged-revision", data.config_pending ? data.revision : "");
   show("config-pending", data.config_pending);
@@ -134,13 +222,18 @@ function render(data) {
   select.replaceChildren(...data.callers.map((caller) => new Option(caller.id, caller.id)));
   if (data.callers.some((caller) => caller.id === selected)) select.value = selected;
   byId("usage-query").disabled = !data.callers.length;
-  const operator = data.admin.role === "operator";
   show("cluster", data.cluster_enabled === true);
   show("cluster-link", data.cluster_enabled === true);
-  show("cluster-publish-actions", operator && data.cluster_enabled === true);
+  show("cluster-publish-actions", canWrite("cluster_desired_revision") && data.cluster_enabled === true);
   if (data.cluster_enabled === true) void updateCluster(session);
-  show("configuration", operator);
-  show("config-link", operator);
+  show("configuration", canWrite("preview"));
+  show("config-link", canWrite("preview"));
+  show("config-apply", canWrite("apply"));
+  show("config-rollback", canWrite("rollback"));
+  renderRuntime(data);
+  applyScopes();
+  void loadIdentity(session);
+  void loadDeployments(session);
 }
 
 function clearUsage() {
@@ -182,9 +275,18 @@ byId("signout").addEventListener("click", () => {
   byId("config-form").reset();
   byId("usage-form").reset();
   byId("usage-caller").replaceChildren();
-  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody", "#cluster tbody", "#model-discovery tbody"]) {
+  for (const selector of ["#accounts tbody", "#models tbody", "#callers tbody", "#cluster tbody", "#model-discovery tbody",
+    "#teams tbody", "#members tbody", "#canaries tbody", "#runtime-stats tbody", "#deployments tbody"]) {
     document.querySelector(selector).replaceChildren();
   }
+  selectedTeam = null;
+  identitySequence++;
+  teamSequence++;
+  closeOneTime();
+  for (const form of ["team-form", "member-form", "binding-form"]) byId(form).reset();
+  byId("runtime-summary").replaceChildren();
+  for (const id of ["identity-admin", "identity-link", "team-detail", "deployments", "deployments-link"]) show(id, false);
+  for (const id of ["admin-scopes", "identity-result", "member-result", "team-detail-title"]) text(id, "");
   show("config-pending", false);
   for (const id of ["identity", "revision", "staged-revision", "summary", "config-result", "login-result", "notice", "cluster-result", "cluster-publish-result"]) text(id, "");
   clearUsage();
@@ -338,9 +440,299 @@ dialog.addEventListener("close", () => {
   const candidate = pending;
   pending = null;
   if (dialog.returnValue !== "confirm" || !candidate || !session) return;
-  if (candidate.action === "publish") {
+  if (candidate.run) {
+    void candidate.run();
+  } else if (candidate.action === "publish") {
     void publishRevision(candidate.body);
   } else {
     void change(candidate.action, candidate.body);
   }
 });
+
+const enc = encodeURIComponent;
+
+function confirmAction(title, detail, run) {
+  pending = { run };
+  text("confirm-title", title);
+  text("confirm-detail", detail);
+  dialog.returnValue = "";
+  dialog.showModal();
+}
+
+function button(label, scope, handler, name) {
+  const element = document.createElement("button");
+  element.type = "button";
+  element.textContent = label;
+  if (scope) element.dataset.scope = scope;
+  if (name) element.setAttribute("aria-label", name);
+  element.addEventListener("click", handler);
+  return element;
+}
+
+function group(...children) {
+  const wrap = document.createElement("div");
+  wrap.className = "row-actions";
+  wrap.append(...children.filter(Boolean));
+  return wrap;
+}
+
+const state = (record) => record.revoked_at ? "已撤销" : "有效";
+
+function oneTime(label, value) {
+  text("one-time-label", label);
+  text("one-time-value", value);
+  show("one-time", true);
+  byId("one-time-value").focus();
+}
+
+function closeOneTime() {
+  text("one-time-label", "");
+  text("one-time-value", "");
+  show("one-time", false);
+}
+
+// Writes report next to the table that triggered them and move focus there,
+// because the triggering row is rebuilt from the server's answer.
+async function identityWrite(path, method, body, success, { target = "identity-result", messages = {} } = {}) {
+  const current = session;
+  if (identityBusy) {
+    text(target, "上一个操作仍在处理，请稍候。");
+    return null;
+  }
+  identityBusy = true;
+  applyScopes();
+  text(target, "正在处理…");
+  let outcome = null;
+  try {
+    const result = await api(path, { current, method, body });
+    if (current !== session) return null;
+    text(target, success);
+    outcome = result ?? true;
+  } catch (error) {
+    if (current === session) text(target, messages[error.code] || error.message);
+  } finally {
+    identityBusy = false;
+    if (current === session) {
+      await loadIdentity(current);
+      applyScopes();
+      byId(target).focus();
+    }
+  }
+  return outcome;
+}
+
+async function loadIdentity(current) {
+  const sequence = ++identitySequence;
+  try {
+    const result = await api("identity/teams", { current });
+    if (current !== session || sequence !== identitySequence) return;
+    show("identity-admin", true);
+    show("identity-link", true);
+    table("#teams", result.data, (team) => [
+      team.id, state(team), team.member_count, team.key_count,
+      group(
+        button("查看成员", null, () => void loadTeam(session, team.id, true), `查看成员 ${team.id}`),
+        team.revoked_at ? null : button("撤销", "identity_team_revoke", () => confirmAction(
+          "撤销团队？", `团队 ${team.id} 的成员、会话和调用方 Key 将立即失效，撤销不能恢复。`,
+          async () => { if (await identityWrite(`identity/teams/${enc(team.id)}/revoke`, "POST", null, `团队 ${team.id} 已撤销。`)) closeOneTime(); },
+        ), `撤销团队 ${team.id}`),
+      ),
+    ], 5);
+    if (selectedTeam) await loadTeam(current, selectedTeam, false);
+    applyScopes();
+  } catch (error) {
+    if (current !== session || sequence !== identitySequence) return;
+    const enabled = error.status !== 404;
+    show("identity-admin", enabled);
+    show("identity-link", enabled);
+    applyScopes();
+    if (enabled) text("identity-result", error.message);
+  }
+}
+
+function keyCell(team, member, locked) {
+  const list = document.createElement("div");
+  list.className = "row-actions";
+  for (const key of member.keys) {
+    const label = document.createElement("span");
+    label.textContent = `${key.caller}（${state(key)}）`;
+    list.append(label);
+    if (!key.revoked_at && !locked) {
+      list.append(button("撤销", "identity_key_revoke", () => confirmAction(
+        "撤销调用方 Key 归属？", `调用方 ${key.caller} 的 Key 将无法再发起请求，撤销不能恢复。`,
+        () => identityWrite(`identity/teams/${enc(team)}/members/${enc(member.id)}/keys/${enc(key.caller)}/revoke`, "POST", null,
+          `调用方 ${key.caller} 已撤销。`, { target: "member-result" }),
+      ), `撤销调用方 ${key.caller}`));
+    }
+  }
+  return member.keys.length ? list : "—";
+}
+
+function memberActions(team, member, locked) {
+  if (member.revoked_at || locked) return "—";
+  const path = `identity/teams/${enc(team)}/members/${enc(member.id)}`;
+  const next = member.role === "manager" ? "member" : "manager";
+  const label = next === "manager" ? "设为经理" : "取消经理";
+  const near = { target: "member-result" };
+  return group(
+    button(label, "identity_team_role_set",
+      () => void identityWrite(`${path}/role`, "PUT", { role: next }, `成员 ${member.id} 角色已更新。`, near), `${label} ${member.id}`),
+    button("签发邀请", "identity_invitation_issue", async () => {
+      const result = await identityWrite(`${path}/invitation`, "POST", null, `已为 ${member.id} 签发邀请。`, near);
+      if (result) oneTime(`成员 ${member.id} 的邀请码，24 小时内有效，只显示一次。`, result.invitation);
+    }, `为成员 ${member.id} 签发邀请`),
+    button("恢复令牌", "identity_recovery_issue", () => confirmAction(
+      "签发恢复令牌？", `请先线下核验 ${member.id} 的身份。成员用令牌重设密码后，其旧会话、验证器、Passkey 和恢复码都会清除。`,
+      async () => {
+        const result = await identityWrite(`${path}/recovery`, "POST", null, `已为 ${member.id} 签发恢复令牌。`, {
+          ...near, messages: { identity_not_found: `成员 ${member.id} 尚无本地登录凭据，无需恢复令牌。` },
+        });
+        if (result) oneTime(`成员 ${member.id} 的恢复令牌，15 分钟内有效，只显示一次。`, result.recovery_token);
+      },
+    ), `为成员 ${member.id} 签发恢复令牌`),
+    button("撤销", "identity_member_revoke", () => confirmAction(
+      "撤销成员？", `成员 ${member.id} 的会话和调用方 Key 将立即失效，撤销不能恢复。`,
+      async () => { if (await identityWrite(`${path}/revoke`, "POST", null, `成员 ${member.id} 已撤销。`, near)) closeOneTime(); },
+    ), `撤销成员 ${member.id}`),
+  );
+}
+
+async function loadTeam(current, team, focus) {
+  const sequence = ++teamSequence;
+  if (team !== selectedTeam) closeOneTime();
+  try {
+    const detail = await api(`identity/teams/${enc(team)}`, { current });
+    if (current !== session || sequence !== teamSequence) return;
+    selectedTeam = team;
+    show("team-detail", true);
+    text("team-detail-title", `团队 ${detail.id}${detail.revoked_at ? "（已撤销）" : ""}`);
+    const active = detail.members.filter((member) => !member.revoked_at);
+    byId("member-form").dataset.locked = detail.revoked_at ? "1" : "";
+    byId("binding-form").dataset.locked = detail.revoked_at || !active.length ? "1" : "";
+    const keep = (id, values) => {
+      const select = byId(id);
+      const previous = select.value;
+      select.replaceChildren(...values.map((value) => new Option(value, value)));
+      if (values.includes(previous)) select.value = previous;
+    };
+    keep("binding-member", active.map((member) => member.id));
+    keep("binding-caller", snapshot.callers.map((caller) => caller.id));
+    const locked = Boolean(detail.revoked_at);
+    table("#members", detail.members, (member) => [
+      member.id, member.role === "manager" ? "经理" : "成员", state(member),
+      keyCell(detail.id, member, locked), memberActions(detail.id, member, locked),
+    ], 5);
+    applyScopes();
+    if (focus) byId("team-detail-title").focus();
+  } catch (error) {
+    if (current === session && sequence === teamSequence) text("identity-result", error.message);
+  }
+}
+
+byId("team-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const id = byId("team-new").value.trim();
+  if (await identityWrite(`identity/teams/${enc(id)}`, "PUT", null, `团队 ${id} 已创建。`)) {
+    byId("team-form").reset();
+    selectedTeam = id;
+    await loadIdentity(session);
+  }
+});
+
+byId("member-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!selectedTeam) return;
+  const id = byId("member-new").value.trim();
+  if (await identityWrite(`identity/teams/${enc(selectedTeam)}/members/${enc(id)}`, "PUT", null, `成员 ${id} 已创建。`, { target: "member-result" })) {
+    byId("member-form").reset();
+  }
+});
+
+byId("binding-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!selectedTeam) return;
+  const member = byId("binding-member").value;
+  const caller = byId("binding-caller").value;
+  await identityWrite(`identity/teams/${enc(selectedTeam)}/members/${enc(member)}/keys/${enc(caller)}`, "PUT", null,
+    `调用方 ${caller} 已绑定到 ${member}。`, { target: "member-result" });
+});
+
+byId("one-time-close").addEventListener("click", closeOneTime);
+byId("one-time-copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(byId("one-time-value").textContent);
+    text("identity-result", "已复制到剪贴板。");
+  } catch {
+    text("identity-result", "无法访问剪贴板，请手动选择并复制。");
+  }
+});
+
+const CACHE_LABELS = {
+  entries: "条目", bytes: "字节", pending_entries: "待提交条目", pending_bytes: "待提交字节",
+  hits: "命中", misses: "未命中", evictions: "淘汰",
+};
+
+function flatten(value, prefix = "", out = []) {
+  if (value === null || value === undefined) return out;
+  if (Array.isArray(value)) {
+    out.push([prefix, value.length ? value.map((item) => typeof item === "object" ? JSON.stringify(item) : item).join("、") : "—"]);
+  } else if (typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) flatten(item, prefix ? `${prefix}.${key}` : key, out);
+  } else {
+    out.push([prefix, value]);
+  }
+  return out;
+}
+
+function renderRuntime(data) {
+  const facts = [
+    ["路由与目录版本", data.routing_revision],
+    ["存活目录代数", `${data.catalog_live_generations} / ${data.catalog_max_generations}`],
+    ["运行配置版本", data.active_revision],
+    ["集群协调", data.cluster_enabled ? "已启用" : "未启用"],
+    ["读取时间", new Intl.DateTimeFormat(document.documentElement.lang, { dateStyle: "short", timeStyle: "medium" }).format(Date.now())],
+  ];
+  byId("runtime-summary").replaceChildren(...facts.map(([term, value]) => {
+    const item = document.createElement("div");
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = term;
+    dd.textContent = display(value);
+    item.append(dt, dd);
+    return item;
+  }));
+  const canaries = [];
+  for (const [alias, rules] of Object.entries(data.canaries || {})) {
+    const targets = data.models.find((model) => model.alias === alias)?.targets || [];
+    rules.forEach((rule, index) => {
+      if (!rule) return;
+      const target = targets[index];
+      canaries.push([alias, target ? `${target.upstream} / ${target.model}` : "—",
+        flatten(rule).map(([key, value]) => `${key}=${value}`).join("；")]);
+    });
+  }
+  rows("#canaries", canaries, (row) => row, 3);
+  const stats = [];
+  for (const [key, value] of flatten(data.response_cache)) stats.push(["精确响应缓存", CACHE_LABELS[key] || key, value]);
+  for (const [key, value] of flatten(data.scheduler)) stats.push(["自适应调度", key, value]);
+  for (const [key, value] of flatten(data.websocket_lifecycle)) stats.push(["WebSocket 生命周期", key, value]);
+  if (!data.response_cache) stats.push(["精确响应缓存", "状态", "未启用"]);
+  const shown = stats.slice(0, 300);
+  if (stats.length > shown.length) shown.push(["—", "其余项目", `${stats.length - shown.length} 项未显示`]);
+  rows("#runtime-stats", shown, (row) => row, 3);
+}
+
+async function loadDeployments(current) {
+  try {
+    const result = await api("model-deployments", { current });
+    if (current !== session) return;
+    const visible = result.data.length > 0;
+    show("deployments", visible);
+    show("deployments-link", visible);
+    rows("#deployments", result.data, (target) => [target.id, target.engine || "ollama", (target.managed_models || []).join("、")], 3);
+  } catch {
+    if (current !== session) return;
+    show("deployments", false);
+    show("deployments-link", false);
+  }
+}
