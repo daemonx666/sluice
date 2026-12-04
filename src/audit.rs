@@ -211,6 +211,7 @@ pub async fn trace_middleware(
 }
 
 pub struct Audit {
+    pub(crate) scheduler_guard: Option<crate::scheduler::Guard>,
     pub(crate) catalog: Option<Arc<crate::gateway::CatalogSnapshot>>,
     pub id: String,
     pub trace: Trace,
@@ -252,6 +253,7 @@ impl Audit {
     pub fn new() -> Self {
         crate::metrics::start();
         Self {
+            scheduler_guard: None,
             catalog: None,
             id: Uuid::new_v4().to_string(),
             trace: Trace::from_headers(&axum::http::HeaderMap::new()),
@@ -429,6 +431,9 @@ impl Audit {
     }
 
     pub fn dispatch_attempt(&mut self) {
+        if let Some(guard) = &mut self.scheduler_guard {
+            guard.dispatch();
+        }
         self.dispatch_intent_acknowledged = false;
         self.dispatched_count = self.dispatched_count.saturating_add(1);
         if let Some(attempt) = self.attempt_rows.last_mut() {
@@ -437,6 +442,17 @@ impl Audit {
     }
 
     pub fn attempt(&mut self, reason: &str, status: u16, cooldown: Option<u64>) {
+        if !matches!(reason, "accepted" | "realtime_connected") {
+            if (matches!(
+                reason,
+                "connect_failed" | "upstream_transport_error" | "upstream_timeout"
+            ) || (reason == "upstream_rejected" && status >= 500))
+                && let Some(guard) = &mut self.scheduler_guard
+            {
+                guard.failure();
+            }
+            self.scheduler_guard.take();
+        }
         self.end_attempt(status, reason);
         if let Some(attempt) = self.attempt_rows.last_mut() {
             attempt.reason = reason.into();
@@ -452,6 +468,18 @@ impl Audit {
         tracing::info!(event="upstream_attempt", request_id=%self.id, caller=%self.caller,
             alias=%self.alias, upstream=%self.upstream, model=%self.model, account=%self.account,
             attempt=self.attempts, reason, status, cooldown_seconds=cooldown, resume_unix=restore_at);
+    }
+
+    pub(crate) fn first_content(&mut self) {
+        if let Some(guard) = &mut self.scheduler_guard {
+            guard.first_content();
+        }
+    }
+
+    pub(crate) fn suppress_upstream_penalty(&mut self) {
+        if let Some(guard) = &mut self.scheduler_guard {
+            guard.suppress_failure();
+        }
     }
 
     fn end_attempt(&mut self, status: u16, outcome: &str) {
@@ -531,6 +559,21 @@ impl Audit {
     ) -> Option<tokio::sync::oneshot::Receiver<Result<(), ()>>> {
         if self.finished {
             return None;
+        }
+        if matches!(
+            outcome,
+            "stream_error"
+                | "bedrock_stream_error"
+                | "bedrock_stream_exception"
+                | "upstream_stream_failed"
+                | "upstream_bedrock_stream_failed"
+                | "expected_event_stream"
+                | "expected_bedrock_event_stream"
+                | "upstream_timeout"
+        ) && (status >= 500 || (outcome == "bedrock_stream_exception" && status == 424))
+            && let Some(guard) = &mut self.scheduler_guard
+        {
+            guard.failure();
         }
         self.finished = true;
         self.end_attempt(status, outcome);
@@ -672,6 +715,59 @@ impl Drop for Audit {
 #[cfg(test)]
 mod trace_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn durable_upstream_failure_after_content_applies_penalty() {
+        let mut scheduler = crate::scheduler::Scheduler::default();
+        let protocol = crate::capabilities::Protocol::ChatCompletions;
+        let guard = scheduler
+            .reserve("upstream", "account", 1, "model", protocol, true)
+            .unwrap();
+        let mut audit = Audit::new();
+        audit.scheduler_guard = Some(guard);
+        audit.dispatch_attempt();
+        audit.first_content();
+        let observed = scheduler.latency("upstream", "account", 1, "model", protocol);
+        audit.finish_durable(502, "stream_error").await.unwrap();
+        assert_eq!(
+            scheduler.latency("upstream", "account", 1, "model", protocol),
+            observed
+        );
+        assert_eq!(scheduler.status()["valid_samples"], 1);
+        assert_eq!(scheduler.status()["penalized_samples"], 1);
+
+        let guard = scheduler
+            .reserve("upstream", "account", 2, "model", protocol, true)
+            .unwrap();
+        let mut local_failure = Audit::new();
+        local_failure.scheduler_guard = Some(guard);
+        local_failure.dispatch_attempt();
+        local_failure.first_content();
+        let observed = scheduler.latency("upstream", "account", 2, "model", protocol);
+        local_failure
+            .finish_durable(503, "usage_commit_failed")
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduler.latency("upstream", "account", 2, "model", protocol),
+            observed
+        );
+
+        let guard = scheduler
+            .reserve("upstream", "account", 3, "model", protocol, true)
+            .unwrap();
+        let mut local_store_failure = Audit::new();
+        local_store_failure.scheduler_guard = Some(guard);
+        local_store_failure.dispatch_attempt();
+        local_store_failure.first_content();
+        let observed = scheduler.latency("upstream", "account", 3, "model", protocol);
+        local_store_failure.suppress_upstream_penalty();
+        local_store_failure.finish(502, "upstream_stream_failed");
+        assert_eq!(
+            scheduler.latency("upstream", "account", 3, "model", protocol),
+            observed
+        );
+    }
 
     #[test]
     fn tracestate_validates_members_and_preserves_parent() {

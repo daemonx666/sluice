@@ -1426,7 +1426,7 @@ async fn forward(
         if Instant::now() >= deadline {
             return reject(&mut audit, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout");
         }
-        let candidate = match next_candidate(g, &route, &tried, &mut audit, deadline).await {
+        let mut candidate = match next_candidate(g, &route, &tried, &mut audit, deadline).await {
             Ok(candidate) => candidate,
             Err(response) => return *response,
         };
@@ -1535,6 +1535,7 @@ async fn forward(
                     audit.usage(&usage);
                 }
                 audit.response_cache_hit();
+                candidate.scheduler_guard.take();
                 audit.first_byte();
                 audit.require_durable_usage();
                 if audit
@@ -1557,7 +1558,7 @@ async fn forward(
                 return response;
             }
         }
-        start_attempt(&mut audit, &mut tried, &candidate);
+        start_attempt(&mut audit, &mut tried, &mut candidate);
         let upstream_operation = if candidate.converted {
             bridge.as_ref().expect("conversion selected").operation
         } else {
@@ -2442,7 +2443,12 @@ async fn reserve_caller_budget(
     }
 }
 
-fn start_attempt(audit: &mut Audit, tried: &mut HashSet<(String, String)>, candidate: &Candidate) {
+fn start_attempt(
+    audit: &mut Audit,
+    tried: &mut HashSet<(String, String)>,
+    candidate: &mut Candidate,
+) {
+    audit.scheduler_guard = candidate.scheduler_guard.take();
     tried.insert((candidate.upstream.clone(), candidate.account.clone()));
     audit.attempts = tried.len();
     audit.upstream.clone_from(&candidate.upstream);

@@ -3,6 +3,10 @@ listen = "127.0.0.1:8787"
 [models]
 team-chat = [{ upstream = "primary", model = "example-chat" }]
 
+# Optional: weighted (default), least_inflight, or latency.
+# [routing_strategies]
+# team-chat = "least_inflight"
+
 [upstreams.primary]
 base_url = "https://example.com/v1"
 

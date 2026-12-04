@@ -26,6 +26,7 @@ struct Event {
     metadata: bool,
     exception: Option<u16>,
     usage: Option<Value>,
+    first_content: bool,
 }
 
 fn invalid() -> io::Error {
@@ -75,6 +76,7 @@ fn parse_frame(frame: Bytes, invoke: bool) -> io::Result<Event> {
             _ => {}
         }
     }
+    let mut first_content = false;
     let (stop, metadata, exception, usage) = match kind {
         Some("event") => {
             let event_type = event_type.filter(|v| !v.is_empty()).ok_or_else(invalid)?;
@@ -93,8 +95,11 @@ fn parse_frame(frame: Bytes, invoke: bool) -> io::Result<Event> {
                     metadata: false,
                     exception: None,
                     usage: Operation::bedrock_invoke_chunk_usage(&payload),
+                    first_content: false,
                 });
             }
+            first_content = event_type == "contentBlockDelta"
+                && crate::stream::has_first_content(Operation::BedrockConverseStream, &payload);
             let usage = if event_type == "metadata" {
                 Operation::BedrockConverseStream.usage(&payload)
             } else {
@@ -139,6 +144,7 @@ fn parse_frame(frame: Bytes, invoke: bool) -> io::Result<Event> {
         metadata,
         exception,
         usage,
+        first_content,
     })
 }
 
@@ -251,10 +257,14 @@ pub async fn relay(
         Ok(None) => return Err((Box::new(audit), 502)),
         Err(error) => return Err((Box::new(audit), status(&error))),
     };
+    if first.first_content {
+        audit.first_content();
+    }
     audit.first_byte();
     let stream = async_stream::stream! {
         let mut current=first;
         loop {
+            if current.first_content { audit.first_content(); }
             if let Some(usage)=&current.usage {audit.usage(usage);}
             if let Some(code)=current.exception {
                 audit.finish(code,"bedrock_stream_exception");

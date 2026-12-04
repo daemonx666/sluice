@@ -21,6 +21,7 @@ pub struct Candidate {
     pub revision: String,
     probe_version: u64,
     pending_session: Option<PendingSessionBinding>,
+    pub(crate) scheduler_guard: Option<crate::scheduler::Guard>,
 }
 
 struct PendingSessionBinding {
@@ -61,6 +62,7 @@ impl Cooldown {
 
 struct Account {
     name: String,
+    epoch: u64,
     credential: Option<Arc<Credential>>,
     generation: Option<String>,
     rejected: bool,
@@ -85,10 +87,12 @@ struct Upstream {
 struct State {
     upstreams: BTreeMap<String, Upstream>,
     credits: BTreeMap<String, Vec<i64>>,
+    exploration: BTreeMap<String, u64>,
     sessions: Sessions,
     traffic: Traffic,
     canaries: BTreeMap<String, Vec<Option<crate::config::Canary>>>,
     revision: String,
+    scheduler: crate::scheduler::Scheduler,
 }
 
 pub struct Routing {
@@ -133,6 +137,16 @@ struct AccountSelection<'a> {
     bound: Option<&'a str>,
     shared_context: bool,
     order: Option<u64>,
+    rank: bool,
+    latency: bool,
+    avoid_penalty: bool,
+}
+
+struct AccountChoice {
+    load: usize,
+    latency: Option<(usize, f64)>,
+    affinity: bool,
+    penalized: bool,
 }
 
 impl Upstream {
@@ -143,7 +157,8 @@ impl Upstream {
         now: Instant,
         tried: &HashSet<(String, String)>,
         mut has_capacity: impl FnMut(&str) -> bool,
-    ) -> Result<(usize, bool), &'static str> {
+        mut score: impl FnMut(&Account) -> (f64, Option<f64>, bool),
+    ) -> Result<AccountChoice, &'static str> {
         if self.cooldown.is_some_and(|c| c.active(now)) {
             return Err("upstream_cooling");
         }
@@ -163,7 +178,12 @@ impl Upstream {
             if let Some(index) = self.accounts.iter().position(|a| a.name == name)
                 && available(index)
             {
-                return Ok((index, true));
+                return Ok(AccountChoice {
+                    load: index,
+                    latency: None,
+                    affinity: true,
+                    penalized: false,
+                });
             }
             if !selection.shared_context {
                 return Err("bound_account_unavailable");
@@ -177,11 +197,56 @@ impl Upstream {
                 .order
                 .map_or(self.next, |ticket| (ticket % count as u64) as usize)
         };
+        let mut best = None;
+        let mut best_latency = None;
+        let mut missing_latency = false;
+        let mut has_healthy = false;
         for offset in 0..count {
             let index = (start + offset) % count;
             if available(index) {
-                return Ok((index, false));
+                if !selection.rank {
+                    return Ok(AccountChoice {
+                        load: index,
+                        latency: None,
+                        affinity: false,
+                        penalized: false,
+                    });
+                }
+                let (value, latency, penalized) = score(&self.accounts[index]);
+                if selection.avoid_penalty {
+                    if penalized && has_healthy {
+                        continue;
+                    }
+                    if !penalized && !has_healthy {
+                        best = None;
+                        best_latency = None;
+                        missing_latency = false;
+                        has_healthy = true;
+                    }
+                }
+                if best.is_none_or(|(_, previous)| value < previous) {
+                    best = Some((index, value));
+                }
+                if selection.latency {
+                    match latency {
+                        Some(value)
+                            if best_latency.is_none_or(|(_, previous)| value < previous) =>
+                        {
+                            best_latency = Some((index, value));
+                        }
+                        None => missing_latency = true,
+                        Some(_) => {}
+                    }
+                }
             }
+        }
+        if let Some((index, _)) = best {
+            return Ok(AccountChoice {
+                load: index,
+                latency: if missing_latency { None } else { best_latency },
+                affinity: false,
+                penalized: selection.avoid_penalty && !has_healthy,
+            });
         }
         if self.accounts.iter().all(|a| a.credential.is_none()) {
             return Err("accounts_disabled");
@@ -214,11 +279,22 @@ impl Upstream {
 }
 
 impl Routing {
+    pub(crate) fn scheduler_status(&self) -> serde_json::Value {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheduler
+            .status()
+    }
     pub(crate) fn sweep_catalogs(&self, live_revisions: Option<&HashSet<String>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sessions.sweep(Instant::now());
         if let Some(live) = live_revisions {
             state.credits.retain(|key, _| {
+                key.split_once('\0')
+                    .is_some_and(|(revision, _)| live.contains(revision))
+            });
+            state.exploration.retain(|key, _| {
                 key.split_once('\0')
                     .is_some_and(|(revision, _)| live.contains(revision))
             });
@@ -321,6 +397,53 @@ impl Routing {
         let mut account_limit = None;
         let now = Instant::now();
         let targets = &request.config.models[request.alias];
+        let configured_strategy = request
+            .config
+            .routing_strategies
+            .get(request.alias)
+            .copied()
+            .unwrap_or_default();
+        let mut strategy = configured_strategy;
+        if !state.scheduler.prepare() {
+            strategy = crate::routing_policy::Strategy::Weighted;
+            crate::metrics::scheduler_fallback("capacity");
+        } else if strategy == crate::routing_policy::Strategy::Latency
+            && (!request.requirements.streaming()
+                || !matches!(
+                    request.requirements.protocol(),
+                    crate::capabilities::Protocol::ChatCompletions
+                        | crate::capabilities::Protocol::Responses
+                        | crate::capabilities::Protocol::Messages
+                        | crate::capabilities::Protocol::Gemini
+                        | crate::capabilities::Protocol::BedrockConverse
+                ))
+        {
+            strategy = crate::routing_policy::Strategy::LeastInflight;
+            crate::metrics::scheduler_fallback("unsupported_signal");
+        }
+        let mut avoid_penalty = strategy == crate::routing_policy::Strategy::Latency;
+        let key = format!("{revision}\0{}", request.alias);
+        let exploring = if strategy == crate::routing_policy::Strategy::Latency {
+            if !state.exploration.contains_key(&key) && state.exploration.len() >= 16_384 {
+                strategy = crate::routing_policy::Strategy::Weighted;
+                avoid_penalty = false;
+                crate::metrics::scheduler_fallback("exploration_capacity");
+                false
+            } else {
+                crate::scheduler::explore(state.exploration.entry(key).or_default())
+            }
+        } else {
+            false
+        };
+        if exploring {
+            strategy = crate::routing_policy::Strategy::Weighted;
+            crate::metrics::scheduler_fallback("exploration");
+        }
+        crate::metrics::scheduler_choice(match configured_strategy {
+            crate::routing_policy::Strategy::Weighted => "weighted",
+            crate::routing_policy::Strategy::LeastInflight => "least_inflight",
+            crate::routing_policy::Strategy::Latency => "latency",
+        });
         let canaries = if request.catalog.is_some() {
             targets
                 .iter()
@@ -393,6 +516,8 @@ impl Routing {
 
         let mut choices = Vec::new();
         let mut conversions = vec![false; targets.len()];
+        let mut latency_accounts = vec![None; targets.len()];
+        let mut penalized_accounts = vec![false; targets.len()];
         let mut pinned = None;
         let mut compatible = false;
         let mut context_compatible = false;
@@ -486,6 +611,9 @@ impl Routing {
                     bound,
                     shared_context: shared_context && request.pinned.is_none(),
                     order,
+                    rank: strategy != crate::routing_policy::Strategy::Weighted || avoid_penalty,
+                    latency: strategy == crate::routing_policy::Strategy::Latency,
+                    avoid_penalty,
                 },
                 now,
                 tried,
@@ -496,8 +624,51 @@ impl Routing {
                     }
                     true
                 },
+                |account| {
+                    let active = state.scheduler.active(&target.upstream, &account.name) as f64;
+                    let protocol = if conversions[index] {
+                        request
+                            .converted_requirements
+                            .as_ref()
+                            .expect("conversion requirements")
+                            .protocol()
+                    } else {
+                        request.requirements.protocol()
+                    };
+                    let latency = if strategy == crate::routing_policy::Strategy::Latency {
+                        state
+                            .scheduler
+                            .latency(
+                                &target.upstream,
+                                &account.name,
+                                account.epoch,
+                                &target.model,
+                                protocol,
+                            )
+                            .map(|value| (active + 1.0) * value)
+                    } else {
+                        None
+                    };
+                    let penalized = avoid_penalty
+                        && state.scheduler.penalized(
+                            &target.upstream,
+                            &account.name,
+                            account.epoch,
+                            &target.model,
+                            protocol,
+                        );
+                    (
+                        if strategy == crate::routing_policy::Strategy::Weighted {
+                            0.0
+                        } else {
+                            active
+                        },
+                        latency,
+                        penalized,
+                    )
+                },
             );
-            let (account, affinity_hit) = match selection {
+            let selected_account = match selection {
                 Ok(selected) => selected,
                 Err(reason) => {
                     if let Some(limit) = blocked {
@@ -509,13 +680,15 @@ impl Routing {
                     continue;
                 }
             };
+            latency_accounts[index] = selected_account.latency;
+            penalized_accounts[index] = selected_account.penalized;
             let choice = Choice {
                 target: index,
-                account,
+                account: selected_account.load,
                 priority: target.priority.map_or(index, usize::from),
                 weight: target.weight.get(),
             };
-            if affinity_hit {
+            if selected_account.affinity {
                 pinned = Some(choice);
             }
             choices.push(choice);
@@ -550,6 +723,48 @@ impl Routing {
             if choices.iter().any(|choice| !conversions[choice.target]) {
                 choices.retain(|choice| !conversions[choice.target]);
             }
+            if strategy != crate::routing_policy::Strategy::Weighted || avoid_penalty {
+                let best_priority = choices
+                    .iter()
+                    .map(|choice| choice.priority)
+                    .min()
+                    .expect("choices");
+                choices.retain(|choice| choice.priority == best_priority);
+                if avoid_penalty
+                    && choices
+                        .iter()
+                        .any(|choice| !penalized_accounts[choice.target])
+                {
+                    choices.retain(|choice| !penalized_accounts[choice.target]);
+                }
+            }
+            if strategy != crate::routing_policy::Strategy::Weighted {
+                let use_latency = strategy == crate::routing_policy::Strategy::Latency
+                    && choices
+                        .iter()
+                        .all(|choice| latency_accounts[choice.target].is_some());
+                if strategy == crate::routing_policy::Strategy::Latency && !use_latency {
+                    crate::metrics::scheduler_fallback("cold_or_expired");
+                }
+                if use_latency {
+                    for choice in &mut choices {
+                        choice.account = latency_accounts[choice.target].expect("valid sample").0;
+                    }
+                }
+                let score = |choice: &Choice| {
+                    let target = &targets[choice.target];
+                    let account = &state.upstreams[&target.upstream].accounts[choice.account];
+                    let active = state.scheduler.active(&target.upstream, &account.name) as f64;
+                    let weight = f64::from(choice.weight);
+                    if use_latency {
+                        latency_accounts[choice.target].expect("valid sample").1 / weight
+                    } else {
+                        active / weight
+                    }
+                };
+                let best = choices.iter().map(score).fold(f64::INFINITY, f64::min);
+                choices.retain(|choice| (score(choice) - best).abs() < f64::EPSILON);
+            }
             let credits = state
                 .credits
                 .entry(format!("{revision}\0{}", request.alias))
@@ -565,11 +780,41 @@ impl Routing {
             pool.next = (selected.account + 1) % pool.accounts.len();
         }
         let account = &pool.accounts[selected.account];
+        let epoch = account.epoch;
         let mut candidate = account
             .candidate(&target.upstream, &target.model)
             .expect("eligible account has credentials");
         candidate.converted = conversions[selected.target];
         candidate.revision.clone_from(&revision);
+        let protocol = if candidate.converted {
+            request
+                .converted_requirements
+                .as_ref()
+                .expect("conversion requirements")
+                .protocol()
+        } else {
+            request.requirements.protocol()
+        };
+        let sample_enabled = request.requirements.streaming()
+            && matches!(
+                protocol,
+                crate::capabilities::Protocol::ChatCompletions
+                    | crate::capabilities::Protocol::Responses
+                    | crate::capabilities::Protocol::Messages
+                    | crate::capabilities::Protocol::Gemini
+                    | crate::capabilities::Protocol::BedrockConverse
+            );
+        candidate.scheduler_guard = state.scheduler.reserve(
+            &candidate.upstream,
+            &candidate.account,
+            epoch,
+            &candidate.model,
+            protocol,
+            sample_enabled,
+        );
+        if candidate.scheduler_guard.is_none() {
+            crate::metrics::scheduler_fallback("capacity");
+        }
         traffic.commit(
             request.caller,
             request.alias,
@@ -1083,6 +1328,10 @@ accounts = { c = "unused" }
     #[test]
     fn response_owner_pins_account_and_never_fails_over() {
         let (routing, mut config) = fixture();
+        config.routing_strategies.insert(
+            "chat".into(),
+            crate::routing_policy::Strategy::LeastInflight,
+        );
         let pin = crate::response_store::StoredResponse {
             public_id: "public".into(),
             upstream_id: "remote".into(),
@@ -1269,6 +1518,305 @@ accounts = { c = "unused" }
             },
         );
         assert!(routing.dispatchable(&selected));
+    }
+
+    #[test]
+    fn least_inflight_selects_idle_account_within_target() {
+        let (routing, mut config) = fixture();
+        config.routing_strategies.insert(
+            "chat".into(),
+            crate::routing_policy::Strategy::LeastInflight,
+        );
+        let request = plain(&config);
+        let first = routing
+            .next(&request, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        let second = routing
+            .next(&request, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(first.upstream, second.upstream);
+        assert_ne!(first.account, second.account);
+        drop(first);
+        let third = routing
+            .next(&request, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_ne!(second.account, third.account);
+    }
+
+    #[test]
+    fn least_inflight_preserves_weighted_distribution_when_idle() {
+        let (routing, mut config) = fixture();
+        config.routing_strategies.insert(
+            "chat".into(),
+            crate::routing_policy::Strategy::LeastInflight,
+        );
+        let targets = config.models.get_mut("chat").unwrap();
+        targets[0].priority = Some(0);
+        targets[1].priority = Some(0);
+        targets[0].weight = std::num::NonZeroU16::new(3).unwrap();
+        let request = plain(&config);
+        let mut counts = [0, 0];
+        for _ in 0..8 {
+            let candidate = routing
+                .next(&request, &HashSet::new(), &mut Admission::default())
+                .candidate
+                .unwrap();
+            counts[usize::from(candidate.upstream == "second")] += 1;
+            drop(candidate);
+        }
+        assert_eq!(counts, [6, 2]);
+    }
+
+    #[test]
+    fn latency_explores_each_alias_independently() {
+        let (routing, mut config) = fixture();
+        let (_, mut other_config) = fixture();
+        config
+            .models
+            .insert("other".into(), other_config.models.remove("chat").unwrap());
+        for alias in ["chat", "other"] {
+            config
+                .routing_strategies
+                .insert(alias.into(), crate::routing_policy::Strategy::Latency);
+        }
+        {
+            let mut state = routing.state.lock().unwrap();
+            state
+                .canaries
+                .insert("other".into(), vec![None; config.models["other"].len()]);
+            let epoch = state.upstreams["first"].accounts[0].epoch;
+            let mut guard = state
+                .scheduler
+                .reserve(
+                    "first",
+                    "a",
+                    epoch,
+                    "m1",
+                    crate::capabilities::Protocol::ChatCompletions,
+                    true,
+                )
+                .unwrap();
+            guard.dispatch();
+            guard.first_content();
+            let epoch_b = state.upstreams["first"].accounts[1].epoch;
+            let mut b = state
+                .scheduler
+                .reserve(
+                    "first",
+                    "b",
+                    epoch_b,
+                    "m1",
+                    crate::capabilities::Protocol::ChatCompletions,
+                    true,
+                )
+                .unwrap();
+            b.seed_sample(2_000.0, Duration::ZERO);
+        }
+        for round in 1..=16 {
+            for alias in ["chat", "other"] {
+                routing
+                    .state
+                    .lock()
+                    .unwrap()
+                    .upstreams
+                    .get_mut("first")
+                    .unwrap()
+                    .next = 1;
+                let mut route = plain(&config);
+                route.alias = alias;
+                route.requirements = Requirements::chat(&serde_json::json!({"messages":[]}), true);
+                let selected = routing
+                    .next(&route, &HashSet::new(), &mut Admission::default())
+                    .candidate
+                    .unwrap();
+                assert_eq!(selected.account, if round == 16 { "b" } else { "a" });
+            }
+        }
+    }
+
+    #[test]
+    fn exploration_capacity_falls_back_to_weighted_account_rotation() {
+        let (routing, mut config) = fixture();
+        config
+            .routing_strategies
+            .insert("chat".into(), crate::routing_policy::Strategy::Latency);
+        {
+            let mut state = routing.state.lock().unwrap();
+            let epoch = state.upstreams["first"].accounts[0].epoch;
+            let mut guard = state
+                .scheduler
+                .reserve(
+                    "first",
+                    "a",
+                    epoch,
+                    "m1",
+                    crate::capabilities::Protocol::ChatCompletions,
+                    true,
+                )
+                .unwrap();
+            guard.dispatch();
+            guard.first_content();
+            drop(guard);
+            state.upstreams.get_mut("first").unwrap().next = 1;
+            for index in 0..16_384 {
+                state.exploration.insert(format!("old\0{index}"), 0);
+            }
+        }
+        let mut route = plain(&config);
+        route.requirements = Requirements::chat(&serde_json::json!({"messages":[]}), true);
+        let selected = routing
+            .next(&route, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(selected.account, "b");
+        assert_eq!(routing.state.lock().unwrap().exploration.len(), 16_384);
+        routing.sweep_catalogs(Some(&HashSet::new()));
+        assert!(routing.state.lock().unwrap().exploration.is_empty());
+    }
+
+    #[test]
+    fn latency_missing_or_expired_account_sample_falls_back_to_load() {
+        let (routing, mut config) = fixture();
+        config
+            .routing_strategies
+            .insert("chat".into(), crate::routing_policy::Strategy::Latency);
+        {
+            let mut state = routing.state.lock().unwrap();
+            let epoch = state.upstreams["first"].accounts[0].epoch;
+            let mut a = state
+                .scheduler
+                .reserve(
+                    "first",
+                    "a",
+                    epoch,
+                    "m1",
+                    crate::capabilities::Protocol::ChatCompletions,
+                    true,
+                )
+                .unwrap();
+            a.seed_sample(2_000.0, Duration::ZERO);
+        }
+        let mut route = plain(&config);
+        route.requirements = Requirements::chat(&serde_json::json!({"messages":[]}), true);
+        let first = routing
+            .next(&route, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(first.account, "a");
+        drop(first);
+        {
+            let mut state = routing.state.lock().unwrap();
+            state.upstreams.get_mut("first").unwrap().next = 0;
+            let epoch = state.upstreams["first"].accounts[1].epoch;
+            let mut b = state
+                .scheduler
+                .reserve(
+                    "first",
+                    "b",
+                    epoch,
+                    "m1",
+                    crate::capabilities::Protocol::ChatCompletions,
+                    true,
+                )
+                .unwrap();
+            b.seed_sample(10.0, Duration::from_secs(301));
+        }
+        let second = routing
+            .next(&route, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(second.account, "a");
+    }
+
+    #[test]
+    fn cold_upstream_timeout_defers_penalized_account() {
+        let (routing, mut config) = fixture();
+        config
+            .routing_strategies
+            .insert("chat".into(), crate::routing_policy::Strategy::Latency);
+        {
+            let mut state = routing.state.lock().unwrap();
+            let epoch = state.upstreams["first"].accounts[0].epoch;
+            let mut failed = state
+                .scheduler
+                .reserve(
+                    "first",
+                    "a",
+                    epoch,
+                    "m1",
+                    crate::capabilities::Protocol::ChatCompletions,
+                    true,
+                )
+                .unwrap();
+            failed.dispatch();
+            failed.failure();
+            state.upstreams.get_mut("first").unwrap().next = 0;
+        }
+        let mut route = plain(&config);
+        route.requirements = Requirements::chat(&serde_json::json!({"messages":[]}), true);
+        let selected = routing
+            .next(&route, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(selected.account, "b");
+        drop(selected);
+        config.routing_strategies.insert(
+            "chat".into(),
+            crate::routing_policy::Strategy::LeastInflight,
+        );
+        routing
+            .state
+            .lock()
+            .unwrap()
+            .upstreams
+            .get_mut("first")
+            .unwrap()
+            .next = 0;
+        let selected = routing
+            .next(&plain(&config), &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(selected.account, "a");
+    }
+
+    #[test]
+    fn latency_missing_target_sample_falls_back_to_weighted_idle_choice() {
+        let (routing, mut config) = fixture();
+        config
+            .routing_strategies
+            .insert("chat".into(), crate::routing_policy::Strategy::Latency);
+        for target in config.models.get_mut("chat").unwrap() {
+            target.priority = Some(0);
+        }
+        {
+            let mut state = routing.state.lock().unwrap();
+            for index in 0..2 {
+                let account = &state.upstreams["first"].accounts[index];
+                let (name, epoch) = (account.name.clone(), account.epoch);
+                let mut guard = state
+                    .scheduler
+                    .reserve(
+                        "first",
+                        &name,
+                        epoch,
+                        "m1",
+                        crate::capabilities::Protocol::ChatCompletions,
+                        true,
+                    )
+                    .unwrap();
+                guard.seed_sample(2_000.0, Duration::ZERO);
+            }
+        }
+        let mut route = plain(&config);
+        route.requirements = Requirements::chat(&serde_json::json!({"messages":[]}), true);
+        let selected = routing
+            .next(&route, &HashSet::new(), &mut Admission::default())
+            .candidate
+            .unwrap();
+        assert_eq!(selected.upstream, "first");
     }
 
     #[test]

@@ -33,8 +33,10 @@ pub struct AccountStatus {
 
 impl Account {
     pub(super) fn new(name: &str, credential: Option<Arc<Credential>>) -> Self {
+        static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             name: name.into(),
+            epoch: NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             credential,
             generation: None,
             rejected: false,
@@ -75,6 +77,7 @@ impl Account {
             converted: false,
             revision: String::new(),
             pending_session: None,
+            scheduler_guard: None,
         })
     }
     pub(super) fn matches(&self, c: &Candidate) -> bool {

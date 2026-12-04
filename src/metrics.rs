@@ -66,6 +66,10 @@ struct ProtocolMetrics {
 
 #[derive(Clone, Default)]
 struct Metrics {
+    scheduler_choices: BTreeMap<&'static str, u64>,
+    scheduler_fallbacks: BTreeMap<&'static str, u64>,
+    scheduler_active: u64,
+    first_content: Histogram,
     telemetry_queued: u64,
     telemetry_events: BTreeMap<&'static str, u64>,
     response_cache: BTreeMap<&'static str, u64>,
@@ -108,6 +112,25 @@ impl Metrics {
 
     fn render(&self) -> String {
         let mut out = String::new();
+        out.push_str("# HELP sluice_scheduler_active Local upstream account requests in flight.\n# TYPE sluice_scheduler_active gauge\n");
+        let _ = writeln!(out, "sluice_scheduler_active {}", self.scheduler_active);
+        out.push_str("# HELP sluice_scheduler_choices_total Local routing strategy selections.\n# TYPE sluice_scheduler_choices_total counter\n");
+        for (strategy, count) in &self.scheduler_choices {
+            let _ = writeln!(
+                out,
+                "sluice_scheduler_choices_total{{strategy=\"{strategy}\"}} {count}"
+            );
+        }
+        out.push_str("# HELP sluice_scheduler_fallbacks_total Local routing fallback decisions.\n# TYPE sluice_scheduler_fallbacks_total counter\n");
+        for (reason, count) in &self.scheduler_fallbacks {
+            let _ = writeln!(
+                out,
+                "sluice_scheduler_fallbacks_total{{reason=\"{reason}\"}} {count}"
+            );
+        }
+        out.push_str("# HELP sluice_first_content_seconds Time from upstream dispatch to first content.\n# TYPE sluice_first_content_seconds histogram\n");
+        self.first_content
+            .render(&mut out, "sluice_first_content_seconds", "all");
         out.push_str("# HELP sluice_telemetry_queued Spans waiting for export.\n# TYPE sluice_telemetry_queued gauge\n");
         let _ = writeln!(out, "sluice_telemetry_queued {}", self.telemetry_queued);
         out.push_str("# HELP sluice_telemetry_events_total OTLP exporter events and span counts.\n# TYPE sluice_telemetry_events_total counter\n");
@@ -162,7 +185,7 @@ impl Metrics {
             data.duration
                 .render(&mut out, "sluice_request_duration_seconds", protocol);
         }
-        out.push_str("# HELP sluice_first_byte_seconds Time to first upstream response byte in seconds.\n# TYPE sluice_first_byte_seconds histogram\n");
+        out.push_str("# HELP sluice_first_byte_seconds Time until the first response segment is ready, including cache hits.\n# TYPE sluice_first_byte_seconds histogram\n");
         for (protocol, data) in &self.protocols {
             data.first_byte
                 .render(&mut out, "sluice_first_byte_seconds", protocol);
@@ -174,6 +197,32 @@ impl Metrics {
 fn metrics() -> &'static Mutex<Metrics> {
     static METRICS: OnceLock<Mutex<Metrics>> = OnceLock::new();
     METRICS.get_or_init(|| Mutex::new(Metrics::default()))
+}
+
+pub(crate) fn scheduler_choice(strategy: &'static str) {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = state.scheduler_choices.entry(strategy).or_default();
+    *count = count.saturating_add(1);
+}
+pub(crate) fn scheduler_fallback(reason: &'static str) {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    let count = state.scheduler_fallbacks.entry(reason).or_default();
+    *count = count.saturating_add(1);
+}
+pub(crate) fn scheduler_active(start: bool) {
+    let mut state = metrics().lock().unwrap_or_else(|e| e.into_inner());
+    state.scheduler_active = if start {
+        state.scheduler_active.saturating_add(1)
+    } else {
+        state.scheduler_active.saturating_sub(1)
+    };
+}
+pub(crate) fn first_content(millis: u64) {
+    metrics()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first_content
+        .observe(millis);
 }
 
 pub(crate) fn telemetry_event(event: &'static str, amount: u64) {

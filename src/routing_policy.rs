@@ -108,6 +108,15 @@ impl Sessions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    #[default]
+    Weighted,
+    LeastInflight,
+    Latency,
+}
+
 #[derive(Clone, Copy)]
 pub struct Choice {
     pub target: usize,

@@ -121,6 +121,9 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub fn streaming(&self) -> bool {
+        self.streaming
+    }
     pub fn protocol(&self) -> Protocol {
         self.protocol
     }

@@ -45,6 +45,8 @@ pub struct Config {
     #[serde(default)]
     pub probe_templates: BTreeMap<String, ProbeConfig>,
     pub models: BTreeMap<String, Vec<Target>>,
+    #[serde(default)]
+    pub routing_strategies: BTreeMap<String, crate::routing_policy::Strategy>,
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default)]
     pub callers: BTreeMap<String, Caller>,
@@ -182,6 +184,13 @@ impl Config {
     }
 
     pub fn validate(&self, has_secret: impl Fn(&str) -> bool) -> Result<(), String> {
+        if self
+            .routing_strategies
+            .keys()
+            .any(|alias| !self.models.contains_key(alias))
+        {
+            return Err("routing strategy requires a known alias".into());
+        }
         if let Some(telemetry) = &self.telemetry {
             telemetry.validate(&has_secret)?;
         }
@@ -661,6 +670,20 @@ mod tests {
         referenced.probe = None;
         referenced.probe_template = Some("missing".into());
         assert!(config.resolve_probe_templates().is_err());
+    }
+
+    #[test]
+    fn routing_strategy_rejects_unknown_alias_and_strategy() {
+        let mut config = sample();
+        config
+            .routing_strategies
+            .insert("missing".into(), crate::routing_policy::Strategy::Latency);
+        assert!(config.validate(|_| true).is_err());
+        let source = format!(
+            "{}\n[routing_strategies]\nteam-chat = \"unknown\"\n",
+            include_str!("../sluice.example.toml")
+        );
+        assert!(toml::from_str::<Config>(&source).is_err());
     }
 
     #[test]

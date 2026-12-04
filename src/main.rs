@@ -48,6 +48,7 @@ mod response_store;
 mod responses_ws_transport;
 mod routing;
 mod routing_policy;
+mod scheduler;
 mod settings_http;
 mod stream;
 mod stripe;

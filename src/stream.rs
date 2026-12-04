@@ -160,22 +160,99 @@ fn encode_event(mut prefix: String, value: &Value) -> io::Result<Bytes> {
     Ok(Bytes::from(prefix))
 }
 
+pub(crate) fn has_first_content(operation: Operation, value: &Value) -> bool {
+    fn nonempty(value: Option<&Value>) -> bool {
+        value.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+    }
+    match operation {
+        Operation::Chat => value
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    nonempty(choice.pointer("/delta/content"))
+                        || choice
+                            .pointer("/delta/tool_calls")
+                            .and_then(Value::as_array)
+                            .is_some_and(|calls| {
+                                calls
+                                    .iter()
+                                    .any(|call| nonempty(call.pointer("/function/arguments")))
+                            })
+                })
+            }),
+        Operation::Responses => {
+            matches!(
+                value.get("type").and_then(Value::as_str),
+                Some("response.output_text.delta" | "response.function_call_arguments.delta")
+            ) && nonempty(value.get("delta"))
+        }
+        Operation::Messages => {
+            value.get("type").and_then(Value::as_str) == Some("content_block_delta")
+                && match value.pointer("/delta/type").and_then(Value::as_str) {
+                    Some("text_delta") => nonempty(value.pointer("/delta/text")),
+                    Some("input_json_delta") => nonempty(value.pointer("/delta/partial_json")),
+                    _ => false,
+                }
+        }
+        Operation::GeminiStream => value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_some_and(|candidates| {
+                candidates.iter().any(|candidate| {
+                    candidate
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("thought") != Some(&Value::Bool(true))
+                                    && (nonempty(part.get("text"))
+                                        || part
+                                            .pointer("/functionCall/args")
+                                            .and_then(Value::as_object)
+                                            .is_some_and(|args| !args.is_empty()))
+                            })
+                        })
+                })
+            }),
+        Operation::BedrockConverseStream => {
+            nonempty(value.pointer("/delta/text"))
+                || nonempty(value.pointer("/delta/toolUse/input"))
+        }
+        _ => false,
+    }
+}
+
 async fn next_event(
     reader: &mut EventReader,
     deadline: Instant,
     alias: &str,
     operation: Operation,
     context: &mut ResponseContext,
+    audit: &mut crate::audit::Audit,
 ) -> io::Result<Option<ParsedEvent>> {
     let Some(raw) = reader.next(deadline).await? else {
         return Ok(None);
     };
     let mut event = parse_event(&raw, alias, operation)?;
     if let ParsedEvent::Data(_, value, _, _) = &mut event {
-        timeout_at(deadline, context.apply_reply(value))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response store timed out"))?
-            .map_err(|_| io::Error::other("response store unavailable"))?;
+        if has_first_content(operation, value) {
+            audit.first_content();
+        }
+        match timeout_at(deadline, context.apply_reply(value)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                audit.suppress_upstream_penalty();
+                return Err(io::Error::other("response store unavailable"));
+            }
+            Err(_) => {
+                audit.suppress_upstream_penalty();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "response store timed out",
+                ));
+            }
+        }
     }
     Ok(Some(event))
 }
@@ -204,7 +281,16 @@ pub async fn relay(
     let first_deadline = deadline.min(first_deadline);
     let mut prefix = Vec::new();
     let first = loop {
-        match next_event(&mut reader, first_deadline, &alias, operation, &mut context).await {
+        match next_event(
+            &mut reader,
+            first_deadline,
+            &alias,
+            operation,
+            &mut context,
+            &mut audit,
+        )
+        .await
+        {
             Ok(Some(ParsedEvent::Keepalive(bytes))) => {
                 if prefix.len() + bytes.len() > MAX_EVENT_BYTES {
                     return Err((Box::new(audit), 502));
@@ -251,7 +337,7 @@ pub async fn relay(
         yield Ok::<Bytes, io::Error>(first.0);
         let mut gemini_finished = first.3;
         loop {
-            let result = match next_event(&mut reader,deadline,&alias,operation,&mut context).await {
+            let result = match next_event(&mut reader,deadline,&alias,operation,&mut context,&mut audit).await {
                 Ok(Some(event)) => Ok(event),
                 Ok(None) if gemini_finished => {
                     if let Err(error) = finish_usage(&mut audit, 200, "success").await { yield Err(error); }
@@ -326,6 +412,12 @@ impl ConvertedReader {
                     (Some(value), status.is_some())
                 }
             };
+            if value
+                .as_ref()
+                .is_some_and(|value| has_first_content(self.upstream, value))
+            {
+                audit.first_content();
+            }
             let events = self.adapter.feed(value.as_ref()).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -521,6 +613,39 @@ fn stream_error_status(error: &io::Error) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_content_ignores_metadata_and_recognises_native_deltas() {
+        use serde_json::json;
+        assert!(!has_first_content(
+            Operation::Chat,
+            &json!({"choices":[{"delta":{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":""}}]}}]})
+        ));
+        assert!(has_first_content(
+            Operation::Chat,
+            &json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{"}}]}}]})
+        ));
+        assert!(has_first_content(
+            Operation::Responses,
+            &json!({"type":"response.output_text.delta","delta":"hello"})
+        ));
+        assert!(!has_first_content(
+            Operation::Responses,
+            &json!({"type":"response.reasoning_text.delta","delta":"hidden"})
+        ));
+        assert!(has_first_content(
+            Operation::Messages,
+            &json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}})
+        ));
+        assert!(!has_first_content(
+            Operation::GeminiStream,
+            &json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"}]}}]})
+        ));
+        assert!(has_first_content(
+            Operation::BedrockConverseStream,
+            &json!({"delta":{"toolUse":{"input":"{"}}})
+        ));
+    }
 
     #[test]
     fn rewrites_model_and_preserves_tool_delta_and_usage() {

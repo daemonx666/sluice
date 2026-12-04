@@ -443,7 +443,7 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"catalog_revision":routing_revision,"catalog_live_generations":live_generations,"catalog_max_generations":max_generations,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some(),"response_cache":g.response_cache.as_ref().map(|cache| cache.status())}),
+        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"catalog_revision":routing_revision,"catalog_live_generations":live_generations,"catalog_max_generations":max_generations,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some(),"response_cache":g.response_cache.as_ref().map(|cache| cache.status()),"scheduler":g.routing.scheduler_status()}),
     )
 }
 
