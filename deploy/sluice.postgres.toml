@@ -1,0 +1,32 @@
+# Template for scripts/deploy.sh --mode bundled or --mode external. The usage
+# ledger and identity live in PostgreSQL, coordinated through Redis. Connection
+# URLs come from the state directory's .env; external PostgreSQL must use TLS.
+listen = "0.0.0.0:8787"
+
+[usage]
+backend = "postgres"
+postgres_url_env = "SLUICE_USAGE_POSTGRES_URL"
+
+[distributed_traffic]
+url_env = "SLUICE_REDIS_URL"
+namespace = "sluice"
+
+[management]
+identity = true
+
+[management.admins.operator]
+role = "operator"
+key_env = "SLUICE_OPERATOR_KEY"
+
+[models]
+team-chat = [{ upstream = "primary", model = "@UPSTREAM_MODEL@" }]
+
+[upstreams.primary]
+base_url = "@UPSTREAM_BASE_URL@"
+
+[upstreams.primary.accounts]
+primary = "SLUICE_UPSTREAM_KEY"
+
+[callers.team-a]
+key_env = "SLUICE_CALLER_KEY"
+models = ["team-chat"]

@@ -1,0 +1,6 @@
+# Only Cargo metadata and sources are needed to build the image.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**

@@ -10,3 +10,4 @@
 /responses.sqlite
 /responses.sqlite-wal
 /responses.sqlite-shm
+/deploy/local/

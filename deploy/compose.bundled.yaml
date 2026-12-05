@@ -1,0 +1,80 @@
+# Adds PostgreSQL and Redis on the same host. A tiny holder container owns one
+# network namespace that the gateway, PostgreSQL and Redis share, so they talk
+# over 127.0.0.1, neither database listens on the compose network, and either
+# database can restart and rejoin. The gateway keeps its rule that non-loopback
+# PostgreSQL needs TLS; this layout stays on loopback.
+services:
+  net:
+    image: ${SLUICE_HOLDER_IMAGE:-busybox:1.37}
+    restart: unless-stopped
+    command: ["sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $$!; done"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # The gateway shares this namespace, so its port is published here.
+    ports:
+      - "${SLUICE_BIND:-127.0.0.1}:${SLUICE_PORT:-8787}:8787"
+
+  postgres:
+    image: ${SLUICE_POSTGRES_IMAGE:-postgres:18-alpine}
+    restart: unless-stopped
+    network_mode: "service:net"
+    environment:
+      POSTGRES_USER: sluice
+      POSTGRES_DB: sluice
+      POSTGRES_PASSWORD: ${SLUICE_POSTGRES_PASSWORD:?run scripts/deploy.sh}
+      # Password authentication also on loopback TCP; the local socket stays trusted for maintenance.
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=trust"
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    depends_on:
+      net:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sluice -d sluice"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: ${SLUICE_REDIS_IMAGE:-redis:7.4-alpine}
+    restart: unless-stopped
+    network_mode: "service:net"
+    # The image's redis user owns /data; the password goes into a tmpfs config
+    # file instead of the process arguments.
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${SLUICE_REDIS_PASSWORD:?run scripts/deploy.sh}
+      REDISCLI_AUTH: ${SLUICE_REDIS_PASSWORD:?run scripts/deploy.sh}
+    command:
+      - sh
+      - -c
+      - umask 077 && printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis.conf && exec redis-server /tmp/redis.conf --bind 127.0.0.1 --port 6379 --appendonly yes
+    tmpfs:
+      - /tmp
+    volumes:
+      - redis-data:/data
+    depends_on:
+      net:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  sluice:
+    network_mode: "service:net"
+    ports: !reset []
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:

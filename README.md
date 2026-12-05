@@ -18,6 +18,29 @@ curl --fail http://127.0.0.1:8787/healthz
 bash -c 'read -rsp "Caller API key: " key && echo && curl --fail -H "Authorization: Bearer $key" http://127.0.0.1:8787/v1/models'
 ```
 
+### 一键容器部署
+
+安装 Docker 和 Compose v2 插件（2.24 或更新）后，以能使用 Docker 的普通用户在仓库根目录运行：
+
+```bash
+scripts/deploy.sh --mode sqlite up
+```
+
+首次运行创建 `deploy/local/`（权限 700）和其中的 `.env`（权限 600），生成调用方 Key 与管理员 Key，然后以退出码 2 结束并提示填写上游信息。编辑 `deploy/local/.env`，不加引号地填入 `SLUICE_UPSTREAM_BASE_URL`、`SLUICE_UPSTREAM_MODEL` 和 `SLUICE_UPSTREAM_KEY`，再运行同一命令。脚本生成 `deploy/local/config/sluice.toml`，构建镜像并启动，等待 `/readyz` 通过后输出访问地址。Key 只保存在 `.env`，脚本不会打印；已有的 `.env` 和配置文件不会被覆盖。
+
+| 模式 | 组成 | 用途 |
+| --- | --- | --- |
+| `sqlite`（默认） | 单个网关容器，SQLite 文件在 `deploy/local/data` | 单机或评估 |
+| `bundled` | 网关、PostgreSQL、Redis | 单主机上使用 PostgreSQL 账本与 Redis 协调 |
+| `external` | 只运行网关 | 连接已有的 PostgreSQL 与 Redis |
+
+- 网关以运行脚本的用户身份执行（不支持 root），可以写入 `deploy/local/config` 和 `deploy/local/data`，运维台的配置应用、回滚和备份都会直接写回该目录。也可以在宿主机上编辑配置文件，然后重新运行 `up`。配置文件生成后，`.env` 中的上游地址和模型不再自动同步，请直接修改配置文件。SELinux 主机需要为绑定目录添加 `:z` 标签；Rootless Docker 和 Podman 的 uid 映射尚未验证。
+- `bundled` 模式下，一个极小的持有容器提供共享网络命名空间，网关、PostgreSQL 和 Redis 只在 127.0.0.1 上互通，不在宿主机和 Compose 网络上开放数据库端口；PostgreSQL 回环连接也需要口令。任一数据库单独重启后会重新加入，网关在随后的请求中自动重连；持有容器本身重启时需要再次运行 `up`。Redis 以非 root 用户运行，口令不出现在进程参数中。
+- `external` 模式需要在 `.env` 中填写 `SLUICE_USAGE_POSTGRES_URL` 和 `SLUICE_REDIS_URL`。网关对非本机 PostgreSQL 强制 TLS；Redis 使用明文 `redis://` 连接远端时脚本会警告，建议使用 `rediss://`。已有 SQLite 数据迁入 PostgreSQL 需要按“从 SQLite 快照迁移”另行操作。
+- 网关只接收 `deploy/local/gateway.env` 中的变量。该文件由脚本从 `.env` 生成，去掉了数据库初始化口令和模板变量；在 `.env` 中新增的其他变量（例如其他功能的密钥环境变量）会传给网关。
+- 端口默认只绑定 `127.0.0.1:8787`，可在 `.env` 中修改 `SLUICE_BIND` 和 `SLUICE_PORT`。对外服务时请在前面放置 HTTPS 反向代理，启用本地登录或 OIDC 时相应的 HTTPS origin 也要指向该代理地址。
+- 容器根文件系统只读，并丢弃全部 Linux capabilities。`scripts/deploy.sh down` 停止服务并保留数据目录和数据库卷，`status` 查看容器，`logs` 查看最近日志。一个状态目录对应一种模式，改用其他模式时请使用新的 `--dir`；`--project` 可在同一主机并行运行多套部署。
+
 使用 OpenAI 兼容客户端时设置 `base_url=http://127.0.0.1:8787/v1`、调用方 API Key 和模型 `team-chat`。普通和流式请求均使用 `POST /v1/chat/completions`。工具调用和扩展字段随请求传递；客户端看到的是自己请求的模型别名。旧版配置缺少 callers 时，健康检查可用，业务接口拒绝所有调用。
 
 ## 原生模型协议

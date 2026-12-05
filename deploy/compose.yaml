@@ -1,0 +1,32 @@
+# Single-host Sluice with SQLite. Use scripts/deploy.sh, which prepares the state
+# directory and exports SLUICE_DEPLOY_DIR before calling compose.
+name: ${SLUICE_PROJECT:-sluice}
+
+services:
+  sluice:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ${SLUICE_IMAGE:-sluice:local}
+    restart: unless-stopped
+    # Runs as the deploying user so the gateway can write its own config
+    # (console apply, rollback and backups) and data directory on the host.
+    user: "${SLUICE_UID:?run scripts/deploy.sh}:${SLUICE_GID:?run scripts/deploy.sh}"
+    env_file:
+      - ${SLUICE_DEPLOY_DIR:?run scripts/deploy.sh}/gateway.env
+    environment:
+      SLUICE_CONFIG: /etc/sluice/sluice.toml
+    volumes:
+      - ${SLUICE_DEPLOY_DIR:?run scripts/deploy.sh}/config:/etc/sluice
+      - ${SLUICE_DEPLOY_DIR:?run scripts/deploy.sh}/data:/var/lib/sluice
+    # Loopback by default; put an HTTPS reverse proxy in front before exposing it.
+    ports:
+      - "${SLUICE_BIND:-127.0.0.1}:${SLUICE_PORT:-8787}:8787"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
