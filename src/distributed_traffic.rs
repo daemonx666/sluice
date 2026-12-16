@@ -995,7 +995,12 @@ return 1
             .ok_or(SharedError::Unavailable)?;
         let id = hashed(&[ticket.id]);
         let attempt = hashed(&[ticket.id, &number.to_string()]);
-        let (cr, cc) = limits(config.callers.get(ticket.caller));
+        let (cr, cc) = limits(
+            config
+                .callers
+                .get(ticket.caller)
+                .or(ticket.identity.caller_limits.as_ref()),
+        );
         let (mr, mc) = limits(config.models.get(ticket.alias));
         let (ar, ac) = limits(
             config

@@ -52,9 +52,14 @@ async fn list(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
         Ok((callers, keys))
     };
     match timeout(IO_TIMEOUT, queries).await {
-        Ok(Ok((mut callers, keys))) => {
-            callers.retain(|caller| g.config.callers.contains_key(caller));
-            response(&id, StatusCode::OK, json!({"callers":callers,"data":keys}))
+        Ok(Ok((callers, keys))) => {
+            let mut active = Vec::with_capacity(callers.len());
+            for caller in callers {
+                if g.caller_active(&caller).await {
+                    active.push(caller);
+                }
+            }
+            response(&id, StatusCode::OK, json!({"callers":active,"data":keys}))
         }
         Ok(Err(err)) => failure(&id, err),
         Err(_) => failure(&id, IdentityError::Unavailable),
@@ -94,7 +99,7 @@ async fn issue(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     if !(1..=MAX_ISSUED_KEY_DAYS).contains(&days) {
         return failure(&id, IdentityError::Invalid);
     }
-    if !g.config.callers.contains_key(&issue.caller) {
+    if !g.caller_active(&issue.caller).await {
         return failure(&id, IdentityError::NotFound);
     }
     let secret = format!("{ISSUED_KEY_PREFIX}{}", token());

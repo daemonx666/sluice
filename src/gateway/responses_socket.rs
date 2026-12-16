@@ -36,6 +36,7 @@ pub async fn upgrade(
     let Some(caller) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     audit.caller = caller.to_owned();
     let issued = g.auth.issued_key_digest(&headers, None);
     {
@@ -137,11 +138,7 @@ async fn open(
         send_error(&mut client, err).await;
         return;
     };
-    if !catalog.config.callers[&caller]
-        .models
-        .iter()
-        .any(|allowed| allowed == &alias)
-    {
+    if !g.caller_allows_model(&catalog, &caller, &alias) {
         let err = reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
         send_error(&mut client, err).await;
         return;

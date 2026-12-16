@@ -53,6 +53,14 @@ async fn set_role(
         Ok(value) => value,
         Err(err) => return *err,
     };
+    // The relay team has no managers: site roles cover its administration.
+    if g.relay
+        .as_ref()
+        .is_some_and(|relay| relay.config.public_team == team)
+    {
+        audit(&actor, ACTION, "failed", &id);
+        return crate::admin_http::error(&id, StatusCode::CONFLICT, "relay_team_managed");
+    }
     let result = match timeout(IO_TIMEOUT, to_bytes(req.into_body(), 4096)).await {
         Ok(Ok(bytes)) => match serde_json::from_slice::<RoleUpdate>(&bytes) {
             Ok(update) => match timeout(

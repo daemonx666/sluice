@@ -212,6 +212,28 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
     if call_versions.len() != 1 || call_versions[0].get::<_, i64>(0) != 1 {
         return Err("unsupported PostgreSQL business MCP schema".into());
     }
+    let relay_schema_exists: bool = tx
+        .query_one("SELECT to_regclass('sluice_relay_schema') IS NOT NULL", &[])
+        .map_err(|_| err())?
+        .get(0);
+    if !relay_schema_exists {
+        if exists {
+            let ddl = super::relay::SCHEMA
+                .replace("INTEGER", "BIGINT")
+                .replace("BLOB", "BYTEA");
+            tx.batch_execute(&ddl).map_err(|_| err())?;
+        }
+        tx.batch_execute("CREATE TABLE sluice_relay_schema (version BIGINT PRIMARY KEY NOT NULL); INSERT INTO sluice_relay_schema(version) VALUES(1)")
+            .map_err(|_| err())?;
+    }
+    let relay_versions = tx
+        .query("SELECT version FROM sluice_relay_schema", &[])
+        .map_err(|_| err())?;
+    if relay_versions.len() != 1 || relay_versions[0].get::<_, i64>(0) != 1 {
+        return Err("unsupported PostgreSQL relay schema".into());
+    }
+    // Schema snapshots carry no rows; seed the relay revision row on both paths.
+    tx.batch_execute(super::relay::SEED).map_err(|_| err())?;
     tx.batch_execute("CREATE TABLE IF NOT EXISTS sluice_account_guards(caller TEXT NOT NULL,currency TEXT NOT NULL,PRIMARY KEY(caller,currency))").map_err(|_| err())?;
     for (kind, name, _) in &schema {
         if kind != "table" {
@@ -227,6 +249,11 @@ pub(super) fn initialize_postgres(client: &mut Client) -> Result<(), String> {
         ),
         (
             "sluice_business_mcp_schema",
+            vec![("version", "bigint")],
+            vec!["version"],
+        ),
+        (
+            "sluice_relay_schema",
             vec![("version", "bigint")],
             vec!["version"],
         ),

@@ -11,8 +11,9 @@ impl Transaction<'_> {
         admission: &Admission,
     ) -> Result<(), Limited> {
         self.check_ip(admission)?;
-        if let Some(entry) = self.state.callers.get_mut(caller) {
-            entry.check(self.now, "caller")?;
+        let now = self.now;
+        if let Some(entry) = self.caller_entry(caller, admission.identity.caller_limits.as_ref())? {
+            entry.check(now, "caller")?;
         }
         for (rule, entry) in &mut self.state.rules {
             if rule.matches_request(caller, &admission.identity)
@@ -42,11 +43,7 @@ impl Transaction<'_> {
                 admission.rules.push(permit);
             }
         }
-        admission.caller = self
-            .state
-            .callers
-            .get_mut(caller)
-            .and_then(|entry| entry.commit(self.now));
+        self.commit_caller(caller, admission);
         admission.request_charged = true;
     }
 }

@@ -156,11 +156,11 @@ pub fn client_ip() -> Option<IpAddr> {
     CLIENT_IP.try_with(|ip| *ip).ok().flatten()
 }
 
-async fn authenticate<'a>(
-    auth: &'a crate::auth::Auth,
-    headers: &'a axum::http::HeaderMap,
+async fn authenticate(
+    auth: &crate::auth::Auth,
+    headers: &axum::http::HeaderMap,
     native: Option<&'static str>,
-) -> Result<Option<&'a str>, StatusCode> {
+) -> Result<Option<String>, StatusCode> {
     checked_identity(
         auth.recognizable_caller_key(headers, native),
         auth.identify_with_header(headers, native),
@@ -169,11 +169,11 @@ async fn authenticate<'a>(
     .await
 }
 
-async fn checked_identity<'a>(
+async fn checked_identity(
     recognized: bool,
-    lookup: impl std::future::Future<Output = Option<&'a str>>,
+    lookup: impl std::future::Future<Output = Option<String>>,
     deadline: Duration,
-) -> Result<Option<&'a str>, StatusCode> {
+) -> Result<Option<String>, StatusCode> {
     if !recognized {
         return Ok(None);
     }
@@ -263,7 +263,7 @@ pub async fn middleware(
                 );
             }
         };
-        if let Some(caller) = caller {
+        if let Some(caller) = caller.as_deref() {
             if g.config.traffic.ip.is_some() && client.is_none() {
                 return denied(
                     &req,
@@ -385,7 +385,7 @@ mod tests {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 None
             } else {
-                Some("caller")
+                Some("caller".to_owned())
             }
         };
         assert_eq!(

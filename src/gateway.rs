@@ -85,6 +85,7 @@ pub struct Gateway {
     pub(crate) stripe: Option<crate::stripe::Stripe>,
     pub(crate) oidc: Option<crate::oidc::Oidc>,
     pub(crate) local_auth: Option<crate::local_auth::LocalAuth>,
+    pub(crate) relay: Option<Arc<crate::relay::Relay>>,
     pub(crate) login_attempts: crate::oidc_http::LoginAttempts,
     pub(crate) realtime_cancel: tokio_util::sync::CancellationToken,
     pub(crate) realtime_tasks: tokio_util::task::TaskTracker,
@@ -114,11 +115,7 @@ impl Gateway {
     }
 
     pub(crate) fn model_allowed(&self, caller: &str, alias: &str) -> bool {
-        self.catalog()
-            .config
-            .callers
-            .get(caller)
-            .is_some_and(|caller| caller.models.iter().any(|model| model == alias))
+        self.caller_allows_model(&self.catalog(), caller, alias)
     }
 
     pub(crate) fn catalog_status(&self) -> (Arc<CatalogSnapshot>, usize, usize) {
@@ -200,7 +197,13 @@ impl Gateway {
             .as_ref()
             .map(|jobs| crate::deployment_jobs::JobStore::open(jobs, config.usage.as_ref()))
             .transpose()?;
-        let auth = Auth::load(&config, usage.as_ref())?;
+        let relay = config
+            .relay
+            .as_ref()
+            .map(crate::relay::Relay::load)
+            .transpose()?
+            .map(Arc::new);
+        let auth = Auth::load(&config, usage.as_ref(), relay.clone())?;
         let pricing = config
             .usage
             .as_ref()
@@ -362,6 +365,7 @@ impl Gateway {
             stripe,
             oidc,
             local_auth,
+            relay,
             login_attempts: crate::oidc_http::LoginAttempts::default(),
             realtime_cancel: tokio_util::sync::CancellationToken::new(),
             realtime_tasks: tokio_util::task::TaskTracker::new(),
@@ -573,9 +577,12 @@ pub async fn models(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
     let Some(name) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let name = name.as_str();
     audit.caller = name.to_owned();
-    let rows: Vec<_> = catalog.config.callers[name]
-        .models
+    let Some(allowed) = g.caller_models(&catalog, name) else {
+        return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
+    };
+    let rows: Vec<_> = allowed
         .iter()
         .map(|alias| {
             let mut model = json!({"id":alias,"object":"model","created":0,"owned_by":"sluice"});
@@ -610,15 +617,20 @@ pub async fn moderations(State(g): State<Arc<Gateway>>, req: Request) -> Respons
     forward(&g, req, Operation::Moderations, None).await
 }
 
-fn default_moderation_model<'a>(config: &'a Config, caller: &str) -> Option<&'a str> {
+fn default_moderation_model<'a>(config: &Config, allowed: &'a [String]) -> Option<&'a str> {
     const DEFAULT: &str = "omni-moderation-latest";
-    let eligible = config.callers[caller].models.iter().filter(|alias| {
-        config.models[*alias].iter().any(|target| {
-            config.upstreams[&target.upstream]
-                .models
-                .get(&target.model)
-                .is_some_and(|profile| profile.protocols.contains(&Protocol::Moderations))
-        })
+    let eligible = allowed.iter().filter(|alias| {
+        config
+            .models
+            .get(*alias)
+            .into_iter()
+            .flatten()
+            .any(|target| {
+                config.upstreams[&target.upstream]
+                    .models
+                    .get(&target.model)
+                    .is_some_and(|profile| profile.protocols.contains(&Protocol::Moderations))
+            })
     });
     if let Some(alias) = eligible.clone().find(|alias| alias.as_str() == DEFAULT) {
         return Some(alias);
@@ -803,6 +815,7 @@ async fn forward(
     let Some(name) = g.auth.identify_with_header(req.headers(), key_header).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let name = name.as_str();
     let dispatch = g
         .auth
         .dispatcher(g.auth.issued_key_digest(req.headers(), key_header));
@@ -1081,10 +1094,7 @@ async fn forward(
                 );
             }
         };
-        if !catalog.config.callers[name]
-            .models
-            .contains(&record.binding.alias)
-        {
+        if !g.caller_allows_model(&catalog, name, &record.binding.alias) {
             return reject(&mut audit, StatusCode::NOT_FOUND, "job_not_found");
         }
         audit.alias.clone_from(&record.binding.alias);
@@ -1160,6 +1170,11 @@ async fn forward(
     } else {
         None
     };
+    let allowed_models = if operation == Operation::Moderations {
+        g.caller_models(&catalog, name).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let Some(alias) = (if resource {
         previous.as_ref().map(|record| record.alias.as_str())
     } else if operation == Operation::GeminiCacheCreate {
@@ -1167,17 +1182,13 @@ async fn forward(
             .as_str()
             .and_then(|model| model.strip_prefix("models/"))
     } else if operation == Operation::Moderations && input.get("model").is_none_or(Value::is_null) {
-        default_moderation_model(&catalog.config, name)
+        default_moderation_model(&catalog.config, &allowed_models)
     } else {
         path_model.or_else(|| input["model"].as_str())
     }) else {
         return reject(&mut audit, StatusCode::BAD_REQUEST, "model_required");
     };
-    if !catalog.config.callers[name]
-        .models
-        .iter()
-        .any(|allowed| allowed == alias)
-    {
+    if !g.caller_allows_model(&catalog, name, alias) {
         return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
     }
     if previous
@@ -2444,7 +2455,11 @@ pub(crate) async fn require_shared_usage(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if request.uri().path() != "/healthz" && !g.shared_usage_ready().await {
+    // Health and the admin status stay reachable: status reads only this
+    // node's memory and is how an operator watches a store outage recover.
+    if !matches!(request.uri().path(), "/healthz" | "/admin/v1/status")
+        && !g.shared_usage_ready().await
+    {
         let mut audit = Audit::with_headers(request.headers());
         audit.route_revision = g.routing.current_revision();
         return reject(
@@ -2480,13 +2495,10 @@ async fn reserve_caller_budget(
             "billing_circuit_open",
         )));
     }
-    let Some(policy) = usage
-        .budget
-        .as_ref()
-        .and_then(|budget| budget.callers.get(&audit.caller))
-    else {
+    let Some(policy) = g.budget_policy(&audit.caller) else {
         return Ok(());
     };
+    let policy = &policy;
     if !g
         .pricing
         .as_ref()
@@ -2499,15 +2511,10 @@ async fn reserve_caller_budget(
         )));
     }
     let options = crate::usage_store::ReserveOptions {
-        wallet_enabled: usage
-            .wallet
-            .as_ref()
-            .is_some_and(|wallet| wallet.callers.contains(&audit.caller)),
-        required_alias: usage
-            .subscriptions
-            .as_ref()
-            .filter(|config| config.required_callers.contains(&audit.caller))
-            .map(|_| audit.alias.as_str()),
+        wallet_enabled: g.wallet_enabled(&audit.caller),
+        required_alias: g
+            .subscription_required(&audit.caller)
+            .then_some(audit.alias.as_str()),
     };
     let store = g.usage.as_ref().expect("validated budget has store");
     let currency = &g

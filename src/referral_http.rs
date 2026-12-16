@@ -22,7 +22,7 @@ async fn context<'a>(
     g: &'a Gateway,
     headers: &HeaderMap,
     id: &str,
-) -> Result<(&'a str, &'a Store, &'a str), Box<Response>> {
+) -> Result<(String, &'a Store, &'a str), Box<Response>> {
     let caller = g
         .auth
         .identify(headers)
@@ -35,12 +35,7 @@ async fn context<'a>(
             "referrals_not_found",
         )));
     };
-    if config.referrals.is_none()
-        || config
-            .wallet
-            .as_ref()
-            .is_none_or(|wallet| !wallet.callers.contains(caller))
-    {
+    if config.referrals.is_none() || !g.wallet_enabled(&caller) {
         return Err(Box::new(error(
             id,
             StatusCode::NOT_FOUND,
@@ -73,6 +68,7 @@ pub async fn status(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
         Ok(value) => value,
         Err(response) => return *response,
     };
+    let caller = caller.as_str();
     match timeout_at(
         Instant::now() + TIMEOUT,
         store.referral_status(caller, currency),
@@ -95,6 +91,7 @@ pub async fn issue(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respons
         Ok(value) => value,
         Err(response) => return *response,
     };
+    let caller = caller.as_str();
     match timeout_at(
         Instant::now() + TIMEOUT,
         store.issue_referral_code(caller, currency),
@@ -123,6 +120,7 @@ pub async fn bind(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         Ok(value) => value,
         Err(response) => return *response,
     };
+    let caller = caller.as_str();
     let deadline = Instant::now() + TIMEOUT;
     let body = match timeout_at(deadline, to_bytes(req.into_body(), MAX_BODY)).await {
         Ok(Ok(body)) => body,

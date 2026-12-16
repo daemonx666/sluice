@@ -21,9 +21,23 @@
   <main class="wrap">
     <section id="login" class="login" aria-labelledby="login-title">
       <h1 id="login-title">连接 Sluice 运维台</h1>
+      <form id="account-form">
+        <h2>站点账号登录</h2>
+        <label for="account-login">用户名或邮箱</label>
+        <input id="account-login" required autocomplete="username" spellcheck="false">
+        <label for="account-password">密码</label>
+        <input id="account-password" type="password" required autocomplete="current-password">
+        <button class="primary" type="submit">下一步</button>
+      </form>
+      <form id="account-code-form" hidden>
+        <label for="account-code">身份验证器中的 6 位验证码</label>
+        <input id="account-code" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+        <button class="primary" type="submit">登录</button>
+      </form>
       <form id="login-form">
-        <label for="admin-key">管理员 Key</label>
-        <input id="admin-key" type="password" required autocomplete="off" spellcheck="false">
+        <h2>管理员 Key</h2>
+        <label for="admin-key">管理员 Key（已在本站登录时可留空）</label>
+        <input id="admin-key" type="password" autocomplete="off" spellcheck="false">
         <button class="primary" type="submit">连接</button>
       </form>
       <p id="login-result" role="status"></p>

@@ -49,6 +49,7 @@ mod provider_bills_http;
 mod realtime_audio;
 mod realtime_transport;
 mod referral_http;
+mod relay;
 mod response_cache;
 mod response_context;
 mod response_store;
@@ -126,6 +127,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let state = Arc::new(gateway);
     state.claim_usage_authority().await?;
+    if let (Some(relay), Some(store)) = (state.relay.as_ref(), state.usage.as_ref()) {
+        relay.refresh(store).await?;
+        relay.refresh_directory(store).await?;
+        if state.local_auth.is_some() {
+            relay.prepare_setup(store).await?;
+        } else {
+            tracing::warn!(
+                event = "relay_setup_unavailable",
+                "relay site accounts need [local_auth]; the admin console accepts admin keys only"
+            );
+        }
+    }
     #[cfg(unix)]
     let reload = start_reload(Arc::clone(&state), path)?;
     let listener = TcpListener::bind(addr).await?;
@@ -137,6 +150,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let probes = tokio::spawn(probe::run(Arc::clone(&state)));
     let business_watch = tokio::spawn(business_mcp::watch(Arc::clone(&state)));
     let bill_feeds = tokio::spawn(provider_bill_feeds::run(Arc::clone(&state)));
+    let relay_settings = tokio::spawn(relay::run(Arc::clone(&state)));
     let deployment_jobs = state
         .deployment_jobs
         .as_ref()
@@ -342,9 +356,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let app = identity_http::routes(app);
     let app = oidc_http::routes(app);
     let app = local_auth_http::routes(app);
+    let app = relay::http::routes(app);
     let app = member_keys_http::routes(app);
     let app = team_members_http::routes(app);
-    let mut app = provider_bills_http::routes(app);
+    let mut app = provider_bills_http::routes(app).layer(axum::middleware::from_fn_with_state(
+        Arc::clone(&state),
+        relay::admin_session::middleware,
+    ));
     if state.uses_shared_usage() {
         app = app.layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -372,6 +390,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         probes.abort();
         business_watch.abort();
         bill_feeds.abort();
+        relay_settings.abort();
         #[cfg(unix)]
         reload.abort();
     })

@@ -97,6 +97,7 @@ pub async fn announcements(State(g): State<Arc<Gateway>>, headers: HeaderMap) ->
     } else {
         None
     };
+    let caller = caller.as_deref();
     let visible = g
         .config
         .portal_announcements
@@ -153,6 +154,7 @@ pub async fn mark_announcement_read(
     let Some(caller) = g.auth.identify(&headers).await else {
         return admin_http::error(&request_id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     let Some(now) = crate::auth::unix_seconds() else {
         return admin_http::error(
             &request_id,

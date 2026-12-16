@@ -18,10 +18,11 @@ mod preferences;
 mod provider_bills;
 mod referrals;
 mod refunds;
+mod relay;
 mod subscriptions;
 mod vouchers;
 mod wallet;
-pub use budget::{BudgetConfig, BudgetError, ReserveOptions};
+pub use budget::{BudgetConfig, BudgetError, BudgetPolicy, ReserveOptions};
 pub(crate) use business_mcp::{CallIntent, CallOutcome};
 use database::{Connection, PgConnection, Queries, Row};
 pub(crate) use dispatch::DispatchIntent;
@@ -37,7 +38,10 @@ pub(crate) use preferences::Preferences;
 pub use provider_bills::{ProviderBillError, ProviderBillInput};
 pub(crate) use referrals::ReferralError;
 pub(crate) use refunds::{RefundError, RefundState, RefundUpdate};
-use rusqlite::{OpenFlags, TransactionBehavior, params};
+pub(crate) use relay::{
+    DirectoryError, NewUser, RELAY_PAGE, RelayStoreError, SettingWrite, UserPatch,
+};
+use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -129,16 +133,21 @@ impl UsageConfig {
         }
         if let Some(wallet) = &self.wallet {
             wallet.validate()?;
-            let budget = self
-                .budget
-                .as_ref()
-                .ok_or("usage wallet requires a budget")?;
-            if wallet
-                .callers
-                .iter()
-                .any(|id| !budget.callers.contains_key(id))
-            {
-                return Err("each wallet caller must have a budget policy".into());
+            if self.pricing.is_none() {
+                return Err("usage wallet requires pricing".into());
+            }
+            if !wallet.callers.is_empty() {
+                let budget = self
+                    .budget
+                    .as_ref()
+                    .ok_or("usage wallet requires a budget")?;
+                if wallet
+                    .callers
+                    .iter()
+                    .any(|id| !budget.callers.contains_key(id))
+                {
+                    return Err("each wallet caller must have a budget policy".into());
+                }
             }
         }
         if let Some(subscriptions) = &self.subscriptions {
@@ -232,8 +241,98 @@ pub struct Store {
     sender: mpsc::Sender<Command>,
     connection: Arc<Mutex<Connection>>,
     failed: Arc<AtomicBool>,
+    recovery: Arc<Mutex<Option<WriteRecovery>>>,
     authority_fingerprint: Option<String>,
     postgres: bool,
+}
+
+const RETRY_INITIAL: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WriteRecovery {
+    pub request_id: String,
+    pub failed_at: u64,
+    pub retries: u64,
+}
+
+/// Owns the single ledger connection writer. A failed write fails the store
+/// closed (readiness false, new reservations refused) but does not end the
+/// thread: the same record is retried with backoff, and `write_record` treats
+/// an already committed request as written, so an unknown COMMIT outcome is
+/// never charged twice. Records queued behind it are kept and written after.
+struct Writer {
+    connection: Arc<Mutex<Connection>>,
+    failed: Arc<AtomicBool>,
+    recovery: Arc<Mutex<Option<WriteRecovery>>>,
+    retry: Duration,
+}
+
+impl Writer {
+    fn run(self, mut receiver: mpsc::Receiver<Command>) {
+        while let Some(command) = receiver.blocking_recv() {
+            match command {
+                Command::Record(mut record, completion) => {
+                    let result = self.write(&mut record);
+                    // A waiting request learns the outcome of the first attempt only;
+                    // it must not hang for the length of an outage.
+                    if let Some(completion) = completion {
+                        let _ = completion.send(result);
+                    }
+                    if result.is_err() && !self.recover(&receiver, &mut record) {
+                        return;
+                    }
+                }
+                Command::Flush(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    }
+
+    fn write(&self, record: &mut UsageRecord) -> Result<(), ()> {
+        self.connection
+            .lock()
+            .map_err(|_| ())
+            .and_then(|mut conn| write_record(&mut conn, record))
+    }
+
+    fn set_recovery(&self, state: Option<WriteRecovery>) {
+        if let Ok(mut current) = self.recovery.lock() {
+            *current = state;
+        }
+    }
+
+    /// Returns false only when every sender is gone while retrying (shutdown).
+    fn recover(&self, receiver: &mpsc::Receiver<Command>, record: &mut UsageRecord) -> bool {
+        self.failed.store(true, Ordering::Release);
+        let failed_at = crate::auth::unix_seconds().unwrap_or_default();
+        tracing::error!(event = "usage_store_write_failed", request_id = %record.request_id);
+        let mut delay = self.retry;
+        let mut retries = 0u64;
+        loop {
+            self.set_recovery(Some(WriteRecovery {
+                request_id: record.request_id.clone(),
+                failed_at,
+                retries,
+            }));
+            std::thread::sleep(delay);
+            if receiver.is_closed() {
+                tracing::error!(event = "usage_store_write_abandoned", request_id = %record.request_id, retries);
+                return false;
+            }
+            retries += 1;
+            if self.write(record).is_ok() {
+                break;
+            }
+            tracing::warn!(event = "usage_store_write_retry_failed", request_id = %record.request_id, retries);
+            delay = (delay * 2).min(RETRY_MAX);
+        }
+        self.set_recovery(None);
+        self.failed.store(false, Ordering::Release);
+        tracing::info!(event = "usage_store_write_recovered", request_id = %record.request_id, retries);
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -337,7 +436,7 @@ impl Store {
                 status INTEGER, dispatched INTEGER NOT NULL, PRIMARY KEY(request_id, attempt_index)
             );
             PRAGMA user_version = 1;").map_err(|_| "failed to migrate usage store".to_string())?,
-            1..=21 => {
+            1..=22 => {
                 tx.prepare("SELECT request_id FROM usage_requests LIMIT 0")
                     .and_then(|_|tx.prepare("SELECT request_id FROM usage_attempts LIMIT 0"))
                     .map_err(|_|"usage store is not a usage database".to_owned())?;
@@ -467,6 +566,11 @@ impl Store {
             tx.pragma_update(None, "user_version", 21)
                 .map_err(|_| "failed to advance business MCP calls schema".to_owned())?;
         }
+        if version <= 21 {
+            relay::migrate(&tx).map_err(|_| "failed to migrate relay settings".to_owned())?;
+            tx.pragma_update(None, "user_version", 22)
+                .map_err(|_| "failed to advance relay schema".to_owned())?;
+        }
         let identity: (i64, String) = tx
             .query_row(
                 "SELECT singleton,uuid FROM usage_registry_identity WHERE singleton=1",
@@ -520,42 +624,32 @@ impl Store {
         };
         let connection = Arc::new(Mutex::new(connection));
         let failed = Arc::new(AtomicBool::new(false));
-        let (sender, mut receiver) = mpsc::channel::<Command>(QUEUE_CAPACITY);
-        let writer_connection = Arc::clone(&connection);
-        let writer_failed = Arc::clone(&failed);
+        let recovery = Arc::new(Mutex::new(None));
+        let (sender, receiver) = mpsc::channel::<Command>(QUEUE_CAPACITY);
+        let writer = Writer {
+            connection: Arc::clone(&connection),
+            failed: Arc::clone(&failed),
+            recovery: Arc::clone(&recovery),
+            retry: RETRY_INITIAL,
+        };
         std::thread::Builder::new()
             .name("usage-writer".into())
-            .spawn(move || {
-                while let Some(command) = receiver.blocking_recv() {
-                    match command {
-                        Command::Record(mut record, completion) => {
-                            let result = writer_connection
-                                .lock()
-                                .map_err(|_| ())
-                                .and_then(|mut conn| write_record(&mut conn, &mut record));
-                            if let Some(completion) = completion {
-                                let _ = completion.send(result);
-                            }
-                            if result.is_err() {
-                                writer_failed.store(true, Ordering::Release);
-                                tracing::error!(event = "usage_store_write_failed");
-                                break;
-                            }
-                        }
-                        Command::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            })
+            .spawn(move || writer.run(receiver))
             .map_err(|_| "failed to start usage store writer".to_string())?;
         Ok(Self {
             sender,
             connection,
             failed,
+            recovery,
             authority_fingerprint,
             postgres: config.postgres_enabled(),
         })
+    }
+
+    /// The record the writer is retrying after a failed write, if any. While it
+    /// is set the store reports not ready and refuses new billable work.
+    pub fn write_recovery(&self) -> Option<WriteRecovery> {
+        self.recovery.lock().ok().and_then(|state| state.clone())
     }
 
     pub fn authority_fingerprint(&self) -> Option<&str> {
@@ -749,6 +843,22 @@ fn write_record(conn: &mut Connection, record: &mut UsageRecord) -> Result<(), (
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| ())?;
+    // A retry after an unknown COMMIT outcome finds its own row: already written.
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT caller FROM usage_requests WHERE request_id=?1",
+            [&record.request_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ())?;
+    if let Some(caller) = existing {
+        return if caller == record.caller {
+            Ok(())
+        } else {
+            Err(())
+        };
+    }
     if record
         .attempts
         .iter()
@@ -787,4 +897,104 @@ fn write_record(conn: &mut Connection, record: &mut UsageRecord) -> Result<(), (
     }
     budget::finish(&tx, record)?;
     tx.commit().map_err(|_| ())
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    fn sample(request_id: &str, caller: &str) -> UsageRecord {
+        UsageRecord {
+            request_id: request_id.into(),
+            caller: caller.into(),
+            alias: "chat".into(),
+            protocol: "chat_completions".into(),
+            outcome: "success".into(),
+            upstream: "up".into(),
+            account: "acct".into(),
+            model: "m".into(),
+            status: 200,
+            started_at: 1,
+            duration_ms: 2,
+            first_byte_ms: None,
+            prompt_tokens: Some(3),
+            completion_tokens: Some(4),
+            total_tokens: Some(7),
+            cached_input_tokens: None,
+            cache_write_input_tokens: None,
+            currency: None,
+            charge: None,
+            upstream_cost_micros: None,
+            attempts: Vec::new(),
+        }
+    }
+
+    fn rows(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM usage_requests", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn rewriting_a_committed_request_is_a_no_op() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        Store::migrate_sqlite(&mut db).unwrap();
+        let mut conn = Connection::Sqlite(db);
+        assert!(write_record(&mut conn, &mut sample("r1", "alice")).is_ok());
+        assert!(write_record(&mut conn, &mut sample("r1", "alice")).is_ok());
+        // The same id claimed by another caller is a ledger conflict, not a retry.
+        assert!(write_record(&mut conn, &mut sample("r1", "bob")).is_err());
+        let Connection::Sqlite(db) = &conn else {
+            unreachable!()
+        };
+        assert_eq!(rows(db), 1);
+    }
+
+    #[test]
+    fn writer_fails_closed_then_recovers_without_losing_queued_records() {
+        let path =
+            std::env::temp_dir().join(format!("sluice-writer-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut db = rusqlite::Connection::open(&path).unwrap();
+        Store::migrate_sqlite(&mut db).unwrap();
+        db.busy_timeout(Duration::ZERO).unwrap();
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let recovery = Arc::new(Mutex::new(None));
+        let writer = Writer {
+            connection: Arc::new(Mutex::new(Connection::Sqlite(db))),
+            failed: Arc::clone(&failed),
+            recovery: Arc::clone(&recovery),
+            retry: Duration::from_millis(20),
+        };
+        let (sender, receiver) = mpsc::channel(8);
+        let thread = std::thread::spawn(move || writer.run(receiver));
+
+        let (done, first) = oneshot::channel();
+        sender
+            .blocking_send(Command::Record(Box::new(sample("r1", "alice")), Some(done)))
+            .unwrap();
+        // The waiting request hears about the first failure right away.
+        assert_eq!(first.blocking_recv().unwrap(), Err(()));
+        assert!(failed.load(Ordering::Acquire));
+        sender
+            .blocking_send(Command::Record(Box::new(sample("r2", "alice")), None))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        let state = recovery.lock().unwrap().clone().unwrap();
+        assert_eq!(state.request_id, "r1");
+        assert!(state.retries >= 1);
+
+        blocker.execute_batch("COMMIT").unwrap();
+        let (flushed, wait) = oneshot::channel();
+        sender.blocking_send(Command::Flush(flushed)).unwrap();
+        wait.blocking_recv().unwrap();
+        assert!(!failed.load(Ordering::Acquire));
+        assert!(recovery.lock().unwrap().is_none());
+        assert_eq!(rows(&blocker), 2);
+
+        drop(sender);
+        thread.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
 }

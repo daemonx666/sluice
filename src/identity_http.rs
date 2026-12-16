@@ -197,6 +197,19 @@ async fn change(
             error(&id, StatusCode::BAD_REQUEST, "invalid_identity"),
         );
     }
+    // Relay users are managed through /admin/v1/users, which keeps the member,
+    // its caller binding and the relay row together.
+    if g.relay
+        .as_ref()
+        .is_some_and(|relay| relay.config.public_team == team)
+    {
+        return finish(
+            &actor,
+            action,
+            &id,
+            error(&id, StatusCode::CONFLICT, "relay_team_managed"),
+        );
+    }
     if matches!(operation, Change::BindKey)
         && caller
             .as_ref()
@@ -299,6 +312,7 @@ async fn own_identity(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Resp
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     let owner = if let Some(store) = &g.usage {
         match timeout(TIMEOUT, store.identity_owner(caller)).await {
             Ok(Ok(owner)) => owner,

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sluice 安装向导</title>
+  <link rel="stylesheet" href="/admin/console.css">
+  <script src="/setup/setup.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-inner">
+      <span class="brand">Sluice<span>安装向导</span></span>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="login" aria-labelledby="setup-title">
+      <h1 id="setup-title">创建超级管理员</h1>
+      <form id="account-step">
+        <p>安装令牌在网关启动日志里，事件名 <code>relay_setup_token</code>。每个节点重启后会换新令牌。</p>
+        <label for="setup-token">安装令牌</label>
+        <input id="setup-token" required autocomplete="off" spellcheck="false">
+        <label for="setup-username">用户名</label>
+        <input id="setup-username" required autocomplete="username" spellcheck="false" minlength="3" maxlength="32">
+        <label for="setup-email">邮箱（可选）</label>
+        <input id="setup-email" type="email" autocomplete="email">
+        <label for="setup-password">密码</label>
+        <input id="setup-password" type="password" required autocomplete="new-password" minlength="12">
+        <label for="setup-confirm">再次输入密码</label>
+        <input id="setup-confirm" type="password" required autocomplete="new-password" minlength="12">
+        <button class="primary" type="submit">下一步</button>
+      </form>
+      <form id="totp-step" hidden>
+        <p>超级管理员必须绑定身份验证器。在验证器应用中手动添加下面的密钥，或打开链接。</p>
+        <label for="totp-secret">密钥</label>
+        <input id="totp-secret" readonly spellcheck="false">
+        <p><a id="totp-uri" href="#">在本机验证器中打开</a></p>
+        <label for="totp-code">验证器显示的 6 位验证码</label>
+        <input id="totp-code" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+        <button class="primary" type="submit">完成绑定</button>
+      </form>
+      <div id="done-step" hidden>
+        <p>超级管理员已创建，安装入口已关闭。下面的恢复码只显示这一次，每个只能用一次，请离线保存。</p>
+        <textarea id="recovery-codes" rows="10" readonly></textarea>
+        <p><a href="/admin">进入运维台，用用户名、密码和验证码登录</a></p>
+      </div>
+      <p id="setup-result" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

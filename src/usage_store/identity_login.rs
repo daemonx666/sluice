@@ -212,7 +212,7 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             let db=connection.lock().map_err(|_|IdentityError::Unavailable)?;
             type SessionRow = (String, String, i64, Option<i64>, Option<i64>, String, Option<Vec<u8>>);
-            let row: Option<SessionRow> = db.query_row("SELECT s.team_id,s.member_id,s.expires_at,t.revoked_at,m.revoked_at,m.role,s.assurance FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1",[digest.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(sql)?;
+            let row: Option<SessionRow> = db.query_row("SELECT s.team_id,s.member_id,s.expires_at,t.revoked_at,m.revoked_at,m.role,s.assurance FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1 AND NOT EXISTS (SELECT 1 FROM relay_users r WHERE r.team_id=s.team_id AND r.member_id=s.member_id AND r.status<>'active')",[digest.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional().map_err(sql)?;
             let Some((team,member,expires,tr,mr,role,stored_assurance))=row else {return Ok(None);};
             if !valid_identity_id(&team)||!valid_identity_id(&member)||expires<0||tr.is_some_and(|v|v<0)||mr.is_some_and(|v|v<0) {return Err(IdentityError::Unavailable);}
             if stored_assurance.as_ref().is_some_and(|v|v.len()!=32) {return Err(IdentityError::Unavailable);}

@@ -3,7 +3,6 @@ use argon2::{
     Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::hmac;
 use serde::Deserialize;
 use std::{
@@ -137,22 +136,8 @@ fn argon() -> Argon2<'static> {
 }
 
 fn parse_keyring(raw: &str) -> Result<BTreeMap<String, [u8; 32]>, String> {
-    if raw.len() > 8192 {
-        return Err("invalid local authentication keyring".into());
-    }
-    let encoded: BTreeMap<String, String> =
-        serde_json::from_str(raw).map_err(|_| "invalid local authentication keyring")?;
-    let mut keys = BTreeMap::new();
-    for (id, value) in encoded {
-        let bytes = STANDARD
-            .decode(value)
-            .map_err(|_| "invalid local authentication keyring")?;
-        keys.insert(
-            id,
-            <[u8; 32]>::try_from(bytes).map_err(|_| "invalid local authentication keyring")?,
-        );
-    }
-    Ok(keys)
+    crate::local_auth_crypto::parse_keyring(raw)
+        .map_err(|_| "invalid local authentication keyring".to_owned())
 }
 
 impl LocalAuth {
@@ -341,6 +326,7 @@ impl LocalAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     fn config(origin: &str, rp_id: &str, loopback: bool) -> Config {
         Config {

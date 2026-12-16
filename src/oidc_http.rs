@@ -163,6 +163,10 @@ async fn issue_invitation(
         Ok(value) => value,
         Err(err) => return err,
     };
+    if let Err((status, code)) = g.relay_member_guard(&team, &member).await {
+        audit(&actor, ACTION, "forbidden", &id);
+        return error(&id, status, code);
+    }
     let result = if let (true, Some(store), Some(now)) =
         (g.oidc.is_some() || g.local_auth.is_some(), &g.usage, now())
     {

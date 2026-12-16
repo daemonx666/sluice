@@ -757,6 +757,31 @@ Passkey 注册或登录校验失败后，本次挑战作废，需要重新发起
 
 签发和撤销需要成员会话。列表优先显示仍有效的 Key，再显示最近的过期与撤销记录。Key 在退出门户后仍有效，直到到期或因所属权限被撤销。
 
+## 公开中转站（开发中）
+
+`[relay]` 把网关变成面向公众的中转站：站点用户存在数据库里，不用改配置、不用重启。第一批已完成用户与分组、站点设置、后台账号和安装向导；注册、第三方登录、渠道、充值和用户控制台在后续批次。[完整配置](examples/relay.toml) · [规格](docs/plans/2026-12-07-relay-station.md)
+
+- 依赖 `[usage]`（钱包和定价）、`[management] identity = true` 和 `[local_auth]`。配置里的调用方照常工作，但 ID 不能以 `u_` 开头。
+- 每个站点用户都是公开团队（默认 `public`）的成员，绑定一个形如 `u_<20 位>` 的调用方。钱包、预算、用量和限流都按这个调用方计算。新用户钱包为空，可用 `POST /admin/v1/wallet/adjustments` 调整余额。每次请求预留的金额是站点设置 `billing.reservation_micros`，默认 10000 微单位。
+- 分组决定可用模型（`["*"]` 表示全部）、每分钟请求数、并发和每日额度。分组的价格倍率目前只保存，还不参与扣费，所有分组都按 `[usage.pricing]` 的售价计费。分组外的模型返回 404 `model_not_found`，不会转发到上游。`default` 分组不能删除，有用户的分组也不能删除。
+- 禁用用户后，他的 Key 和会话在所有节点上立即失效。其他修改在 `settings_poll_seconds`（默认 5 秒）内同步到所有节点。
+
+首次启动时，如果还没有完成设置的超级管理员，每个节点会在日志里打印一次性安装令牌（事件 `relay_setup_token`）。打开 `/setup`，填写令牌、用户名、密码，再绑定验证器，就完成了设置。之后 `/setup` 永久返回 404。
+
+站点用户可以被授予站点角色，用用户名或邮箱、密码和验证码登录 `/admin`。超级管理员（`root`）拥有除部署以外的全部写入范围；管理员（`admin`）不能修改站点设置、配置和扩展，也不能授予或修改站点角色。会话写操作要求 `Origin` 与站点地址一致，并且 5 分钟内登录过。部署任务和原始 TOML 的应用、暂存、回滚只能用管理 Key 发起。管理员不能给带站点角色的用户签发邀请或恢复令牌，公开团队也不能设置团队经理。审计日志按调用方 ID 记录操作人（`user:u_...`），不记录用户名和邮箱。
+
+| 操作 | 端点 |
+| --- | --- |
+| 分组 | `GET`、`POST /admin/v1/groups`；`PUT`、`DELETE /admin/v1/groups/{id}`（带 `expected_revision`） |
+| 用户 | `GET`、`POST /admin/v1/users`（`search`、`group`、`after`、`limit`）；`GET`、`PATCH /admin/v1/users/{caller}` |
+| 站点设置 | `GET`、`PUT /admin/v1/settings`；公开部分 `GET /v1/site` |
+| 轮换设置密钥 | `POST /admin/v1/settings/keyring/rotate` |
+| 用户名或邮箱登录 | `POST /v1/auth/local/login`，JSON 为 `{"login":"...","password":"..."}` |
+
+密钥类设置（如 `turnstile.secret_key`）用 `[relay]` 的密钥环加密后存库，接口只返回是否已设置和末四位。轮换时先把新密钥加入密钥环、改 `active_key_id` 并重启所有节点，再调用轮换接口；返回的 `resealed` 为 0 后才可以移除旧密钥。启动时会逐条解密，缺少密钥时拒绝启动。
+
+用量库升级到 SQLite 第 22 版，PostgreSQL 增量建表，都不使用 CHECK 约束。`sluice migrate-usage-postgres` 会把站点设置、分组和用户一起迁到 PostgreSQL。
+
 ## 用户门户
 
 打开 `/portal`，使用调用方 API Key 进入模型广场、Playground、钱包和个人设置。目录只显示当前调用方有权使用的模型，列出声明的能力和销售费率。Playground 使用现有 Chat Completions 接口，可切换流式输出和停止请求。钱包显示余额、预留和最近流水，并支持兑换码。浏览器仅在当前页面会话内持有 Key。
@@ -934,7 +959,7 @@ sh scripts/package-macos-desktop.sh ./target/release/sluice ./Sluice.app "$PWD/s
 
 [配置示例](examples/shared-postgres-usage.toml)使用一个可写 PostgreSQL 实例为多个网关共享钱包、预算、订阅、订单、退款、对账与团队身份。各节点使用同一个 PostgreSQL schema、Redis 命名空间和账本业务配置。为每个节点分配独立的 `node_id`。默认配置继续使用 SQLite。
 
-数据库连接字符串由 `SLUICE_USAGE_POSTGRES_URL` 提供。TCP 连接默认启用 TLS 并验证证书和主机名。仅在 IP 回环测试环境中可设置 `sslmode=disable`。应用账号需要读取、写入和初始化专用 schema 的权限。运维侧可以通过 `/readyz` 检查 Redis 与账本可用性。出站已登记而用量未确定的请求保留预留，Viewer 可通过 `GET /admin/v1/usage/pending?caller=app` 查阅并交给已有对账流程。库故障后的 PG 连接会尝试重新建立并核对账本标识。用量写入失败会触发准入保护，恢复服务前应对账并重启故障节点。
+数据库连接字符串由 `SLUICE_USAGE_POSTGRES_URL` 提供。TCP 连接默认启用 TLS 并验证证书和主机名。仅在 IP 回环测试环境中可设置 `sslmode=disable`。应用账号需要读取、写入和初始化专用 schema 的权限。运维侧可以通过 `/readyz` 检查 Redis 与账本可用性。出站已登记而用量未确定的请求保留预留，Viewer 可通过 `GET /admin/v1/usage/pending?caller=app` 查阅并交给已有对账流程。库故障后的 PG 连接会尝试重新建立并核对账本标识。用量写入失败时，该节点停止接受计费请求（`/readyz` 返回 503），并按 1 秒起、最长 30 秒的退避重写同一条记录。重写按请求 ID 幂等，不会重复扣费；写入成功后自动恢复就绪，不需要重启。恢复期间 `/admin/v1/status` 的 `usage_store` 字段显示正在重写的请求 ID，这个接口在账本不可用时仍可访问。
 
 ### 从 SQLite 快照迁移
 
@@ -1044,6 +1069,9 @@ python3 -B tests/deployments.py
 python3 -B tests/desktop.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/moderation.py
 python3 -B tests/admin_api.py
+python3 -B tests/relay_users.py
+python3 -B tests/relay_admin.py
+python3 -B tests/relay_settings.py
 python3 tests/credential_adapters.py
 python3 -m venv /tmp/sluice-openai-sdk-venv
 /tmp/sluice-openai-sdk-venv/bin/python -m pip install openai==2.48.0 websockets==15.0.1 anthropic==0.125.0 google-genai==1.47.0
@@ -1059,6 +1087,7 @@ python3 -B tests/distributed_traffic.py
 python3 -B tests/backup_restore.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/egress.py
 /tmp/sluice-openai-sdk-venv/bin/python -B tests/responses_ws.py
+/tmp/sluice-openai-sdk-venv/bin/python -B tests/relay_realtime.py
 ```
 
 运维台浏览器验收可在独立虚拟环境执行。
@@ -1069,6 +1098,7 @@ python3 -m venv /tmp/sluice-browser-venv
 /tmp/sluice-browser-venv/bin/python -m playwright install chromium
 /tmp/sluice-browser-venv/bin/python -B tests/admin_console.py
 /tmp/sluice-browser-venv/bin/python -B tests/user_portal.py
+/tmp/sluice-browser-venv/bin/python -B tests/relay_console.py
 ```
 
 管理 MCP 与业务 MCP 的兼容性验收使用官方 Python SDK，业务 MCP 的双节点准入用例需要 `redis-server`。
@@ -1079,5 +1109,7 @@ python3.13 -m venv /tmp/sluice-mcp-sdk-venv
 /tmp/sluice-mcp-sdk-venv/bin/python -B tests/admin_mcp.py
 /tmp/sluice-mcp-sdk-venv/bin/python -B tests/business_mcp.py
 ```
+
+中转站的双节点同步和账本断库恢复验收需要 PostgreSQL 和 `redis-server`：`TEST_PG_DSN=... python3 -B tests/relay_postgres.py`。
 
 业务 MCP 调用记录的迁移演练需要上一版本二进制（`TEST_BUSINESS_MCP_LEGACY_BINARY`），PostgreSQL 部分另需 `TEST_PG_DSN`、`psql` 和 `redis-server`：`python3 -B tests/business_mcp_migration.py`。

@@ -86,16 +86,17 @@ pub async fn snapshot(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Resp
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     let Some(config) = g.config.usage.as_ref() else {
         return error(&id, StatusCode::SERVICE_UNAVAILABLE, "budget_unavailable");
     };
-    let (Some(store), Some(budget), Some(pricing)) = (&g.usage, &config.budget, &config.pricing)
-    else {
+    let (Some(store), Some(pricing)) = (&g.usage, &config.pricing) else {
         return error(&id, StatusCode::SERVICE_UNAVAILABLE, "budget_unavailable");
     };
-    let Some(policy) = budget.callers.get(caller) else {
+    let Some(policy) = g.budget_policy(caller) else {
         return error(&id, StatusCode::NOT_FOUND, "budget_not_configured");
     };
+    let policy = &policy;
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return error(&id, StatusCode::SERVICE_UNAVAILABLE, "budget_unavailable");
     };

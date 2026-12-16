@@ -68,19 +68,13 @@ async fn wallet_store<'a>(
     g: &'a Gateway,
     headers: &HeaderMap,
     id: &str,
-) -> Result<(&'a str, &'a Store), Box<Response>> {
+) -> Result<(String, &'a Store), Box<Response>> {
     let caller = g
         .auth
         .identify(headers)
         .await
         .ok_or_else(|| Box::new(error(id, StatusCode::UNAUTHORIZED, "invalid_api_key")))?;
-    if !g
-        .config
-        .usage
-        .as_ref()
-        .and_then(|usage| usage.wallet.as_ref())
-        .is_some_and(|wallet| wallet.callers.contains(caller))
-    {
+    if !g.wallet_enabled(&caller) {
         return Err(Box::new(error(
             id,
             StatusCode::NOT_FOUND,
@@ -112,6 +106,7 @@ pub async fn create(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         Ok(value) => value,
         Err(rejection) => return *rejection,
     };
+    let caller = caller.as_str();
     let Some((stripe, config)) = g.stripe.as_ref().zip(g.config.stripe.as_ref()) else {
         return error(&id, StatusCode::NOT_FOUND, "stripe_not_configured");
     };
@@ -173,6 +168,7 @@ pub async fn order(
         Ok(value) => value,
         Err(rejection) => return *rejection,
     };
+    let caller = caller.as_str();
     if !public_id(&order_id) {
         return order_error(&id, OrderError::NotFound);
     }

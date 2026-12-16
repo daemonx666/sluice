@@ -56,7 +56,7 @@ fn valid_owner(owner: &KeyOwner) -> Result<i64, IdentityError> {
     i64::try_from(owner.now).map_err(|_| IdentityError::Invalid)
 }
 fn authorize(tx: &Transaction<'_>, owner: &KeyOwner, now: i64) -> Result<(), IdentityError> {
-    let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1 AND s.team_id=?2 AND s.member_id=?3 AND s.expires_at>max(?4,unixepoch()) AND m.revoked_at IS NULL AND t.revoked_at IS NULL)",params![owner.session.as_slice(),owner.team,owner.member,now],|r|r.get(0)).map_err(sql)?;
+    let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identity_login_sessions s JOIN identity_members m ON m.team_id=s.team_id AND m.id=s.member_id JOIN identity_teams t ON t.id=s.team_id WHERE s.digest=?1 AND s.team_id=?2 AND s.member_id=?3 AND s.expires_at>max(?4,unixepoch()) AND m.revoked_at IS NULL AND t.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM relay_users r WHERE r.team_id=s.team_id AND r.member_id=s.member_id AND r.status<>'active'))",params![owner.session.as_slice(),owner.team,owner.member,now],|r|r.get(0)).map_err(sql)?;
     if valid && super::local_auth_store::session_current(tx, &owner.session)? {
         Ok(())
     } else {
@@ -100,7 +100,7 @@ pub(super) fn resolve_at(
     digest: &[u8; 32],
     now: i64,
 ) -> Result<Option<String>, IdentityError> {
-    let caller:Option<String>=db.query_row("SELECT k.caller FROM identity_issued_keys k JOIN identity_keys c ON c.caller=k.caller AND c.team_id=k.team_id AND c.member_id=k.member_id JOIN identity_members m ON m.team_id=k.team_id AND m.id=k.member_id JOIN identity_teams t ON t.id=k.team_id WHERE k.digest=?1 AND k.expires_at>max(?2,unixepoch()) AND k.revoked_at IS NULL AND c.revoked_at IS NULL AND m.revoked_at IS NULL AND t.revoked_at IS NULL",params![digest.as_slice(),now],|r|r.get(0)).optional().map_err(sql)?;
+    let caller:Option<String>=db.query_row("SELECT k.caller FROM identity_issued_keys k JOIN identity_keys c ON c.caller=k.caller AND c.team_id=k.team_id AND c.member_id=k.member_id JOIN identity_members m ON m.team_id=k.team_id AND m.id=k.member_id JOIN identity_teams t ON t.id=k.team_id WHERE k.digest=?1 AND k.expires_at>max(?2,unixepoch()) AND k.revoked_at IS NULL AND c.revoked_at IS NULL AND m.revoked_at IS NULL AND t.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM relay_users r WHERE r.team_id=k.team_id AND r.member_id=k.member_id AND r.status<>'active')",params![digest.as_slice(),now],|r|r.get(0)).optional().map_err(sql)?;
     if caller.as_ref().is_some_and(|s| !valid_identity_caller(s)) {
         return Err(IdentityError::Unavailable);
     }

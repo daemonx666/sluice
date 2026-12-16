@@ -135,7 +135,12 @@ impl DistributedTraffic {
             .collect();
         let id = hashed(&[request_id]);
         let attempt = hashed(&[request_id, "1"]);
-        let (cr, cc) = limits(config.callers.get(caller));
+        let (cr, cc) = limits(
+            config
+                .callers
+                .get(caller)
+                .or(identity.caller_limits.as_ref()),
+        );
         let (ir, ic) = limits(config.ip.as_ref());
         let script = Script::new(ACQUIRE_REQUEST);
         let mut invoke = script.prepare_invoke();

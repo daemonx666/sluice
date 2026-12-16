@@ -59,6 +59,7 @@ impl DispatchAuth<'_> {
 pub struct Auth {
     credentials: Vec<(String, String)>,
     identity: Option<Store>,
+    relay: Option<std::sync::Arc<crate::relay::Relay>>,
 }
 
 impl Auth {
@@ -80,10 +81,19 @@ impl Auth {
             team: owner.as_ref().map(|owner| owner.team.clone()),
             member: owner.map(|owner| owner.member),
             key,
+            caller_limits: self
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.access(caller))
+                .and_then(|access| access.group.traffic_limits()),
         })
     }
 
-    pub fn load(config: &Config, usage: Option<&Store>) -> Result<Self, String> {
+    pub fn load(
+        config: &Config,
+        usage: Option<&Store>,
+        relay: Option<std::sync::Arc<crate::relay::Relay>>,
+    ) -> Result<Self, String> {
         let mut credentials: Vec<(String, String)> = Vec::new();
         for (name, caller) in &config.callers {
             let key = env::var(&caller.key_env)
@@ -114,9 +124,13 @@ impl Auth {
                 identity = Some(store.clone());
             }
         }
+        if relay.is_some() && identity.is_none() {
+            return Err("relay users require the identity store".into());
+        }
         Ok(Self {
             credentials,
             identity,
+            relay,
         })
     }
 
@@ -198,22 +212,26 @@ impl Auth {
         }
     }
 
+    /// The caller behind a request's key: a configured caller, or the owner of
+    /// a managed key that is either configured or an active relay user.
     pub async fn identify_with_header(
         &self,
         headers: &HeaderMap,
         native: Option<&'static str>,
-    ) -> Option<&str> {
+    ) -> Option<String> {
         let key = Self::header_key(headers, native)?;
         if let Some(caller) = self.identify_key(key) {
-            return self.allows(caller).await.then_some(caller);
+            return self.allows(caller).await.then(|| caller.to_owned());
         }
         let owned = self.resolve_issued(issued_digest(key)?).await?;
-        self.credentials
-            .iter()
-            .find_map(|(caller, _)| (caller == &owned).then_some(caller.as_str()))
+        if self.credentials.iter().any(|(caller, _)| caller == &owned) {
+            return Some(owned);
+        }
+        let (relay, store) = (self.relay.as_ref()?, self.identity.as_ref()?);
+        relay.ensure_access(store, &owned).await.map(|_| owned)
     }
 
-    pub async fn identify(&self, headers: &HeaderMap) -> Option<&str> {
+    pub async fn identify(&self, headers: &HeaderMap) -> Option<String> {
         self.identify_with_header(headers, None).await
     }
 }
@@ -242,10 +260,11 @@ mod tests {
         let auth = Auth {
             credentials: vec![("team".into(), "secret".into())],
             identity: None,
+            relay: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, HeaderValue::from_static("bEaReR secret"));
-        assert_eq!(auth.identify(&headers).await, Some("team"));
+        assert_eq!(auth.identify(&headers).await.as_deref(), Some("team"));
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
         assert_eq!(auth.identify(&headers).await, None);
         headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));

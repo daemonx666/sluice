@@ -1,4 +1,9 @@
-use crate::{admin_state::AdminError, auth::Auth, gateway::Gateway};
+use crate::{
+    admin_state::AdminError,
+    auth::Auth,
+    gateway::Gateway,
+    relay::{SiteRole, admin_session::SessionAdmin},
+};
 use axum::{
     Json,
     body::to_bytes,
@@ -59,6 +64,8 @@ enum WriteScope {
     IdentityRecovery,
     Extensions,
     Configuration,
+    Settings,
+    Users,
 }
 
 impl WriteScope {
@@ -81,6 +88,9 @@ impl WriteScope {
             "extension_install" | "extension_activate" | "extension_rollback"
             | "extension_invoke" => Some(Self::Extensions),
             "preview" | "cluster_desired_revision" => Some(Self::Configuration),
+            "site_settings_update" | "site_keyring_rotate" => Some(Self::Settings),
+            "relay_group_create" | "relay_group_update" | "relay_group_delete"
+            | "relay_user_create" | "relay_user_update" => Some(Self::Users),
             _ => None,
         }
     }
@@ -268,17 +278,87 @@ pub(crate) fn audit(actor: &str, action: &'static str, result: &'static str, req
     // Identity changes made with a static key are attributed to the service
     // credential; they never imply a member's recent sign-in.
     if action.starts_with("identity_") {
+        let auth_method = if actor.starts_with("user:") {
+            "site_session"
+        } else {
+            "operator_key"
+        };
         tracing::info!(
             event = "admin_action",
             actor,
             action,
             result,
             request_id,
-            auth_method = "operator_key"
+            auth_method
         );
     } else {
         tracing::info!(event = "admin_action", actor, action, result, request_id);
     }
+}
+
+impl WriteScope {
+    /// Scopes a relay user's site role grants. Deployment jobs stay bound to
+    /// an admin key; settings, configuration and extensions need the root role.
+    fn for_site_role(self, role: SiteRole) -> bool {
+        match self {
+            Self::Deployment => false,
+            Self::Settings | Self::Configuration | Self::Extensions => role == SiteRole::Root,
+            _ => true,
+        }
+    }
+
+    const ALL: [Self; 13] = [
+        Self::Deployment,
+        Self::Finance,
+        Self::Identity,
+        Self::IdentityTeams,
+        Self::IdentityMembers,
+        Self::IdentityKeys,
+        Self::IdentityInvitations,
+        Self::IdentityRoles,
+        Self::IdentityRecovery,
+        Self::Extensions,
+        Self::Configuration,
+        Self::Settings,
+        Self::Users,
+    ];
+}
+
+fn site_write_scopes(role: SiteRole) -> Vec<WriteScope> {
+    WriteScope::ALL
+        .into_iter()
+        .filter(|scope| scope.for_site_role(role))
+        .collect()
+}
+
+/// A relay user signed in to the console with a session cookie. Writes need
+/// the configured origin and a sign-in within the last five minutes.
+fn authenticate_session(
+    session: &SessionAdmin,
+    operator: bool,
+    id: &str,
+    action: &'static str,
+) -> Result<(String, Role), Response> {
+    let actor = session.actor.as_str();
+    if operator || action == "extension_invoke" {
+        if !session.same_origin {
+            audit(actor, action, "forbidden", id);
+            return Err(error(id, StatusCode::FORBIDDEN, "invalid_admin_origin"));
+        }
+        if !WriteScope::for_action(action).is_some_and(|scope| scope.for_site_role(session.role)) {
+            audit(actor, action, "insufficient_scope", id);
+            return Err(error(id, StatusCode::FORBIDDEN, "insufficient_admin_scope"));
+        }
+        if !session.recent {
+            audit(actor, action, "forbidden", id);
+            return Err(error(
+                id,
+                StatusCode::FORBIDDEN,
+                "recent_authentication_required",
+            ));
+        }
+    }
+    Ok((session.actor.clone(), Role::Operator))
 }
 
 pub(crate) fn authenticate(
@@ -288,6 +368,11 @@ pub(crate) fn authenticate(
     id: &str,
     action: &'static str,
 ) -> Result<(String, Role), Response> {
+    if !headers.contains_key(header::AUTHORIZATION)
+        && let Some(session) = crate::relay::admin_session::current()
+    {
+        return authenticate_session(&session, operator, id, action);
+    }
     let Some((actor, role)) = g
         .management
         .as_ref()
@@ -457,7 +542,13 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
         .collect();
     let discovery = model_discovery(&catalog.config, &accounts);
     let mut admin = json!({"id":actor,"role":role});
-    if role == Role::Operator
+    if let Some(session) = crate::relay::admin_session::current()
+        && session.actor == actor
+    {
+        admin["site_role"] = json!(session.role);
+        admin["write_scopes"] = json!(site_write_scopes(session.role));
+        admin["recent_authentication"] = json!(session.recent);
+    } else if role == Role::Operator
         && let Some(scopes) = g
             .config
             .management
@@ -468,10 +559,19 @@ pub(crate) async fn status_for(g: Arc<Gateway>, id: String, actor: String, role:
         admin["write_scopes"] = json!(scopes);
     }
     audit(&actor, "status", "success", &id);
+    let usage_store = g.usage.as_ref().map(|store| {
+        let recovery = store.write_recovery();
+        json!({"state": if recovery.is_some() {"recovering"} else {"ready"}, "write_recovery": recovery})
+    });
+    // Revisions this node has applied, to spot a node lagging behind others.
+    let relay = g.relay.as_ref().map(|relay| {
+        let (directory_revision, users) = relay.directory_status();
+        json!({"settings_revision": relay.settings().revision, "directory_revision": directory_revision, "users": users})
+    });
     response(
         &id,
         StatusCode::OK,
-        json!({"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"catalog_revision":routing_revision,"catalog_live_generations":live_generations,"catalog_max_generations":max_generations,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some(),"response_cache":g.response_cache.as_ref().map(|cache| cache.status()),"scheduler":g.routing.scheduler_status(),"websocket_lifecycle":crate::metrics::websocket_lifecycle_status()}),
+        json!({"usage_store":usage_store,"relay":relay,"revision":revisions.revision,"active_revision":revisions.active_revision,"routing_revision":routing_revision,"catalog_revision":routing_revision,"catalog_live_generations":live_generations,"catalog_max_generations":max_generations,"config_pending":revisions.pending,"file_cluster_revision":revisions.file_cluster_revision,"admin":admin,"models":models,"canaries":canaries,"callers":callers,"accounts":accounts,"model_discovery":discovery,"cluster_enabled":g.cluster.is_some(),"response_cache":g.response_cache.as_ref().map(|cache| cache.status()),"scheduler":g.routing.scheduler_status(),"websocket_lifecycle":crate::metrics::websocket_lifecycle_status()}),
     )
 }
 

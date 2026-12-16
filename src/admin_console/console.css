@@ -44,6 +44,9 @@ textarea { font: .875rem/1.65 "IBM Plex Mono", Menlo, monospace; resize: vertica
 .login { max-width: 37rem; border-top: .22rem solid var(--accent); background: var(--surface); padding: clamp(1rem, 4vw, 2.5rem); }
 .login h1 { margin-bottom: 1.6rem; }
 .login button { margin-block-start: .7rem; }
+.login form + form { margin-block-start: 1.6rem; padding-block-start: 1.4rem; border-top: 1px solid var(--line); }
+.login form h2 { font-size: 1.05rem; }
+.login label + input + label { margin-block-start: .7rem; }
 .overview { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: end; }
 .summary { border-inline-start: 2px solid var(--accent); padding-inline-start: 1rem; font-weight: 650; }
 .revision, nav { font-size: .875rem; }

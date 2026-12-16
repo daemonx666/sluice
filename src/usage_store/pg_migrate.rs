@@ -57,7 +57,26 @@ const TABLES: &[&str] = &[
     "provider_bills",
     "provider_bill_lines",
     "business_mcp_calls",
+    "relay_state",
+    "site_settings",
+    "relay_groups",
+    "relay_users",
 ];
+
+/// Rows every initialized destination already holds (the relay revision row
+/// and the default group). They are not user data: an otherwise empty
+/// destination is still empty, and the source's own rows replace them.
+fn seed_only(table: &str) -> Option<&'static str> {
+    match table {
+        "relay_state" => Some(
+            "SELECT NOT EXISTS(SELECT 1 FROM relay_state WHERE singleton<>1 OR settings_revision<>0 OR directory_revision<>0 OR setup_completed_at IS NOT NULL)",
+        ),
+        "relay_groups" => {
+            Some("SELECT NOT EXISTS(SELECT 1 FROM relay_groups WHERE id<>'default' OR revision<>0)")
+        }
+        _ => None,
+    }
+}
 const GATE: i64 = 7214901123142871;
 const ERROR: &str = "usage migration failed";
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -132,7 +151,7 @@ fn source_snapshot(path: &Path) -> Result<(Connection, String), String> {
     let version: i64 = copy
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|_| ERROR.to_owned())?;
-    if !(1..=21).contains(&version) {
+    if !(1..=22).contains(&version) {
         return Err("unsupported migration source version".into());
     }
     copy.prepare("SELECT request_id FROM usage_requests LIMIT 0")
@@ -224,6 +243,10 @@ fn value(value: ValueRef<'_>, kind: &Type) -> Result<Param, String> {
 fn import_rows(tx: &mut postgres::Transaction<'_>, source: &Connection) -> Result<usize, String> {
     let mut count = 0usize;
     for &table in TABLES {
+        if seed_only(table).is_some() {
+            tx.batch_execute(&format!("DELETE FROM \"{table}\""))
+                .map_err(|_| ERROR.to_owned())?;
+        }
         let imported = import_table(tx, source, table, table)?;
         count = count.checked_add(imported).ok_or(ERROR)?;
     }
@@ -287,11 +310,16 @@ pub(super) fn import(config: &UsageConfig, source: &Path) -> Result<usize, Strin
         return Err("invalid migration history".into());
     }
     for &table in TABLES {
-        let exists: bool = tx
-            .query_one(&format!("SELECT EXISTS(SELECT 1 FROM \"{table}\")"), &[])
-            .map_err(|_| ERROR.to_owned())?
-            .get(0);
-        if exists {
+        let empty: bool = match seed_only(table) {
+            Some(sql) => tx.query_one(sql, &[]),
+            None => tx.query_one(
+                &format!("SELECT NOT EXISTS(SELECT 1 FROM \"{table}\")"),
+                &[],
+            ),
+        }
+        .map_err(|_| ERROR.to_owned())?
+        .get(0);
+        if !empty {
             return Err("usage destination is not empty".into());
         }
     }
@@ -517,7 +545,7 @@ mod tests {
         let mut sqlite = rusqlite::Connection::open_in_memory().unwrap();
         super::Store::migrate_sqlite(&mut sqlite).unwrap();
         let identity: Vec<String> = sqlite
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'identity_%'")
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'identity_%' OR name LIKE 'relay_%' OR name='site_settings')")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()

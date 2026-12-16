@@ -46,6 +46,7 @@ pub async fn list(
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     if uri.query().is_some() {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_subscription_query");
     }
@@ -114,6 +115,7 @@ pub async fn purchase(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let Some(caller) = g.auth.identify(req.headers()).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     let Some(config) = &g.config.usage else {
         return error(&id, StatusCode::NOT_FOUND, "subscriptions_not_found");
     };

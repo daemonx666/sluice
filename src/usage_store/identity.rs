@@ -143,12 +143,15 @@ fn owner(tx: &impl Queries, caller: &str) -> Result<Option<(IdentityOwner, bool)
         Option<String>,
         Option<i64>,
     );
-    let result:Option<Row>=tx.query_row(
-        "SELECT k.team_id,k.member_id,k.revoked_at,t.id,t.revoked_at,m.id,m.revoked_at FROM identity_keys k
+    // A disabled relay user keeps its member row; the relay status decides.
+    let result:Option<(Row, Option<String>)>=tx.query_row(
+        "SELECT k.team_id,k.member_id,k.revoked_at,t.id,t.revoked_at,m.id,m.revoked_at,r.status FROM identity_keys k
          LEFT JOIN identity_teams t ON t.id=k.team_id LEFT JOIN identity_members m ON m.team_id=k.team_id AND m.id=k.member_id
-         WHERE k.caller=?1",[caller],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))
+         LEFT JOIN relay_users r ON r.team_id=k.team_id AND r.member_id=k.member_id
+         WHERE k.caller=?1",[caller],|r|Ok(((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?),r.get(7)?))
     ).optional().map_err(|_|IdentityError::Unavailable)?;
-    let Some((team, member, key_rev, team_found, team_rev, member_found, member_rev)) = result
+    let Some(((team, member, key_rev, team_found, team_rev, member_found, member_rev), relay)) =
+        result
     else {
         return Ok(None);
     };
@@ -161,7 +164,8 @@ fn owner(tx: &impl Queries, caller: &str) -> Result<Option<(IdentityOwner, bool)
     }
     let allowed = read_time(key_rev)?.is_none()
         && read_time(team_rev)?.is_none()
-        && read_time(member_rev)?.is_none();
+        && read_time(member_rev)?.is_none()
+        && relay.as_deref().is_none_or(|status| status == "active");
     Ok(Some((IdentityOwner { team, member }, allowed)))
 }
 pub(super) fn caller_allowed(db: &impl Queries, caller: &str) -> Result<bool, IdentityError> {
@@ -421,7 +425,7 @@ impl Store {
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
             let conn=connection.lock().map_err(|_|IdentityError::Unavailable)?;
-            let mut stmt=conn.prepare("SELECT t.id,t.revoked_at,(SELECT COUNT(*) FROM identity_members m WHERE m.team_id=t.id),(SELECT COUNT(*) FROM identity_keys k WHERE k.team_id=t.id) FROM identity_teams t ORDER BY t.id LIMIT 1025").map_err(|_|IdentityError::Unavailable)?;
+            let mut stmt=conn.prepare("SELECT t.id,t.revoked_at,(SELECT COUNT(*) FROM identity_members m WHERE m.team_id=t.id),(SELECT COUNT(*) FROM identity_keys k WHERE k.team_id=t.id) FROM identity_teams t WHERE NOT EXISTS (SELECT 1 FROM relay_users r WHERE r.team_id=t.id) ORDER BY t.id LIMIT 1025").map_err(|_|IdentityError::Unavailable)?;
             let rows=stmt.query_map(rusqlite::params![],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).map_err(|_|IdentityError::Unavailable)?;
             let mut result=Vec::new();
             for row in rows {

@@ -118,12 +118,12 @@ async fn authenticate(g: &Gateway, headers: &HeaderMap, id: &str) -> Result<Call
         .map_err(|_| unavailable())?;
     let name = identified.ok_or_else(|| unauthorized(id))?;
     let digest = g.auth.issued_key_digest(headers, None);
-    let identity = match timeout(IDENTITY_TIMEOUT, g.auth.traffic_identity(name, digest)).await {
+    let identity = match timeout(IDENTITY_TIMEOUT, g.auth.traffic_identity(&name, digest)).await {
         Ok(Ok(identity)) => identity,
         _ => return Err(unavailable()),
     };
     Ok(Caller {
-        name: name.to_owned(),
+        name,
         identity,
         digest,
     })

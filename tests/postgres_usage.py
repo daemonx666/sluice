@@ -84,7 +84,15 @@ class PostgresUsage(unittest.TestCase):
                     LOCAL_SHARED_ACCOUNT=ACCOUNT, LOCAL_SHARED_CALLER_A=CALLER_A,
                     LOCAL_SHARED_CALLER_B=CALLER_B, LOCAL_SHARED_VIEWER=VIEWER,
                     LOCAL_SHARED_OPERATOR=OPERATOR, LOCAL_SHARED_BUDGET_ADMIN="shared-local-budget-admin",
-                    TEST_STRIPE_KEY=STRIPE_KEY, TEST_STRIPE_WEBHOOK=WEBHOOK_SECRET)
+                    TEST_STRIPE_KEY=STRIPE_KEY, TEST_STRIPE_WEBHOOK=WEBHOOK_SECRET,
+                    **self.extra_environment())
+
+    def extra_config(self, port):
+        """TOML appended to every gateway's config; subclasses add sections here."""
+        return ""
+
+    def extra_environment(self):
+        return {}
 
     def start_gateway(self, db, namespace, *, sqlite=False, must_fail=False, binary=None):
         port = free_port()
@@ -142,6 +150,7 @@ models = ["chat"]
 key_env = "LOCAL_SHARED_CALLER_B"
 models = ["chat"]
 ''')
+        path.write_text(path.read_text() + self.extra_config(port))
         if self._testMethodName == "test_team_traffic_aggregates_members_across_nodes":
             path.write_text(path.read_text() + '\n[[traffic.rules]]\nid="team"\nteam="alpha"\nlimits={requests_per_minute=1}\n')
         if self._testMethodName == "test_response_cache_settles_zero_cost_in_postgres":

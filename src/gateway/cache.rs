@@ -71,7 +71,8 @@ pub async fn list(
     else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
-    audit.caller = caller.to_owned();
+    audit.caller.clone_from(&caller);
+    let caller = caller.as_str();
     let Some(store) = &g.gemini_cache else {
         return reject(
             &mut audit,
@@ -95,11 +96,7 @@ pub async fn list(
     let next = has_next.then(|| rows.last().expect("nonempty page").0.public_id.clone());
     let visible: Vec<Value> = rows
         .into_iter()
-        .filter(|(binding, _)| {
-            catalog.config.callers[caller]
-                .models
-                .contains(&binding.alias)
-        })
+        .filter(|(binding, _)| g.caller_allows_model(&catalog, caller, &binding.alias))
         .map(|(_, metadata)| metadata)
         .collect();
     let mut body = json!({"cachedContents":visible});

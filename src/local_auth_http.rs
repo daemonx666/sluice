@@ -235,10 +235,39 @@ async fn register(State(g): State<Arc<Gateway>>, req: Request) -> Response {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
-    team: String,
-    member: String,
+    #[serde(default)]
+    team: Option<String>,
+    #[serde(default)]
+    member: Option<String>,
+    /// A relay user's username or email address, instead of team and member.
+    #[serde(default)]
+    login: Option<String>,
     password: String,
 }
+
+/// Member a relay sign-in name refers to. Unknown or disabled users map to a
+/// member that has no password, so the response and timing match a wrong
+/// password and misses share one rate-limit bucket that no user owns.
+async fn relay_member(g: &Gateway, login: String) -> Result<(String, String), ()> {
+    const NOBODY: &str = "relay-login-unknown";
+    let (Some(relay), Some(store)) = (g.relay.as_ref(), g.usage.as_ref()) else {
+        return Err(());
+    };
+    let team = relay.config.public_team.clone();
+    if login.len() > 320 {
+        return Ok((team, NOBODY.into()));
+    }
+    match timeout(IO_TIMEOUT, store.relay_user_by_login(login)).await {
+        Ok(Ok(Some(user)))
+            if user.status == crate::relay::directory::Status::Active && user.team_id == team =>
+        {
+            Ok((team, user.member_id))
+        }
+        Ok(Ok(_)) => Ok((team, NOBODY.into())),
+        _ => Err(()),
+    }
+}
+
 async fn login(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(out) = gate(&g, req.headers(), &id) {
@@ -247,13 +276,21 @@ async fn login(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let Some(input) = body::<Login>(req).await else {
         return denied(&id);
     };
-    if !crate::usage_store::valid_identity_id(&input.team)
-        || !crate::usage_store::valid_identity_id(&input.member)
+    let (team, member) = match (input.team, input.member, input.login) {
+        (Some(team), Some(member), None) => (team, member),
+        (None, None, Some(login)) if g.relay.is_some() => match relay_member(&g, login).await {
+            Ok(pair) => pair,
+            Err(()) => return unavailable(&id),
+        },
+        _ => return denied(&id),
+    };
+    if !crate::usage_store::valid_identity_id(&team)
+        || !crate::usage_store::valid_identity_id(&member)
         || input.password.len() > 1024
     {
         return denied(&id);
     }
-    match admission(&g, &input.team, &input.member).await {
+    match admission(&g, &team, &member).await {
         Ok(true) => {}
         Ok(false) => return error(&id, StatusCode::TOO_MANY_REQUESTS, "identity_rate_limited"),
         Err(()) => return unavailable(&id),
@@ -261,7 +298,7 @@ async fn login(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let (Some(local), Some(store), Some(now)) = (&g.local_auth, &g.usage, unix_seconds()) else {
         return unavailable(&id);
     };
-    let record = match timeout(IO_TIMEOUT, store.local_password(&input.team, &input.member)).await {
+    let record = match timeout(IO_TIMEOUT, store.local_password(&team, &member)).await {
         Ok(Ok(record)) => record,
         _ => return unavailable(&id),
     };
@@ -274,7 +311,7 @@ async fn login(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let Some(record) = record else {
         return denied(&id);
     };
-    pending(&g, &input.team, &input.member, &record, now, &id).await
+    pending(&g, &team, &member, &record, now, &id).await
 }
 fn base32(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -517,6 +554,10 @@ async fn issue_recovery(
         Ok(v) => v,
         Err(out) => return out,
     };
+    if let Err((status, code)) = g.relay_member_guard(&team, &member).await {
+        crate::admin_http::audit(&actor, ACTION, "forbidden", &id);
+        return error(&id, status, code);
+    }
     let result =
         if let (Some(_), Some(store), Some(now)) = (&g.local_auth, &g.usage, unix_seconds()) {
             let value = token();

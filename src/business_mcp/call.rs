@@ -188,20 +188,7 @@ async fn admit(g: &Gateway, caller: &Caller, request_id: &str) -> Result<Admitte
 /// Callers tied to a budget, wallet or subscription would need per-call
 /// settlement, which this release does not provide.
 fn billing_bound(g: &Gateway, caller: &str) -> bool {
-    g.config.usage.as_ref().is_some_and(|usage| {
-        usage
-            .budget
-            .as_ref()
-            .is_some_and(|budget| budget.callers.contains_key(caller))
-            || usage
-                .wallet
-                .as_ref()
-                .is_some_and(|wallet| wallet.callers.contains(caller))
-            || usage
-                .subscriptions
-                .as_ref()
-                .is_some_and(|plan| plan.required_callers.contains(caller))
-    })
+    g.budget_policy(caller).is_some() || g.wallet_enabled(caller) || g.subscription_required(caller)
 }
 
 fn with_retry(mut response: Response, seconds: u64) -> Response {

@@ -10,6 +10,7 @@ pub(crate) struct Keyring {
     keys: BTreeMap<String, [u8; 32]>,
 }
 
+#[derive(Clone)]
 pub(crate) struct SealedSecret {
     pub key_id: String,
     pub nonce: [u8; 12],
@@ -90,12 +91,117 @@ impl Keyring {
         Ok(value.to_vec())
     }
 
+    pub fn active_key_id(&self) -> &str {
+        &self.active
+    }
+
+    /// Seals an operator-entered secret (an upstream key, an OAuth client secret)
+    /// bound to the record that stores it, so a ciphertext copied to another row
+    /// or purpose does not open.
+    pub fn seal_bound(
+        &self,
+        purpose: &str,
+        id: &str,
+        secret: &[u8],
+    ) -> Result<SealedSecret, &'static str> {
+        if !(1..=MAX_BOUND_SECRET).contains(&secret.len()) {
+            return Err("invalid secret length");
+        }
+        let mut nonce = [0; 12];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "random unavailable")?;
+        let mut ciphertext = secret.to_vec();
+        self.key(&self.active)?
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(bound_aad(purpose, id)?),
+                &mut ciphertext,
+            )
+            .map_err(|_| "secret encryption failed")?;
+        Ok(SealedSecret {
+            key_id: self.active.clone(),
+            nonce,
+            ciphertext,
+        })
+    }
+
+    pub fn open_bound(
+        &self,
+        purpose: &str,
+        id: &str,
+        sealed: &SealedSecret,
+    ) -> Result<Vec<u8>, &'static str> {
+        let tag = aead::AES_256_GCM.tag_len();
+        if !(1 + tag..=MAX_BOUND_SECRET + tag).contains(&sealed.ciphertext.len()) {
+            return Err("invalid encrypted secret");
+        }
+        let mut ciphertext = sealed.ciphertext.clone();
+        let value = self
+            .key(&sealed.key_id)?
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(sealed.nonce),
+                aead::Aad::from(bound_aad(purpose, id)?),
+                &mut ciphertext,
+            )
+            .map_err(|_| "secret decryption failed")?;
+        Ok(value.to_vec())
+    }
+
+    /// Re-encrypts under the active key; None when it already uses it.
+    pub fn reseal_bound(
+        &self,
+        purpose: &str,
+        id: &str,
+        sealed: &SealedSecret,
+    ) -> Result<Option<SealedSecret>, &'static str> {
+        if sealed.key_id == self.active {
+            return Ok(None);
+        }
+        let plain = self.open_bound(purpose, id, sealed)?;
+        self.seal_bound(purpose, id, &plain).map(Some)
+    }
+
     fn key(&self, id: &str) -> Result<aead::LessSafeKey, &'static str> {
         let bytes = self.keys.get(id).ok_or("unknown encryption key")?;
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, bytes)
             .map_err(|_| "invalid encryption key")?;
         Ok(aead::LessSafeKey::new(key))
     }
+}
+
+/// Upper bound for a sealed operator secret; a cloud service-account JSON fits.
+pub(crate) const MAX_BOUND_SECRET: usize = 16 * 1024;
+
+fn bound_aad(purpose: &str, id: &str) -> Result<Vec<u8>, &'static str> {
+    if purpose.is_empty() || purpose.len() > 64 || id.is_empty() || id.len() > 256 {
+        return Err("invalid secret binding");
+    }
+    let mut bytes = b"sluice-bound-secret-v1\0".to_vec();
+    for value in [purpose, id] {
+        bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Parses a keyring env value: a JSON object of key ID to base64 32-byte keys.
+pub(crate) fn parse_keyring(raw: &str) -> Result<BTreeMap<String, [u8; 32]>, &'static str> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if raw.len() > 8192 {
+        return Err("invalid keyring");
+    }
+    let encoded: BTreeMap<String, String> =
+        serde_json::from_str(raw).map_err(|_| "invalid keyring")?;
+    let mut keys = BTreeMap::new();
+    for (id, value) in encoded {
+        let bytes = STANDARD.decode(value).map_err(|_| "invalid keyring")?;
+        keys.insert(
+            id,
+            <[u8; 32]>::try_from(bytes).map_err(|_| "invalid keyring")?,
+        );
+    }
+    Ok(keys)
 }
 
 fn aad(team: &str, member: &str, factor: &str, version: u64) -> Result<Vec<u8>, &'static str> {
@@ -182,6 +288,69 @@ mod tests {
             assert_eq!(matching_totp_step(secret, seconds, code, None), Some(step));
             assert_eq!(matching_totp_step(secret, seconds, code, Some(step)), None);
         }
+    }
+
+    #[test]
+    fn bound_secrets_open_only_where_sealed_and_rotate() {
+        let a = [7; 32];
+        let b = [8; 32];
+        let original = Keyring::new("a".into(), BTreeMap::from([("a".into(), a)])).unwrap();
+        let sealed = original
+            .seal_bound("channel_key", "c1/k1", b"sk-test")
+            .unwrap();
+        assert!(!sealed.ciphertext.windows(7).any(|w| w == b"sk-test"));
+        assert_eq!(
+            original
+                .open_bound("channel_key", "c1/k1", &sealed)
+                .unwrap(),
+            b"sk-test"
+        );
+        assert!(
+            original
+                .open_bound("channel_key", "c1/k2", &sealed)
+                .is_err()
+        );
+        assert!(original.open_bound("setting", "c1/k1", &sealed).is_err());
+        assert!(original.seal_bound("x", "y", b"").is_err());
+        assert!(
+            original
+                .seal_bound("x", "y", &vec![1; MAX_BOUND_SECRET + 1])
+                .is_err()
+        );
+        assert!(
+            original
+                .seal_bound("x", "y", &vec![1; MAX_BOUND_SECRET])
+                .is_ok()
+        );
+
+        let rotated = Keyring::new(
+            "b".into(),
+            BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+        )
+        .unwrap();
+        let resealed = rotated
+            .reseal_bound("channel_key", "c1/k1", &sealed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resealed.key_id, "b");
+        assert!(
+            rotated
+                .reseal_bound("channel_key", "c1/k1", &resealed)
+                .unwrap()
+                .is_none()
+        );
+        let only_new = Keyring::new("b".into(), BTreeMap::from([("b".into(), b)])).unwrap();
+        assert_eq!(
+            only_new
+                .open_bound("channel_key", "c1/k1", &resealed)
+                .unwrap(),
+            b"sk-test"
+        );
+        assert!(
+            only_new
+                .open_bound("channel_key", "c1/k1", &sealed)
+                .is_err()
+        );
     }
 
     #[test]

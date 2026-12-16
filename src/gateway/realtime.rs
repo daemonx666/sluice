@@ -42,6 +42,7 @@ pub async fn upgrade(
     let Some(caller) = g.auth.identify(&headers).await else {
         return reject(&mut audit, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     audit.caller = caller.to_owned();
     let issued = g.auth.issued_key_digest(&headers, None);
     {
@@ -64,7 +65,7 @@ pub async fn upgrade(
             "invalid_realtime_query",
         );
     };
-    if !catalog.config.callers[caller].models.contains(&alias) {
+    if !g.caller_allows_model(&catalog, caller, &alias) {
         return reject(&mut audit, StatusCode::NOT_FOUND, "model_not_found");
     }
     audit.alias.clone_from(&alias);

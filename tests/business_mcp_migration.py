@@ -49,7 +49,7 @@ class SqliteMigration(base.Drill):
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         current, port = self.start(BINARY, db=db, local_auth=False)
         with sqlite3.connect(db) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 21)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 22)
             sql = connection.execute("SELECT sql FROM sqlite_master WHERE name='business_mcp_calls'").fetchone()[0]
             self.assertNotIn("CHECK", sql.upper())
             self.assertIsNotNone(connection.execute(
@@ -62,7 +62,7 @@ class SqliteMigration(base.Drill):
         self.assertNotEqual(process.returncode, 0)
         self.assertEqual(sqlite_rows(db), [ROW])
         with sqlite3.connect(db) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 21)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 22)
         restored = self.root / "restored"
         result = subprocess.run([LEGACY, "restore", str(backup), str(restored)], cwd=ROOT,
                                 env=self.environment(legacy_config), capture_output=True, timeout=60)
@@ -73,7 +73,7 @@ class SqliteMigration(base.Drill):
         again, port = self.start(BINARY, db=restored / "usage.sqlite", local_auth=False)
         self.assertEqual(self.chat(port)[0], 200)
         with sqlite3.connect(restored / "usage.sqlite") as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 21)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 22)
 
 
 class PostgresMigration(base.PostgresDrill):

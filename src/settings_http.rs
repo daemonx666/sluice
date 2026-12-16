@@ -31,10 +31,11 @@ pub async fn get(
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     if uri.query().is_some() {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_settings_query");
     }
-    let Some(allowed) = catalog.config.callers.get(caller) else {
+    let Some(allowed) = g.caller_models(&catalog, caller) else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     let Some(store) = &g.usage else {
@@ -47,7 +48,7 @@ pub async fn get(
     if value
         .default_model
         .as_ref()
-        .is_some_and(|model| !allowed.models.contains(model))
+        .is_some_and(|model| !allowed.contains(model))
     {
         value.default_model = None;
     }
@@ -57,13 +58,13 @@ pub async fn get(
 pub async fn put(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let catalog = g.catalog();
     let id = uuid::Uuid::new_v4().to_string();
-    let Some(caller) = g.auth.identify(req.headers()).await.map(str::to_owned) else {
+    let Some(caller) = g.auth.identify(req.headers()).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     if req.uri().query().is_some() {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_settings_query");
     }
-    let Some(allowed) = catalog.config.callers.get(&caller) else {
+    let Some(allowed) = g.caller_models(&catalog, &caller) else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
     let body = match tokio::time::timeout(BODY_TIMEOUT, to_bytes(req.into_body(), MAX_BODY)).await {
@@ -91,7 +92,7 @@ pub async fn put(State(g): State<Arc<Gateway>>, req: Request) -> Response {
         || preferences
             .default_model
             .as_ref()
-            .is_some_and(|model| !allowed.models.contains(model))
+            .is_some_and(|model| !allowed.contains(model))
     {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_settings_body");
     }

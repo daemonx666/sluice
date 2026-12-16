@@ -113,6 +113,7 @@ async fn handle(g: Arc<Gateway>, headers: HeaderMap, query: Option<&str>, csv: b
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     let Ok(filter) = filters(query) else {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_usage_query");
     };

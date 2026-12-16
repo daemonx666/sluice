@@ -66,6 +66,7 @@ pub async fn wallet(
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     if uri.query().is_some() {
         return error(&id, StatusCode::BAD_REQUEST, "invalid_wallet_query");
     }
@@ -75,7 +76,7 @@ pub async fn wallet(
     let Some(wallet) = &config.wallet else {
         return error(&id, StatusCode::NOT_FOUND, "wallet_not_found");
     };
-    if !wallet.callers.contains(caller) {
+    if !g.wallet_enabled(caller) {
         return error(&id, StatusCode::NOT_FOUND, "wallet_not_found");
     }
     let (Some(store), Some(pricing)) = (&g.usage, &config.pricing) else {
@@ -100,13 +101,14 @@ pub async fn check_in(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Resp
     let Some(caller) = g.auth.identify(&headers).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
+    let caller = caller.as_str();
     let Some(config) = &g.config.usage else {
         return error(&id, StatusCode::NOT_FOUND, "wallet_checkin_disabled");
     };
     let Some(amount) = config
         .wallet
         .as_ref()
-        .filter(|wallet| wallet.callers.contains(caller))
+        .filter(|_| g.wallet_enabled(caller))
         .and_then(|wallet| wallet.daily_checkin_micros)
     else {
         return error(&id, StatusCode::NOT_FOUND, "wallet_checkin_disabled");
@@ -146,11 +148,7 @@ pub async fn admin_wallet(
         audit(&actor, "wallet_view", "unavailable", &id);
         return error(&id, StatusCode::SERVICE_UNAVAILABLE, "wallet_unavailable");
     };
-    if config
-        .wallet
-        .as_ref()
-        .is_none_or(|wallet| !wallet.callers.contains(&caller))
-    {
+    if !g.wallet_account(&caller).await {
         audit(&actor, "wallet_view", "not_found", &id);
         return error(&id, StatusCode::NOT_FOUND, "wallet_not_found");
     }
@@ -224,11 +222,7 @@ pub async fn adjustment(State(g): State<Arc<Gateway>>, req: Request) -> Response
         audit(&actor, "wallet_adjust", "unavailable", &id);
         return error(&id, StatusCode::SERVICE_UNAVAILABLE, "wallet_unavailable");
     };
-    if config
-        .wallet
-        .as_ref()
-        .is_none_or(|wallet| !wallet.callers.contains(&body.caller))
-    {
+    if !g.wallet_account(&body.caller).await {
         audit(&actor, "wallet_adjust", "not_found", &id);
         return error(&id, StatusCode::NOT_FOUND, "wallet_not_found");
     }

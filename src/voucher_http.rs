@@ -181,13 +181,8 @@ pub async fn redeem(State(g): State<Arc<Gateway>>, req: Request) -> Response {
     let Some(caller) = g.auth.identify(req.headers()).await else {
         return error(&id, StatusCode::UNAUTHORIZED, "invalid_api_key");
     };
-    if !g
-        .config
-        .usage
-        .as_ref()
-        .and_then(|config| config.wallet.as_ref())
-        .is_some_and(|wallet| wallet.callers.contains(caller))
-    {
+    let caller = caller.as_str();
+    if !g.wallet_enabled(caller) {
         return error(&id, StatusCode::NOT_FOUND, "wallet_not_found");
     }
     let Some((store, currency)) = resources(&g) else {

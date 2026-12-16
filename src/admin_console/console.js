@@ -28,6 +28,11 @@ const errors = {
   invalid_identity: "标识无效，只能使用字母、数字、点、下划线和连字符。",
   identity_unavailable: "身份存储暂时不可用，请稍后重试。",
   identity_login_disabled: "未启用对应的登录方式。",
+  invalid_admin_origin: "请求来源与站点地址不一致，请从站点地址打开运维台。",
+  recent_authentication_required: "这项操作需要最近 5 分钟内登录过，请退出后重新登录。",
+  root_required: "只有超级管理员可以执行这项操作。",
+  identity_login_denied: "用户名、密码或验证码不正确。",
+  identity_rate_limited: "尝试次数过多，请稍后再试。",
 };
 
 // Mirrors the server's write-scope map so the console can explain disabled
@@ -55,7 +60,8 @@ let teamSequence = 0;
 let identityBusy = false;
 
 async function api(path, { body, method, current = session } = {}) {
-  const headers = { Authorization: `Bearer ${current.key}` };
+  // Without a key the browser's site session cookie authenticates instead.
+  const headers = current.key ? { Authorization: `Bearer ${current.key}` } : {};
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch(`/admin/v1/${path}`, {
     headers,
@@ -196,7 +202,8 @@ async function updateCluster(current) {
 function render(data) {
   if (snapshot?.revision !== data.revision) setPreview(null);
   snapshot = data;
-  text("identity", `${data.admin.id} · ${data.admin.role}`);
+  const siteRole = { root: "超级管理员", admin: "管理员" }[data.admin.site_role];
+  text("identity", `${data.admin.id} · ${siteRole || data.admin.role}`);
   text("admin-scopes", scopeText(data.admin));
   text("revision", data.active_revision);
   text("staged-revision", data.config_pending ? data.revision : "");
@@ -242,22 +249,59 @@ function clearUsage() {
   document.querySelector("#usage-table tbody").replaceChildren();
 }
 
+async function connect(current) {
+  const data = await api("status", { current });
+  session = current;
+  render(data);
+  byId("admin-key").value = "";
+  show("login", false);
+  show("session", true);
+  show("console", true);
+  byId("refresh").focus();
+}
+
 byId("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const field = byId("admin-key");
   const button = event.currentTarget.querySelector("button");
-  const current = { key: field.value, controller: new AbortController() };
+  const current = { key: byId("admin-key").value, controller: new AbortController() };
   button.disabled = true;
   text("login-result", "正在连接…");
   try {
-    const data = await api("status", { current });
-    session = current;
-    render(data);
-    field.value = "";
-    show("login", false);
-    show("session", true);
-    show("console", true);
-    byId("refresh").focus();
+    await connect(current);
+  } catch (error) {
+    text("login-result", error.status === 401 && !current.key ? "请先用站点账号登录，或填写管理员 Key。" : error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+async function localAuth(path, body) {
+  const response = await fetch(`/v1/auth/local/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+    redirect: "error",
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(errors[result?.error?.code] || `登录失败（${response.status}）。`);
+  }
+  return result;
+}
+
+byId("account-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  text("login-result", "正在验证…");
+  try {
+    await localAuth("login", { login: byId("account-login").value.trim(), password: byId("account-password").value });
+    byId("account-password").value = "";
+    show("account-form", false);
+    show("account-code-form", true);
+    text("login-result", "");
+    byId("account-code").focus();
   } catch (error) {
     text("login-result", error.message);
   } finally {
@@ -265,8 +309,30 @@ byId("login-form").addEventListener("submit", async (event) => {
   }
 });
 
+byId("account-code-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  text("login-result", "正在登录…");
+  try {
+    await localAuth("totp/verify", { code: byId("account-code").value.trim() });
+    byId("account-code").value = "";
+    show("account-code-form", false);
+    show("account-form", true);
+    text("login-result", "");
+    await connect({ key: "", controller: new AbortController() });
+  } catch (error) {
+    text("login-result", error.status === 401 ? "该账号没有后台权限。" : error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 byId("signout").addEventListener("click", () => {
   session.controller.abort();
+  if (!session.key) {
+    fetch("/v1/auth/logout", { method: "POST", cache: "no-store", redirect: "error" }).catch(() => {});
+  }
   session = null;
   snapshot = null;
   clusterSnapshot = null;

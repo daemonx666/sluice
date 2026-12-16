@@ -21,6 +21,7 @@ pub struct Config {
     pub portal_announcement_embed_origins: std::collections::BTreeSet<String>,
     pub oidc: Option<crate::oidc::Config>,
     pub local_auth: Option<crate::local_auth::Config>,
+    pub relay: Option<crate::relay::Config>,
     pub usage: Option<crate::usage_store::UsageConfig>,
     #[serde(default, alias = "request_policy")]
     pub chat_request_policy: BTreeMap<String, crate::chat_request_policy::Policy>,
@@ -139,6 +140,7 @@ impl Config {
             && self.portal_announcement_embed_origins == other.portal_announcement_embed_origins
             && self.oidc == other.oidc
             && self.local_auth == other.local_auth
+            && self.relay == other.relay
             && self.usage == other.usage
             && self.chat_request_policy == other.chat_request_policy
             && self.provider_bill_feeds == other.provider_bill_feeds
@@ -361,6 +363,36 @@ impl Config {
                 );
             }
             local.validate(&has_secret)?;
+        }
+        if let Some(relay) = &self.relay {
+            if self.usage.is_none() || !self.management.as_ref().is_some_and(|admin| admin.identity)
+            {
+                return Err("relay requires usage and team identity management".into());
+            }
+            // Relay users spend from a prepaid wallet priced in one currency.
+            if self
+                .usage
+                .as_ref()
+                .is_none_or(|usage| usage.wallet.is_none() || usage.pricing.is_none())
+            {
+                return Err("relay requires a usage wallet and pricing".into());
+            }
+            // Relay callers are `u_…`; keep the namespaces apart.
+            if self
+                .callers
+                .keys()
+                .any(|name| name.starts_with(crate::relay::directory::CALLER_PREFIX))
+            {
+                return Err("caller IDs starting with u_ are reserved for relay users".into());
+            }
+            relay.validate(&has_secret)?;
+        } else if self
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.wallet.as_ref())
+            .is_some_and(|wallet| wallet.callers.is_empty())
+        {
+            return Err("invalid wallet callers".into());
         }
         if let Some(oidc) = &self.oidc {
             let egress = self
@@ -731,6 +763,61 @@ mod tests {
             include_str!("../sluice.example.toml")
         );
         assert!(toml::from_str::<Config>(&source).is_err());
+    }
+
+    #[test]
+    fn relay_example_validates() {
+        let config: Config = toml::from_str(include_str!("../examples/relay.toml")).unwrap();
+        config.validate(|_| true).unwrap();
+        assert!(config.relay.is_some() && config.local_auth.is_some());
+        assert!(
+            config
+                .validate(|key| key != "SLUICE_RELAY_KEYRING")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn relay_reserves_the_user_prefix_and_requires_a_priced_wallet() {
+        const RELAY: &str = r#"
+[management]
+identity = true
+[management.admins.ops]
+role = "operator"
+key_env = "RELAY_TEST_ADMIN"
+[usage]
+path = "/var/lib/sluice/usage.sqlite"
+[usage.pricing]
+currency = "USD"
+[usage.pricing.sales.team-chat]
+version = "v1"
+tiers = [{ min_input_tokens = 0, input_micros_per_million = 1, output_micros_per_million = 1 }]
+[usage.wallet]
+"#;
+        const SECTION: &str =
+            "[relay]\nkeyring_env = \"RELAY_TEST_KEYRING\"\nactive_key_id = \"k\"\n";
+        let parse = |text: String| -> Config { toml::from_str(&text).unwrap() };
+        let example = include_str!("../sluice.example.toml");
+        parse(format!("{example}{RELAY}{SECTION}"))
+            .validate(|_| true)
+            .unwrap();
+        // Without the relay, a wallet still needs configured callers.
+        assert_eq!(
+            parse(format!("{example}{RELAY}")).validate(|_| true),
+            Err("invalid wallet callers".into())
+        );
+        let unpriced = RELAY.replace("[usage.wallet]\n", "");
+        assert_eq!(
+            parse(format!("{example}{unpriced}{SECTION}")).validate(|_| true),
+            Err("relay requires a usage wallet and pricing".into())
+        );
+        let mut clash = parse(format!("{example}{RELAY}{SECTION}"));
+        let caller = clash.callers.remove("team-a").unwrap();
+        clash.callers.insert("u_team".into(), caller);
+        assert_eq!(
+            clash.validate(|_| true),
+            Err("caller IDs starting with u_ are reserved for relay users".into())
+        );
     }
 
     #[test]

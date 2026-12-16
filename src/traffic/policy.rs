@@ -26,6 +26,9 @@ pub struct Identity {
     pub member: Option<String>,
     /// Managed keys use their SHA-256 digest. Legacy keys use caller:<name>.
     pub key: String,
+    /// Per-caller limits that come from the caller's relay group instead of
+    /// `[traffic.callers]`; relay callers never appear there.
+    pub caller_limits: Option<super::Limits>,
 }
 
 impl Rule {

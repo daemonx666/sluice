@@ -12,14 +12,16 @@ use std::{
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WalletConfig {
+    /// Configured callers with a wallet. Relay users always have one, so a
+    /// relay deployment may leave this empty; `Config::validate` checks that.
+    #[serde(default)]
     pub callers: BTreeSet<String>,
     pub daily_checkin_micros: Option<i64>,
 }
 
 impl WalletConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.callers.is_empty()
-            || self.callers.iter().any(|caller| !valid_text(caller))
+        if self.callers.iter().any(|caller| !valid_text(caller))
             || self.daily_checkin_micros.is_some_and(|amount| amount <= 0)
         {
             return Err("invalid wallet callers".into());

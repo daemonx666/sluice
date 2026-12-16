@@ -180,7 +180,9 @@ pub struct Limited {
 
 impl Limited {
     pub fn code(self) -> &'static str {
-        if self.kind == "capacity" {
+        if self.kind == "capacity" && self.scope == "caller" {
+            "local_caller_capacity"
+        } else if self.kind == "capacity" {
             "local_ip_capacity"
         } else if self.kind == "token" {
             "local_token_limit"
@@ -199,8 +201,61 @@ pub struct Traffic {
     ip_expirations: BTreeSet<(Instant, std::net::IpAddr)>,
     rules: Vec<(Rule, Entry)>,
     callers: BTreeMap<String, Entry>,
+    /// Relay callers, whose limits come with each request from their group.
+    /// Entries are created on first use and dropped once idle, like IPs.
+    group_callers: BTreeMap<String, Entry>,
+    group_expirations: BTreeSet<(Instant, String)>,
     models: BTreeMap<String, Entry>,
     accounts: BTreeMap<String, BTreeMap<String, Entry>>,
+}
+
+const MAX_GROUP_CALLERS: usize = 65536;
+
+/// Drops up to 64 expired, idle entries; busy ones are checked again later.
+fn reclaim<K: Ord + Clone>(
+    entries: &mut BTreeMap<K, Entry>,
+    expirations: &mut BTreeSet<(Instant, K)>,
+    now: Instant,
+) {
+    for _ in 0..64 {
+        let Some((expiry, key)) = expirations.first().cloned() else {
+            break;
+        };
+        if expiry > now {
+            break;
+        }
+        expirations.remove(&(expiry, key.clone()));
+        let entry = entries.get_mut(&key).expect("expiry index invariant");
+        while entry
+            .requests
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            entry.requests.pop_front();
+        }
+        if entry.requests.is_empty() && entry.active.load(Ordering::Acquire) == 0 {
+            entries.remove(&key);
+        } else {
+            let next = now + Duration::from_secs(1);
+            entry.ip_expiry = Some(next);
+            expirations.insert((next, key));
+        }
+    }
+}
+
+fn touch<K: Ord + Clone>(
+    entries: &mut BTreeMap<K, Entry>,
+    expirations: &mut BTreeSet<(Instant, K)>,
+    key: &K,
+    now: Instant,
+) {
+    let entry = entries.get_mut(key).expect("tracked entry");
+    if let Some(old) = entry.ip_expiry {
+        expirations.remove(&(old, key.clone()));
+    }
+    let expiry = now + Duration::from_secs(60);
+    entry.ip_expiry = Some(expiry);
+    expirations.insert((expiry, key.clone()));
 }
 
 pub struct Transaction<'a> {
@@ -230,6 +285,8 @@ impl Traffic {
                 .map(|r| (r.clone(), Entry::new(&r.limits)))
                 .collect(),
             callers: entries(&config.callers),
+            group_callers: BTreeMap::new(),
+            group_expirations: BTreeSet::new(),
             models: entries(&config.models),
             accounts: config
                 .accounts
@@ -249,44 +306,87 @@ impl Traffic {
 impl Transaction<'_> {
     fn reclaim_ips(&mut self) {
         // Bound work under the routing lock even when all entries are active.
-        for _ in 0..64 {
-            let Some((expiry, ip)) = self.state.ip_expirations.first().copied() else {
-                break;
-            };
-            if expiry > self.now {
-                break;
-            }
-            self.state.ip_expirations.remove(&(expiry, ip));
-            let entry = self
-                .state
-                .ips
-                .get_mut(&ip)
-                .expect("IP expiry index invariant");
-            while entry
-                .requests
-                .front()
-                .is_some_and(|at| self.now.duration_since(*at) >= Duration::from_secs(60))
-            {
-                entry.requests.pop_front();
-            }
-            if entry.requests.is_empty() && entry.active.load(Ordering::Acquire) == 0 {
-                self.state.ips.remove(&ip);
-            } else {
-                let next = self.now + Duration::from_secs(1);
-                entry.ip_expiry = Some(next);
-                self.state.ip_expirations.insert((next, ip));
-            }
-        }
+        reclaim(
+            &mut self.state.ips,
+            &mut self.state.ip_expirations,
+            self.now,
+        );
     }
 
     fn touch_ip(&mut self, ip: std::net::IpAddr) {
-        let entry = self.state.ips.get_mut(&ip).expect("tracked IP");
-        if let Some(old) = entry.ip_expiry {
-            self.state.ip_expirations.remove(&(old, ip));
+        touch(
+            &mut self.state.ips,
+            &mut self.state.ip_expirations,
+            &ip,
+            self.now,
+        );
+    }
+
+    /// The window for `caller`: its `[traffic.callers]` entry, or for a relay
+    /// caller an entry created on demand with its group's current limits.
+    fn caller_entry(
+        &mut self,
+        caller: &str,
+        group: Option<&Limits>,
+    ) -> Result<Option<&mut Entry>, Limited> {
+        if self.state.callers.contains_key(caller) {
+            return Ok(self.state.callers.get_mut(caller));
         }
-        let expiry = self.now + Duration::from_secs(60);
-        entry.ip_expiry = Some(expiry);
-        self.state.ip_expirations.insert((expiry, ip));
+        let Some(limits) = group else {
+            return Ok(None);
+        };
+        if !self.state.group_callers.contains_key(caller) {
+            reclaim(
+                &mut self.state.group_callers,
+                &mut self.state.group_expirations,
+                self.now,
+            );
+            if self.state.group_callers.len() >= MAX_GROUP_CALLERS {
+                crate::metrics::traffic_hit("caller", "capacity", false);
+                return Err(Limited {
+                    scope: "caller",
+                    kind: "capacity",
+                    retry_after: None,
+                });
+            }
+            self.state
+                .group_callers
+                .insert(caller.to_owned(), Entry::new(limits));
+            touch(
+                &mut self.state.group_callers,
+                &mut self.state.group_expirations,
+                &caller.to_owned(),
+                self.now,
+            );
+        }
+        let entry = self
+            .state
+            .group_callers
+            .get_mut(caller)
+            .expect("group caller entry");
+        // A group edit applies to the next request without losing history.
+        if &entry.limits != limits {
+            entry.limits = limits.clone();
+        }
+        Ok(Some(entry))
+    }
+
+    fn commit_caller(&mut self, caller: &str, admission: &mut Admission) {
+        let group = admission.identity.caller_limits.clone();
+        let now = self.now;
+        admission.caller = self
+            .caller_entry(caller, group.as_ref())
+            .ok()
+            .flatten()
+            .and_then(|entry| entry.commit(now));
+        if self.state.group_callers.contains_key(caller) {
+            touch(
+                &mut self.state.group_callers,
+                &mut self.state.group_expirations,
+                &caller.to_owned(),
+                self.now,
+            );
+        }
     }
 
     fn check_ip(&mut self, admission: &Admission) -> Result<(), Limited> {
@@ -327,8 +427,9 @@ impl Transaction<'_> {
             return self.check_rules(caller, alias, None, admission);
         }
         self.check_ip(admission)?;
-        if let Some(entry) = self.state.callers.get_mut(caller) {
-            entry.check(self.now, "caller")?;
+        let now = self.now;
+        if let Some(entry) = self.caller_entry(caller, admission.identity.caller_limits.as_ref())? {
+            entry.check(now, "caller")?;
         }
         if let Some(entry) = self.state.models.get_mut(alias) {
             entry.check(self.now, "model")?;
@@ -433,11 +534,7 @@ impl Transaction<'_> {
                     admission.rules.push(permit);
                 }
             }
-            admission.caller = self
-                .state
-                .callers
-                .get_mut(caller)
-                .and_then(|entry| entry.commit(self.now));
+            self.commit_caller(caller, admission);
             admission.model = self
                 .state
                 .models
@@ -507,6 +604,43 @@ mod tests {
             entry.check(start + Duration::from_secs(60), "caller"),
             Ok(())
         );
+    }
+
+    #[test]
+    fn relay_group_limits_are_per_caller_and_reclaimed_when_idle() {
+        let mut traffic = Traffic::new(&TrafficConfig::default());
+        let group = limit(Some(1), Some(1));
+        let admission = || {
+            let mut admission = Admission::default();
+            admission.identity.caller_limits = Some(group.clone());
+            admission
+        };
+        let mut first = admission();
+        let mut tx = traffic.transaction();
+        tx.check_request("u_a", "m", &first).unwrap();
+        tx.commit("u_a", "m", "u", "x", &mut first);
+        let limited = tx.check_request("u_a", "m", &admission()).unwrap_err();
+        assert_eq!((limited.scope, limited.kind), ("caller", "rate"));
+        tx.check_request("u_b", "m", &admission()).unwrap();
+        tx.check_request("plain", "m", &Admission::default())
+            .unwrap();
+        assert_eq!(traffic.group_callers.len(), 2);
+        // Raising the group's limit applies to the next request at once.
+        let mut raised = Admission::default();
+        raised.identity.caller_limits = Some(limit(Some(5), Some(5)));
+        traffic
+            .transaction()
+            .check_request("u_a", "m", &raised)
+            .unwrap();
+        drop(first);
+        let later = Instant::now() + Duration::from_secs(61);
+        reclaim(
+            &mut traffic.group_callers,
+            &mut traffic.group_expirations,
+            later,
+        );
+        assert!(traffic.group_callers.is_empty());
+        assert!(traffic.group_expirations.is_empty());
     }
 
     #[test]
