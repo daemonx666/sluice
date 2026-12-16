@@ -376,8 +376,9 @@
 </details>
 
 <details>
-<summary>router/video-router.go · 2 项</summary>
+<summary>router/video-router.go · 3 项</summary>
 
+- [videoSharedRouter.POST <code>/video/generations</code>](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/video-router.go#L15)
 - [videoV1Router.GET <code>/video/generations/:task_id</code>](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/video-router.go#L30)
 - [videoV1Router.POST <code>/videos/:video_id/remix</code>](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/video-router.go#L31)
 
@@ -1121,6 +1122,210 @@
 - [monitorV2.GET <code>/matrix</code>](https://github.com/Wei-Shaw/sub2api/blob/667902572f6d8a064dd29cbdd05609acc549f7d6/backend/internal/server/routes/user.go#L160)
 - [monitorV2.GET <code>/errors</code>](https://github.com/Wei-Shaw/sub2api/blob/667902572f6d8a064dd29cbdd05609acc549f7d6/backend/internal/server/routes/user.go#L161)
 - [monitorV2.GET <code>/users</code>](https://github.com/Wei-Shaw/sub2api/blob/667902572f6d8a064dd29cbdd05609acc549f7d6/backend/internal/server/routes/user.go#L162)
+
+</details>
+
+## New API 包装函数和循环注册的入口
+
+以下补充没有用 `group.METHOD("字面量")` 直接注册的入口，均写完整路径：主机协议表、权限包装函数、渠道权限表和内置任务插件声明的路由。条件启用状态和插件选择逻辑需查看各自实现。
+
+主机协议路由由 [协议注册循环](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/task-plugin-protocol-router.go#L21) 按 `pluginkit` 的协议表生成。请求先交给认领该模型的插件；未认领时，responses 和 images 回落到 `Relay`，videos 回落到 `RelayTask`。
+
+- POST `/v1/responses`（`openai_responses.create`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L86)
+- GET `/v1/responses/:response_id`（`openai_responses.retrieve`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L87)
+- POST `/v1/videos`（`openai_video.create`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L90)
+- GET `/v1/videos/:task_id`（`openai_video.retrieve`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L91)
+- GET, HEAD `/v1/videos/:task_id/content`（`openai_video.content`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L92)
+- POST `/v1/images/generations`（`openai_image.generate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L98)
+- POST `/v1/images/edits`（`openai_image.edit`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L99)
+
+`handlePermissionRoute` 包装函数注册的管理入口：
+
+- GET `/api/task_plugin_options`。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/api-router.go#L280)
+- GET `/api/request_plugin/instances`。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/api-router.go#L283)
+- GET `/api/audit`。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/api-router.go#L330)
+
+<details>
+<summary>router/channel-router.go 渠道权限表 · 49 项</summary>
+
+由 [循环](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L52) 经 `handlePermissionRoute` 注册到 `/api/channel`，并声明同名访问令牌权限。
+
+- GET `/api/channel/priority/order`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L58)
+- POST `/api/channel/priority/reorder`（`ChannelWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L59)
+- GET `/api/channel/`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L60)
+- GET `/api/channel/search`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L61)
+- GET `/api/channel/models`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L62)
+- GET `/api/channel/default_base_urls`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L63)
+- GET `/api/channel/models_enabled`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L64)
+- GET `/api/channel/ops`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L65)
+- GET `/api/channel/:id`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L66)
+- GET `/api/channel/test`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L67)
+- GET `/api/channel/test/:id`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L68)
+- GET `/api/channel/update_balance`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L69)
+- GET `/api/channel/update_balance/:id`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L70)
+- GET `/api/channel/update_balance/task/:task_id`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L71)
+- POST `/api/channel/`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L72)
+- PUT `/api/channel/`（`ChannelWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L73)
+- POST `/api/channel/status/batch`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L74)
+- POST `/api/channel/:id/status`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L75)
+- DELETE `/api/channel/disabled`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L76)
+- POST `/api/channel/tag/disabled`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L77)
+- POST `/api/channel/tag/enabled`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L78)
+- PUT `/api/channel/tag`（`ChannelWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L79)
+- DELETE `/api/channel/:id`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L80)
+- POST `/api/channel/batch`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L81)
+- POST `/api/channel/fix`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L82)
+- GET `/api/channel/fetch_models/:id`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L83)
+- GET `/api/channel/:id/vllm/status`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L84)
+- GET `/api/channel/:id/sglang/status`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L85)
+- POST `/api/channel/fetch_models`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L86)
+- POST `/api/channel/:id/codex/refresh`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L87)
+- POST `/api/channel/:id/plugin_login`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L88)
+- POST `/api/channel/:id/plugin_login/continue`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L89)
+- POST `/api/channel/plugin_login/callback`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L90)
+- GET `/api/channel/:id/plugin_credentials`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L91)
+- GET `/api/channel/:id/codex/usage`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L92)
+- GET `/api/channel/:id/codex/usage/reset-credits`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L93)
+- POST `/api/channel/:id/codex/usage/reset`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L94)
+- POST `/api/channel/ollama/pull`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L95)
+- POST `/api/channel/ollama/pull/stream`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L96)
+- DELETE `/api/channel/ollama/delete`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L97)
+- GET `/api/channel/ollama/version/:id`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L98)
+- POST `/api/channel/batch/tag`（`ChannelWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L99)
+- GET `/api/channel/tag/models`（`ChannelRead`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L100)
+- POST `/api/channel/copy/:id`（`ChannelSensitiveWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L101)
+- POST `/api/channel/multi_key/manage`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L102)
+- POST `/api/channel/upstream_updates/apply`（`ChannelWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L103)
+- POST `/api/channel/upstream_updates/apply_all`（`ChannelWrite`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L104)
+- POST `/api/channel/upstream_updates/detect`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L105)
+- POST `/api/channel/upstream_updates/detect_all`（`ChannelOperate`）。[入口](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/channel-router.go#L106)
+
+</details>
+
+内置任务插件由 [embed 注册](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/embed.go#L29) 作为出厂插件加载，默认启用，管理员可停用。声明的路由由 [插件路由生成](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/plugin-router.go#L100) 注册；[每条声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/pluginkit/routing.go#L558)另有 `/{key}` 副本，首段已是 key 或其前缀的声明除外。顶层声明若被同方法主机路由先行应答，会被[跳过](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/plugin-router.go#L304)，其副本仍可用；[交接路由](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/router/plugin-router.go#L67) `GET /v1/videos/:task_id` 和 `POST /v1beta/models/*path` 会先交给同形状的插件路由。
+
+| 插件 | 名称 | 认领的主机协议 | 自有路由 |
+| --- | --- | --- | --- |
+| `alibaba` | Alibaba Bailian | `openai_responses`、`openai_video`、`openai_image` | 14 |
+| `doubao` | Doubao | `openai_responses`、`openai_video`、`openai_image` | 3 |
+| `google` | Google Veo (Gemini API) | `openai_responses`、`openai_video` | 2 |
+| `hailuo` | Hailuo Video | `openai_responses`、`openai_video` | 6 |
+| `jimeng` | Jimeng | `openai_responses`、`openai_video` | 2 |
+| `kling` | Kling | `openai_responses`、`openai_video` | 8 |
+| `sora` | Sora | `openai_responses`、`openai_video` | 0 |
+| `sunoapi` | SunoAPI | `openai_responses` | 3 |
+| `vertex-ai` | Google Veo & Gemini Omni (Vertex AI) | `openai_responses`、`openai_video` | 2 |
+| `vidu` | Vidu | `openai_responses`、`openai_video` | 5 |
+| `xai` | xAI | `openai_responses`、`openai_video` | 4 |
+
+不认领协议、也不声明路由的请求插件：`auto-reasoning`、`content-moderation`、`image-compress`、`param-override`、`request-filter`、`request-redact`。
+
+<details>
+<summary>plugins/tasks/alibaba/plugin.js · 14 项</summary>
+
+- POST `/ali/api/v1/services/aigc/multimodal-generation/generation`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L297)
+- POST `/api/v1/services/aigc/multimodal-generation/generation`, `/alibaba/api/v1/services/aigc/multimodal-generation/generation`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L306)
+- POST `/ali/api/v1/services/aigc/image-generation/generation`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L315)
+- POST `/api/v1/services/aigc/image-generation/generation`, `/alibaba/api/v1/services/aigc/image-generation/generation`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L323)
+- POST `/ali/api/v1/services/aigc/text2image/image-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L331)
+- POST `/api/v1/services/aigc/text2image/image-synthesis`, `/alibaba/api/v1/services/aigc/text2image/image-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L339)
+- POST `/ali/api/v1/services/aigc/image2image/image-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L347)
+- POST `/api/v1/services/aigc/image2image/image-synthesis`, `/alibaba/api/v1/services/aigc/image2image/image-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L355)
+- POST `/ali/api/v1/services/aigc/video-generation/video-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L363)
+- POST `/api/v1/services/aigc/video-generation/video-synthesis`, `/alibaba/api/v1/services/aigc/video-generation/video-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L364)
+- POST `/ali/api/v1/services/aigc/image2video/video-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L365)
+- POST `/api/v1/services/aigc/image2video/video-synthesis`, `/alibaba/api/v1/services/aigc/image2video/video-synthesis`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L366)
+- GET `/ali/api/v1/tasks/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L367)
+- GET `/api/v1/tasks/:task_id`, `/alibaba/api/v1/tasks/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/alibaba/plugin.js#L368)
+
+</details>
+
+<details>
+<summary>plugins/tasks/doubao/plugin.js · 3 项</summary>
+
+- POST `/api/v3/contents/generations/tasks`, `/doubao/api/v3/contents/generations/tasks`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/doubao/plugin.js#L344)
+- GET `/api/v3/contents/generations/tasks/:task_id`, `/doubao/api/v3/contents/generations/tasks/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/doubao/plugin.js#L345)
+- POST `/api/v3/images/generations`, `/doubao/api/v3/images/generations`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/doubao/plugin.js#L348)
+
+</details>
+
+<details>
+<summary>plugins/tasks/google/plugin.js · 2 项</summary>
+
+- POST `/v1beta/models/:model`, `/google/v1beta/models/:model`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/google/plugin.js#L43)
+- GET `/v1beta/models/:model/operations/:task_id`, `/google/v1beta/models/:model/operations/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/google/plugin.js#L44)
+
+</details>
+
+<details>
+<summary>plugins/tasks/hailuo/plugin.js · 6 项</summary>
+
+- POST `/v1/video_generation`, `/hailuo/v1/video_generation`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/hailuo/plugin.js#L185)
+- GET `/v1/query/video_generation`, `/hailuo/v1/query/video_generation`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/hailuo/plugin.js#L186)
+- GET `/hailuo/v1/query/video_generation/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/hailuo/plugin.js#L187)
+- GET `/v1/files/retrieve`, `/hailuo/v1/files/retrieve`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/hailuo/plugin.js#L189)
+- POST `/v2/video_generation`, `/hailuo/v2/video_generation`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/hailuo/plugin.js#L190)
+- GET `/v2/query/video_generation/:task_id`, `/hailuo/v2/query/video_generation/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/hailuo/plugin.js#L191)
+
+</details>
+
+<details>
+<summary>plugins/tasks/jimeng/plugin.js · 2 项</summary>
+
+- POST `/api/common/v3/submit_task_v2`, `/jimeng/api/common/v3/submit_task_v2`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/jimeng/plugin.js#L49)
+- POST `/api/common/v3/get_result_v2`, `/jimeng/api/common/v3/get_result_v2`（dynamic）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/jimeng/plugin.js#L50)
+
+</details>
+
+<details>
+<summary>plugins/tasks/kling/plugin.js · 8 项</summary>
+
+- POST `/v1/videos/text2video`, `/kling/v1/videos/text2video`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L35)
+- POST `/v1/videos/image2video`, `/kling/v1/videos/image2video`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L36)
+- GET `/v1/videos/text2video/:task_id`, `/kling/v1/videos/text2video/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L37)
+- GET `/v1/videos/image2video/:task_id`, `/kling/v1/videos/image2video/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L38)
+- POST `/text-to-video/kling-4.0`, `/kling/text-to-video/kling-4.0`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L41)
+- POST `/image-to-video/kling-4.0`, `/kling/image-to-video/kling-4.0`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L42)
+- POST `/omni-video/kling-4.0`, `/kling/omni-video/kling-4.0`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L43)
+- GET `/tasks`, `/kling/tasks`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/kling/plugin.js#L44)
+
+</details>
+
+<details>
+<summary>plugins/tasks/sunoapi/plugin.js · 3 项</summary>
+
+- POST `/suno/submit/:action`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/sunoapi/plugin.js#L35)
+- POST `/suno/fetch`（dynamic）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/sunoapi/plugin.js#L36)
+- GET `/suno/fetch/:task_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/sunoapi/plugin.js#L37)
+
+</details>
+
+<details>
+<summary>plugins/tasks/vertex-ai/plugin.js · 2 项</summary>
+
+- POST `/v1/projects/:project/locations/:location/publishers/google/models/:model`, `/vertex-ai/v1/projects/:project/locations/:location/publishers/google/models/:model`（dynamic）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vertex-ai/plugin.js#L100)
+- POST `/v1beta1/projects/:project/locations/:location/publishers/google/models/:model`, `/vertex-ai/v1beta1/projects/:project/locations/:location/publishers/google/models/:model`（dynamic）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vertex-ai/plugin.js#L107)
+
+</details>
+
+<details>
+<summary>plugins/tasks/vidu/plugin.js · 5 项</summary>
+
+- POST `/ent/v2/text2video`, `/vidu/ent/v2/text2video`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vidu/plugin.js#L73)
+- POST `/ent/v2/img2video`, `/vidu/ent/v2/img2video`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vidu/plugin.js#L74)
+- POST `/ent/v2/start-end2video`, `/vidu/ent/v2/start-end2video`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vidu/plugin.js#L75)
+- POST `/ent/v2/reference2video`, `/vidu/ent/v2/reference2video`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vidu/plugin.js#L76)
+- GET `/ent/v2/tasks/:task_id/creations`, `/vidu/ent/v2/tasks/:task_id/creations`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/vidu/plugin.js#L77)
+
+</details>
+
+<details>
+<summary>plugins/tasks/xai/plugin.js · 4 项</summary>
+
+- POST `/v1/videos/generations`, `/xai/v1/videos/generations`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/xai/plugin.js#L122)
+- POST `/v1/videos/edits`, `/xai/v1/videos/edits`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/xai/plugin.js#L123)
+- POST `/v1/videos/extensions`, `/xai/v1/videos/extensions`（submit）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/xai/plugin.js#L124)
+- GET `/v1/videos/:request_id`, `/xai/v1/videos/:request_id`（query）。[声明](https://github.com/QuantumNous/new-api/blob/5911c8cca84a5efc3b39d63499aaf0116cd061df/plugins/tasks/xai/plugin.js#L127)
 
 </details>
 
