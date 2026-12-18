@@ -1,6 +1,6 @@
 ---
 title: 可上线的公开 API 中转站
-status: in-progress
+status: paused
 created: 2026-12-07
 project: sluice
 ---
@@ -8,6 +8,8 @@ project: sluice
 # 可上线的公开 API 中转站
 
 > 一句话需求：先对照 new-api 和 sub2api，把功能补完整，做成真正可以部署的中转站，压测之后再做。
+
+> **当前状态（2026-12-18）：暂停。** 第一批（T1–T5）已验收，提交 0311ccd 已合并到 main。第二批没有开始，按用户决定暂停。恢复时从 T6 开始，开工前先读第 10 节末尾的“暂停时的遗留项”和文末变更记录。
 
 ## 1. 现状与定位
 
@@ -387,6 +389,14 @@ project: sluice
 - [ ] T19 预发环境真实联调（FR-14，需要你提供机器、域名和凭证）
 - [ ] T20 更新 `docs/plans/upstream-coverage.md` 和路线图，并对照本文验收标准逐条自查
 
+暂停时的遗留项（2026-12-18）。恢复后按所在任务处理：
+- 分组价格倍率只保存，不参与扣费，在 T14 接入。分组 TPM 推迟，压测前和按调用方的 TPM 计数一起改。
+- FR-3 的“节点 B 拒绝注册”要等 T7 有注册功能后验收；设置 10 秒内同步到节点 B 已验证。
+- FR-2 的“渠道 Key 库里只有密文”要等 T10 有渠道后复验；站点密钥设置已验证。
+- `turnstile.site_key` 和 `turnstile.secret_key` 已在站点设置里，T7 直接使用。`Snapshot::flag`、`domains`、`secret` 和 `Relay::secret` 标了 `#[expect(dead_code)]`，T7 用上后编译器会提示删掉这些标注。
+- 既有失败：`tests/business_mcp.py` 的 `test_cancelling_an_sse_call_with_progress`，在 3ba4c55 上同样失败，与本需求无关，单独处理。
+- 完整验收需要历史版本二进制：`postgres_usage.py` 用 6a325d4（第 18 版），`business_mcp_migration.py` 用 4e3da07，`local_auth_migration.py` 用 06d8517。PostgreSQL 用例还需要 `TEST_PG_DSN`、`psql` 和 `redis-server`。
+
 ## 11. 假设与待定
 
 - 假设：
@@ -423,3 +433,4 @@ project: sluice
   - 修复：管理员可以给未注册的超级管理员签发邀请、给超级管理员签发恢复令牌，从而接管账号；现在只有超级管理员或管理 Key 可以对带站点角色的用户这样做，公开团队也不能设置团队经理。
   - 新增站点设置 `turnstile.site_key`（公开）和 `turnstile.secret_key`（加密），供 T7 使用，同时让加密设置在本批就有真实的测试对象。
   - 已知的既有问题：`tests/business_mcp.py` 的 `test_cancelling_an_sse_call_with_progress` 在上一个提交（3ba4c55）上同样失败，与本批无关，单独处理。
+- 2026-12-18 第一批已合并到 main（0311ccd）。按用户决定暂停，第二批未开始，状态改为 paused；遗留项记在第 10 节末尾。
